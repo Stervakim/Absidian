@@ -25,6 +25,8 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod sweepfree;
+mod upload_retire;
+use upload_retire::RetireOnce;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -6204,6 +6206,21 @@ enum Planned {
     Wait(usize, usize, usize),
 }
 
+/// Repeated lists give a fill one step address and one upload destination.
+/// If any occurrence needs the CPU, wait before the first occurrence.
+fn plan_cpu_fill(
+    plan: &mut std::collections::HashMap<usize, Planned>,
+    at: usize,
+    list: usize,
+    from: usize,
+    to: usize,
+) {
+    let entry = plan.entry(at).or_insert(Planned::Wait(list, from, to));
+    if let Planned::Fill(.., first, from, to) = *entry {
+        *entry = Planned::Wait(first, from, to);
+    }
+}
+
 thread_local! {
     /// The card copies of the submission the thread prepares, sent in a
     /// list of their own right behind the send-up of host copies' changes
@@ -6383,9 +6400,9 @@ fn plan_card_order(runs: &[&HostList]) {
                     // on the CPU takes them as they were before all lists).
                     && !shaders_write(owner, t.list, src, src + len)
                 {
-                    plan.insert(t.at, Planned::Fill(shadow, chunk, at, from, t.list, src, src + len));
+                    plan.entry(t.at).or_insert(Planned::Fill(shadow, chunk, at, from, t.list, src, src + len));
                 } else {
-                    plan.insert(t.at, Planned::Wait(t.list, src, src + len));
+                    plan_cpu_fill(&mut plan, t.at, t.list, src, src + len);
                 }
             }
             0 if copy_late() && card => {
@@ -7733,6 +7750,42 @@ fn coalesce_sends() -> bool {
     })
 }
 
+/// Uploads can be followed by Shows for the same texture. Check the
+/// newest textures first and bound the scan even for a large drain.
+const MIP_SCAN: usize = 4;
+
+/// Keep the first resolved slot for each texture. Build the index only
+/// after the first successful insertion beyond the scan limit.
+fn mip_texture_slot<T>(
+    seen: &mut Vec<T>,
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    key_of: impl Fn(&T) -> usize,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    use std::collections::hash_map::Entry;
+
+    let next = seen.len();
+    if next <= MIP_SCAN {
+        if let Some(i) = seen.iter().rposition(|entry| key_of(entry) == key) {
+            return Some(i);
+        }
+        seen.push(make()?);
+        if next == MIP_SCAN {
+            index.extend(seen.iter().enumerate().map(|(i, entry)| (key_of(entry), i)));
+        }
+        return Some(next);
+    }
+    match index.entry(key) {
+        Entry::Occupied(entry) => Some(*entry.get()),
+        Entry::Vacant(entry) => {
+            seen.push(make()?);
+            entry.insert(next);
+            Some(next)
+        }
+    }
+}
+
 /// Closed helper command lists built during a `GRAPHICS` submission that will
 /// be prepended into its `ExecuteCommandLists` call to avoid separate
 /// `ExecuteCommandLists` (`vkQueueSubmit`) round-trips.
@@ -8827,9 +8880,13 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
+        let mut buffers = RetireOnce::new();
+        for upload in drained.uploads {
+            if let Some(buffer) = upload.buffer() {
+                buffers.retain(buffer.as_raw() as usize, || buffer.clone());
+            }
+        }
+        buffers.retire(retire);
         for handle in drained.mirrors {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
@@ -8869,22 +8926,31 @@ impl Host {
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
-        // O(1) lookup by Arc pointer address (larpcity #4404) replacing O(N) Arc::ptr_eq scan.
+        // Keep the Arc pointer identity used by the batch index (larpcity #4404).
         fn find(
             seen: &mut Vec<Seen>,
             seen_idx: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
-            let key = std::sync::Arc::as_ptr(hosted) as usize;
-            if let Some(&i) = seen_idx.get(&key) {
-                return Some(i);
-            }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            let i = seen.len();
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
-            seen_idx.insert(key, i);
-            Some(i)
+            mip_texture_slot(
+                seen,
+                seen_idx,
+                std::sync::Arc::as_ptr(hosted) as usize,
+                |s| std::sync::Arc::as_ptr(&s.hosted) as usize,
+                || {
+                    let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                    let state = if hosted.ready() {
+                        hosted.rest()
+                    } else {
+                        D3D12_RESOURCE_STATE_COPY_DEST
+                    };
+                    Some(Seen {
+                        hosted: hosted.clone(),
+                        texture,
+                        state,
+                    })
+                },
+            )
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -8901,8 +8967,8 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
+        let mut buffers = RetireOnce::new();
+        let mut gpu_holds = RetireOnce::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         #[derive(Clone, Copy)]
@@ -8915,14 +8981,16 @@ impl Host {
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
-                    buffers.push(buffer.clone());
+                    buffers.retain(buffer.as_raw() as usize, || buffer.clone());
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
                 Op::GpuUpload { into, prepared, subresource } => {
-                    buffers.push(prepared.raw.clone());
-                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    buffers.retain(prepared.raw.as_raw() as usize, || prepared.raw.clone());
+                    gpu_holds.retain(prepared.output.as_raw() as usize, || {
+                        (prepared.output.clone(), prepared.scratch_hold())
+                    });
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { prepared, subresource: *subresource, into: i });
                     }
@@ -9105,21 +9173,11 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
-        retire_unique_upload_buffers(buffers);
-        // The GPU detiles' scratch outputs, each arena once: the hold beside
-        // each buffer keeps its arena alive until this
-        // submission has finished, as the upload buffers above.
-        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-            gpu_holds,
-            |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
-        );
-        for hold in gpu_holds {
-            retire(hold);
-        }
+        buffers.retire(retire);
+        // Keep one output and its arena hold per scratch resource. Upload
+        // buffers and scratch pairs have separate ownership and must not be
+        // merged. Both still retire at the original call sites and fence.
+        gpu_holds.retire(retire);
         drop(seen);
         drop(ops);
         drop(shows);
@@ -9465,18 +9523,18 @@ impl Host {
         // the queue is held, which the line's lock must not be taken under.
         let air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
-                let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
-                        ),
-                        _ => named = None,
-                    }
+                // Keep the last live fence even when a prior flight has no
+                // known touch set. No second vector under the line lock.
+                let live = flights.iter().filter(|f| f.0 > waited);
+                let latest = live.clone().next_back()?.0;
+                let mut named = FastSet::<usize>::default();
+                for (_, t) in live {
+                    let Some(t) = t else { return Some((latest, None)) };
+                    named.extend(
+                        t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                    );
                 }
-                Some((latest, named))
+                Some((latest, Some(named)))
             })
             .flatten();
         // With the relay: the order of the queue is held from here until
@@ -10736,7 +10794,7 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
+        let flights: smallvec::SmallVec<[(u64, Option<&Touch>); 8]> = line
             .line
             .iter()
             .filter_map(|item| match item {
@@ -14534,7 +14592,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -14558,10 +14616,10 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
+        let at = match self.index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(self.refreshes.len());
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,
@@ -14688,7 +14746,7 @@ impl Batch {
         });
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -16752,6 +16810,13 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// Only an unsuccessful CreateCommittedResource with no output is known
+/// not to have committed a buffer. A later Map failure is not equivalent.
+pub(crate) enum BufferFailure {
+    NoResource,
+    Other,
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -16973,8 +17038,17 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.try_card_mapped_buffer_as(pool, size, uav).ok()
+    }
+
+    pub(crate) fn try_card_mapped_buffer_as(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Result<(ID3D12Resource, *mut u8), BufferFailure> {
         if !self.card_mapped_supported() {
-            return None;
+            return Err(BufferFailure::Other);
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -16991,25 +17065,28 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+        let (made, failed_create) = unsafe {
+            let created = self.device.CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer,
+            );
+            let failed_create = created.is_err() && buffer.is_none();
+            let mapped = created.and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            });
+            (mapped, failed_create)
         };
         match made {
-            Ok(()) => Some((
+            Ok(()) => Ok((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
                     note_buffer("mapped in the card's memory", b, size);
-                })?,
+                }).ok_or(BufferFailure::Other)?,
                 data.cast(),
             )),
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
-                None
+                Err(if failed_create { BufferFailure::NoResource } else { BufferFailure::Other })
             }
         }
     }
@@ -17019,6 +17096,11 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.try_uav_buffer(pool, size).ok()
+    }
+
+    #[track_caller]
+    pub(crate) fn try_uav_buffer(&self, pool: Pool, size: u64) -> Result<ID3D12Resource, BufferFailure> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -17056,10 +17138,10 @@ impl Host {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
                 note_buffer("unordered access", b, size);
-            }),
+            }).ok_or(BufferFailure::Other),
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
-                None
+                Err(if buffer.is_none() { BufferFailure::NoResource } else { BufferFailure::Other })
             }
         }
     }
@@ -18732,6 +18814,15 @@ mod lazy_touch_and_submit_tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn repeated_cpu_fills_wait_before_the_first_occurrence() {
+        let mut plan = std::collections::HashMap::new();
+        plan_cpu_fill(&mut plan, 77, 1, 12, 20);
+        plan_cpu_fill(&mut plan, 77, 3, 12, 20);
+        assert!(matches!(plan.get(&77), Some(Planned::Wait(1, 12, 20))));
+        assert_eq!(plan.len(), 1);
+    }
+
+    #[test]
     fn touch_ranges_match_sorting_all_ranges_and_release_bridged_storage() {
         let choices = [(0, 5), (5, 8), (1, 2), (3, 3), (8, 13), (16, 20), (0, 20), (usize::MAX - 1, usize::MAX)];
         for mut code in 0..choices.len().pow(4) {
@@ -19119,70 +19210,36 @@ mod borderless_tests {
     }
 }
 
-/// Deduplicates upload buffers by key and sums each unique buffer's width
-/// once (larpcity/larp#5399).
-fn dedup_buffers_by_key<T>(
-    buffers: impl IntoIterator<Item = T>,
-    mut key_of: impl FnMut(&T) -> usize,
-    mut bytes_of: impl FnMut(&T) -> usize,
-) -> (Vec<T>, usize) {
-    let mut seen = FastSet::default();
-    let mut unique = Vec::new();
-    let mut total_bytes = 0usize;
-    for buffer in buffers {
-        if seen.insert(key_of(&buffer)) {
-            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
-            unique.push(buffer);
-        }
-    }
-    (unique, total_bytes)
-}
-
-/// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
-/// uploads share arena buffers, and retiring the same buffer twice would
-/// count its `GetDesc().Width` twice for the reaper budget and drop it
-/// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
-/// one retirement each counts each unique buffer's width once. `retire`
-/// itself is unchanged (larpcity/larp#5399).
-fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
-    let (unique, _bytes) = dedup_buffers_by_key(
-        buffers,
-        |b| b.as_raw() as usize,
-        |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
-        },
-    );
-    for buffer in unique {
-        retire(buffer);
-    }
-}
-
 #[cfg(test)]
-mod mips_retire_batch_tests {
-    use super::dedup_buffers_by_key;
+mod mip_texture_tests {
+    use super::{FastMap, MIP_SCAN, mip_texture_slot};
 
     #[test]
-    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct Buf {
-            ptr: usize,
-            bytes: usize,
+    fn mip_slots_survive_failed_resolutions_and_index_growth() {
+        let mut seen = Vec::new();
+        let mut index = FastMap::default();
+        let key = |i: usize| (i + 3) * 64;
+        let key_of = |value: &usize| *value;
+        for i in 0..=2 * MIP_SCAN {
+            let k = key(i);
+            let failed = mip_texture_slot(&mut seen, &mut index, k, key_of, || None);
+            assert_eq!(failed, None);
+            assert_eq!(seen.len(), i);
+            assert!(!index.contains_key(&k));
+            if i <= MIP_SCAN {
+                assert_eq!(index.capacity(), 0);
+            }
+            let slot = mip_texture_slot(&mut seen, &mut index, k, key_of, || Some(k));
+            assert_eq!(slot, Some(i));
+            if i >= MIP_SCAN {
+                assert_eq!(index.len(), i + 1);
+            }
+            for j in 0..=i {
+                let duplicate = || panic!("resolved twice");
+                let slot = mip_texture_slot(&mut seen, &mut index, key(j), key_of, duplicate);
+                assert_eq!(slot, Some(j));
+            }
         }
-
-        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
-        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
-        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
-
-        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
-
-        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
-        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
-
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
-        assert!(empty.is_empty());
-        assert_eq!(empty_bytes, 0);
     }
 }
 

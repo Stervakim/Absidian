@@ -353,8 +353,12 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put(CLOSE, &[]);
         self.closed = true;
+        if self.recording.is_some() {
+            // CLOSE has no arguments. Hand off this final chunk ourselves,
+            // even if its last word reaches the usual recording limit.
+            self.words.push(CLOSE);
+        }
         self.hand_over();
     }
 }
@@ -1516,7 +1520,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
-    if prioritize && lists.len() > 1 {
+    let premark_batch = prioritize && lists.len() > 1;
+    if premark_batch {
         for &l in lists {
             if is_front(l)
                 && let Some(r) = &front(l).recording
@@ -1535,7 +1540,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let front = front(l);
         // Workers may take work while this loop closes the rest of the batch.
-        if prioritize && let Some(r) = &front.recording && !r.done() {
+        // A batch already published required for every unfinished recording.
+        // Workers only transition to done and cannot replace a front's recording.
+        // Only a singleton needs the mark here, immediately before close.
+        if prioritize && !premark_batch && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
@@ -2058,10 +2066,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    let mut args: smallvec::SmallVec<[u64; 10]> = smallvec::SmallVec::with_capacity(2 + gs.len());
+    args.push(u64::from(count));
+    args.push(1);
+    let mut blobs: smallvec::SmallVec<[&[u8]; 8]> = smallvec::SmallVec::with_capacity(gs.len());
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -2081,8 +2091,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -2326,7 +2334,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];
@@ -2931,6 +2939,32 @@ mod scheduler_tests {
         assert!(front.words.is_empty());
         assert_eq!(front.words.capacity(), 0);
         assert!(recording.remaining_work() > 0);
+    }
+
+    #[test]
+    fn closing_at_the_chunk_limit_keeps_no_replacement_buffer() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let target = chunk() - 1;
+        if (target - front.words.len()) % 2 != 0 {
+            front.put(Plain::DEPTH_BOUNDS as u64, &[0, 0]);
+        }
+        while front.words.len() < target {
+            front.put(Plain::TOPOLOGY as u64, &[4]);
+        }
+        assert_eq!(front.words.len(), target);
+        let recording = front.recording.clone().unwrap();
+        held(&recording.inner).scheduled = true;
+        let words = front.words.as_ptr();
+        front.close();
+        front.close();
+        assert_eq!(front.words.capacity(), 0);
+        let inner = held(&recording.inner);
+        assert_eq!(inner.chunks.len(), 1);
+        assert_eq!(inner.chunks[0].as_ptr(), words);
+        assert_eq!(inner.chunks[0].last(), Some(&CLOSE));
+        assert_eq!(recording.handed.load(Acquire), 1);
+        assert_eq!(recording.handed_words.load(Acquire), chunk() as u64);
     }
 }
 

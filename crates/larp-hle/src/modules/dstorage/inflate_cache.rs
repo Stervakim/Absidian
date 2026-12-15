@@ -182,7 +182,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
         // stores on padded input). Never publish these bytes on success.
         return Some((|| {
             let compressed = super::unpacked_source(request, 0)?;
-            let mut data = Scratch::intermediate(size as usize).map_err(|_| {
+            let mut data = Scratch::inflate_output(&compressed, size as usize).map_err(|_| {
                 super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
             })?;
             let Ok(n) = super::inflate(&compressed, &mut data) else {

@@ -133,6 +133,11 @@ pub(crate) fn base_dir(
 }
 
 pub(crate) fn shader_dir(root: &Path) -> Option<PathBuf> {
+    if crate::platform::R1_PORTABLE {
+        // The build machine's source tree must never be a fallback for a portable install.
+        let local = root.join("shader-replace");
+        return local.is_dir().then_some(local);
+    }
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     [root.join("shader-replace"), source_shaders]
         .into_iter()

@@ -5,6 +5,9 @@ edition = "2024"
 
 [workspace]
 
+[features]
+r1-portable = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

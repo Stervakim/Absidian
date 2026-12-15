@@ -450,8 +450,8 @@ struct Buffer {
 /// as zeros (`larp_hle` dstorage `into_destination`), and a buffer is read
 /// only once every byte of it has landed from requests that did not fail.
 /// The read's thread then neither zeroes nor faults pages in (14 ms in one
-/// frame of a trace, under the handles' lock). Off: zeroed bytes of their
-/// own, freed at the end, as before.
+/// frame of a trace, under the handles' lock). With the pool off or the
+/// read larger than the pool: exact-size zeroed bytes, freed at the end.
 struct Memory {
     at: *mut u8,
     len: usize,
@@ -471,10 +471,11 @@ unsafe impl Sync for Memory {}
 const MEMORY_ALIGN: usize = 64;
 /// The smallest size class of the pool: 4 KiB.
 const POOL_MIN_SHIFT: u32 = 12;
-/// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
-const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
+/// A class larger than the entire pool could never be returned to it.
+/// Use the exact-size, zeroed path instead of rounding up these reads.
+const POOL_CLASSES: usize = (POOL_BYTES.ilog2() - POOL_MIN_SHIFT + 1) as usize;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -1197,10 +1198,20 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
+    // Common in-order continuation. The last range has no successor to merge.
+    if let Some(mut tail) = landed.last_entry()
+        && *tail.get() == from
+    {
+        tail.insert(to);
+        return (to - from, false);
+    }
+    // Consume intersecting or adjacent ranges backwards, as before, but
+    // without building a temporary list under the mip write lock.
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
+    while let Some((&s, &e)) = landed.range(..=to).next_back() {
+        if e < from {
+            break;
+        }
         landed.remove(&s);
         twice |= s < to && e > from;
         before += e - s;
@@ -1252,7 +1263,13 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        // A whole first read completes and removes this buffer below. Avoid
+        // allocating a one-entry interval tree just to drop it immediately.
+        let (added, twice) = if from == 0 && len == size && b.covered == 0 {
+            (size, false)
+        } else {
+            cover(&mut b.landed, from, from + len)
+        };
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1356,6 +1373,9 @@ pub fn landed(into: Destination, ok: bool) {
     // holds it.
     drop(b);
     let mut pending = None;
+    // Once the first image is assembled, later mip reads cannot replace it.
+    // Keep ownership of any unused slices outside the mip lock.
+    let mut cpu_slices = d.cpu;
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1363,10 +1383,10 @@ pub fn landed(into: Destination, ok: bool) {
             queue([upload]);
         }
         queue(d.gpu);
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
         if r.range.cpu_read && r.cpu_image.is_none() {
+            for (slice, image) in cpu_slices.drain(..) {
+                r.cpu_slices.insert(slice, image);
+            }
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
@@ -1375,6 +1395,7 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         pending = advance_ready(&mut m.store, handle, r);
     });
+    drop(cpu_slices);
     confirm_allocations(pending);
 }
 
@@ -1780,8 +1801,8 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+    let mut cpu_parts = parts;
+    cpu_parts.retain(|&(level, slice, sub, f, rows, row_bytes, n)| {
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -1800,10 +1821,11 @@ fn detile(
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+            false
         } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+            true
         }
-    }
+    });
     if cpu_parts.is_empty() {
         return d;
     }
@@ -1822,14 +1844,20 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let local;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            local = relocated(layout, slice, offset, len, &pieces, shift);
+            (&local, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -2071,15 +2099,15 @@ fn complete(
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut copy = None;
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let mut kept = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).peekable();
+    if kept.peek().is_some() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
@@ -2104,6 +2132,7 @@ fn complete(
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<_> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -2598,7 +2627,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let pressure = Pressure {
         level: crate::cardmem::pressure_level(),
         over_target: card_over,
-        at_budget: figures.is_some_and(|(f, _)| f.used >= f.budget),
+        at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
     };
     Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
 }
@@ -2607,7 +2636,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
 /// target relaxes the allocator's fragmentation requirement.
 fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((f, threshold)) if always || f.used > threshold => Some(f.used > f.target()),
+        Some((f, threshold)) if f.budget != 0 && (always || f.used > threshold) => Some(f.used > f.target()),
         _ if always => Some(false),
         _ => None,
     }
@@ -2867,7 +2896,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     {
         let loading = record.loaded.as_mut().expect("new loaded record");
         record.shown = Some((0, shape.clone(), hosted.clone()));
-        if let Some(snapshot) = Snapshot::reserve(bytes) {
+        if let Some(snapshot) = Snapshot::reserve(bytes, shape.layout().size) {
             let landing = Arc::new(Landing::default());
             loading.landing = Some(landing.clone());
             job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
@@ -2916,41 +2945,47 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 }
 
 /// Staged snapshots may use at most an eighth of the measured free RAM
-/// or commit headroom, whichever is lower, up to 256 MiB.
+/// or commit headroom, whichever is lower, up to 256 MiB. STAGED tracks
+/// the admitted placement bytes, an upper bound on copied payload bytes.
 const STAGED_MAX: u64 = 256 << 20;
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
 fn staged_cap() -> usize {
-    crate::host::available_physical_ram()
-        .into_iter()
-        .chain(crate::host::available_commit_headroom())
-        .min()
-        .map_or(0, |free| (free / 8).min(STAGED_MAX) as usize)
+    crate::pipeline::avail_memory_headroom()
+        .map_or(0, |(commit, physical)| (commit.min(physical) / 8).min(STAGED_MAX) as usize)
 }
 
-struct Snapshot(Vec<u8>);
+struct Snapshot {
+    bytes: Vec<u8>,
+    /// Original placement length, including padding. Keep admission and
+    /// queue pressure conservative even when we copy fewer bytes.
+    charge: usize,
+}
 
 impl Snapshot {
-    fn reserve(bytes: &[u8]) -> Option<Self> {
+    fn reserve(bytes: &[u8], layout_size: u64) -> Option<Self> {
         let cap = staged_cap();
+        let charge = bytes.len();
         STAGED
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
+            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(charge).filter(|&next| next <= cap))
             .ok()?;
-        let mut snapshot = Vec::new();
-        if snapshot.try_reserve_exact(bytes.len()).is_err() {
-            STAGED.fetch_sub(bytes.len(), Relaxed);
-            return None;
-        }
-        snapshot.extend_from_slice(bytes);
-        Some(Self(snapshot))
+        // Only the deferred detiler sees this copy. Keep short placements
+        // intact; row readers and page bookkeeping use the original extent.
+        let layout_size = usize::try_from(layout_size).unwrap_or(usize::MAX);
+        let payload = &bytes[..charge.min(layout_size)];
+        // Own the charge before the fallible allocation: Drop refunds it
+        // on failure as well as after detiling or a cancelled job.
+        let mut snapshot = Self { bytes: Vec::new(), charge };
+        snapshot.bytes.try_reserve_exact(payload.len()).ok()?;
+        snapshot.bytes.extend_from_slice(payload);
+        Some(snapshot)
     }
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let len = self.0.len();
-        drop(std::mem::take(&mut self.0));
-        STAGED.fetch_sub(len, Relaxed);
+        drop(std::mem::take(&mut self.bytes));
+        STAGED.fetch_sub(self.charge, Relaxed);
     }
 }
 
@@ -2990,7 +3025,7 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
 fn run_loaded_detile(handle: u64, job: LoadedDetile) {
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
-            let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
+            let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.bytes);
             publish_loaded_detile(handle, &job.hosted, upload, readback);
         }
     }));
@@ -4078,6 +4113,9 @@ mod kept_limit_tests {
         assert_eq!(compaction_mode(Some(" Always ")), CompactionMode::Always);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
+        let invalid = Figures { budget: 0, system: 0, used: 4 << 30 };
+        assert_eq!(compaction_pressure(Some((invalid, 0)), false), None);
+        assert_eq!(compaction_pressure(Some((invalid, 0)), true), Some(false));
         let f = Figures { budget: 16 << 30, system: 16 << 30, used: 8 << 30 };
         let threshold = compaction_threshold_for(f, false);
         assert_eq!(compaction_pressure(Some((f, threshold)), false), None);
@@ -4145,6 +4183,14 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn reads_above_the_retention_limit_do_not_round_up() {
+        assert_eq!(class_of(POOL_BYTES), Some((POOL_CLASSES - 1, POOL_BYTES)));
+        assert_eq!(class_of(POOL_BYTES + 1), None);
+        assert_eq!(class_of(POOL_BYTES + 4096), None);
+        assert_eq!(class_of(usize::MAX), None);
+    }
+
+    #[test]
     fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
         let mut pool = Pool::new();
         assert_eq!(pool.take(3, 32 << 10), None);
@@ -4158,11 +4204,21 @@ mod read_pool_tests {
         assert_eq!(pool.take(3, 32 << 10), None);
         assert_eq!(pool.bytes, 0);
         // Past the cap, the caller frees the block.
-        let big = POOL_BYTES / 2;
-        assert!(pool.give(15, big, 0x10_0000));
-        assert!(pool.give(15, big, 0x20_0000));
+        let (half, big) = class_of(POOL_BYTES / 2).unwrap();
+        assert!(pool.give(half, big, 0x10_0000));
+        assert!(pool.give(half, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+        assert_eq!(pool.take(half, big), Some(0x20_0000));
+        assert_eq!(pool.take(half, big), Some(0x10_0000));
+        // A maximum-sized block fits only if the entire allowance is free.
+        let (full, cap) = class_of(POOL_BYTES).unwrap();
+        assert!(pool.give(0, 4096, 0x3000));
+        assert!(!pool.give(full, cap, 0x40_0000));
+        assert_eq!(pool.take(0, 4096), Some(0x3000));
+        assert!(pool.give(full, cap, 0x40_0000));
+        assert_eq!(pool.take(full, cap), Some(0x40_0000));
+        assert_eq!(pool.bytes, 0);
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

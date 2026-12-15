@@ -32,6 +32,11 @@ pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 // the sorted release manifest (name, NUL, binary SHA-256), including the
 // guarded variant. Regenerate with bundled_shader_fingerprint when shipping
 // changed replacements. Launcher-only builds never read Cargo's DXC outputs.
+// R1 ships the same 182-file release manifest built locally with pinned DXC.
+// Keep the full name/size/content checks. Stock builds retain the upstream pin.
+#[cfg(all(windows, feature = "r1-portable"))]
+const SHADER_PACK_SHA256: &str = "85692dc5cb553d1cc4e08c02b095f81393f20c7ce9c8c7050400d73c97a884ff";
+#[cfg(not(all(windows, feature = "r1-portable")))]
 const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
@@ -147,6 +152,10 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         }
         return check;
     }
+    // Keep an intact, independently readable pin in the R1 executable even when
+    // LLVM vectorizes the fixed-length comparison into two swapped 32-byte blocks.
+    #[cfg(all(windows, feature = "r1-portable"))]
+    std::hint::black_box(SHADER_PACK_SHA256);
     let issue = match bundled_fingerprint(&dir) {
         Ok(hash) if hash == SHADER_PACK_SHA256 => {
             if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {

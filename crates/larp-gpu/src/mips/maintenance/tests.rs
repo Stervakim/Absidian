@@ -209,6 +209,17 @@ fn worker_completes_its_scan_after_contention_while_submission_skips_it() {
 }
 
 #[test]
+fn zen3_limits_keep_emergency_capacity() {
+    let limit = |level, at_budget| Limits::paced(Caller::Worker, Pressure {
+        level, over_target: false, at_budget,
+    }, true);
+    assert_eq!(limit(0, false).max_textures, 6);
+    assert_eq!(limit(1, false).max_bytes, 16 << 20);
+    assert_eq!(limit(2, false).max_textures, COMPACT_MOST_TEXTURES);
+    assert_eq!(limit(0, true).max_bytes, COMPACT_MOST_BYTES);
+}
+
+#[test]
 fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurrent_readers() {
     let (m, _, _) = fixture(1, true);
     let lock = RwLock::new(Some(m));

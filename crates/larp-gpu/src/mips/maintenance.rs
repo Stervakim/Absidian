@@ -350,8 +350,18 @@ impl Limits {
     }
 
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
+        static SMOOTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let smooth = *SMOOTH.get_or_init(|| std::env::var("LARP_ZEN3_COMPACT").as_deref() == Ok("1"));
+        Self::paced(caller, pressure, smooth)
+    }
+
+    fn paced(caller: Caller, pressure: Pressure, smooth: bool) -> Self {
         let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
-        let (max_textures, max_bytes) = if under_pressure {
+        // Bound remakes during mild pressure. Retain the full emergency
+        // throughput at budget, or when the pressure controller escalates.
+        let (max_textures, max_bytes) = if smooth && !pressure.at_budget && pressure.level <= 1 {
+            if under_pressure { (24, 16 << 20) } else { (6, COMPACT_CALM_BYTES) }
+        } else if under_pressure {
             (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
         } else {
             (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES)

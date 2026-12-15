@@ -108,3 +108,56 @@ fn dropping_a_split_read_without_landing_it_leaves_the_change_pending() {
     landed(destination(at, HALF), false);
     release(handle);
 }
+
+#[test]
+fn coverage_matches_disjoint_bytes_for_adjacent_split_and_overlapping_reads() {
+    // Every possible set of already landed bytes and every positive-length
+    // next read. Exercise bridges, duplicates, earlier/later halves and gaps.
+    const WIDTH: usize = 9;
+    let intervals = |mask: usize| {
+        let mut out = BTreeMap::new();
+        let mut i = 0;
+        while i < WIDTH {
+            if mask & (1 << i) == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < WIDTH && mask & (1 << i) != 0 {
+                i += 1;
+            }
+            out.insert(start, i);
+        }
+        out
+    };
+    for mask in 0..(1usize << WIDTH) {
+        let original = intervals(mask);
+        for start in 0..WIDTH {
+            for end in start + 1..=WIDTH {
+                let bytes = (1 << end) - (1 << start);
+                let mut landed = original.clone();
+                let got = cover(&mut landed, start, end);
+                assert_eq!(got, ((bytes & !mask).count_ones() as usize, (bytes & mask) != 0));
+                assert_eq!(landed, intervals(mask | bytes));
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelled_whole_read_releases_its_hold_without_uploading() {
+    let handle = open_volume();
+    let at = read_into(handle, 0, (2 * HALF) as u64) as usize;
+    let whole = destination(at, 2 * HALF);
+    issued(handle);
+    let memory = with_mips(|m| Arc::downgrade(&m.buffers[&at].memory));
+    landed(whole, false);
+    assert!(!reads_pending(handle));
+    assert!(memory.upgrade().is_none());
+    with_mips(|m| {
+        let r = mip_record(m, handle).unwrap();
+        assert!(r.changes.is_empty());
+        assert!(r.shown.is_none() && r.cpu_image.is_none());
+    });
+    release(handle);
+}

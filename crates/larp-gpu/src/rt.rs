@@ -2864,6 +2864,48 @@ fn remove_stale(stale: &[(u64, u64)]) {
     }
 }
 
+const INLINE_TITLES: usize = 32;
+
+/// Return true on the first visit to each title address in this bind.
+/// Slots can share an address but show different generations, so only
+/// the lookup in `readers` is shared, never the per-slot holds.
+fn heap_title_filter(slots: usize) -> impl FnMut(u64) -> bool {
+    let mut inline = [0; INLINE_TITLES];
+    let mut len = 0;
+    let mut index = crate::host::FastSet::default();
+    move |title| {
+        if index.is_empty() {
+            if inline[..len].contains(&title) {
+                return false;
+            }
+            if len < inline.len() {
+                inline[len] = title;
+                len += 1;
+                return true;
+            }
+            // Avoid repeated growth on a burst, but bound the initial
+            // reservation when many slots name the same few structures.
+            index.reserve(slots.min(64));
+            index.extend(inline.iter().copied());
+        }
+        index.insert(title)
+    }
+}
+
+#[test]
+fn heap_title_filter_matches_first_visits_across_the_inline_limit() {
+    let mut titles = vec![0, u64::MAX, 0, 1 << 32, u64::MAX];
+    for i in 1..=8 * INLINE_TITLES as u64 {
+        let title = i << 16;
+        titles.extend([title, 0, title, u64::MAX, 1 << 32]);
+    }
+    let mut first = heap_title_filter(titles.len() * 2);
+    let mut expected = BTreeSet::new();
+    for &title in titles.iter().chain(titles.iter().rev()) {
+        assert_eq!(first(title), expected.insert(title), "{title:#x}");
+    }
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
@@ -2892,7 +2934,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .unwrap_or_default();
     refresh_handles(unmade);
     let slots: Vec<_> = heap_slots().as_ref().map(|s| s.by_handle.values().cloned().collect()).unwrap_or_default();
-    let mut titles = BTreeSet::new();
+    let mut first_title = heap_title_filter(slots.len());
     let mut shown = 0usize;
     for (title, now) in slots {
         if let Some(now) = now {
@@ -2903,7 +2945,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                 list.keep(&now.resource);
             }
         }
-        if titles.insert(title) {
+        if first_title(title) {
             for g in readers(title) {
                 keep_generation(list, g);
             }
@@ -4929,7 +4971,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
-    let mut before = Vec::new();
+    let mut before = smallvec::SmallVec::<[_; 2]>::new();
     if !passes {
         // Unknown title inputs, prior traversals, scratch and position-pool reads.
         before.push(uav_barrier());
@@ -4963,32 +5005,48 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
-            desc.ScratchAccelerationStructureData = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            if batch.as_mut().is_some_and(|batch| {
-                batch.push(
-                    jobs[*k].top,
-                    desc.DestAccelerationStructureData,
-                    result_size,
-                    desc.ScratchAccelerationStructureData,
-                    scratch_size,
-                )
-            }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
-            }
-            let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s.index),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+        // Select once, outside the hot loop. Both trackers feed the exact
+        // same build, post-build and barrier calls, in the same list order.
+        macro_rules! record_batch {
+            ($tracker:expr) => {{
+                let mut batch = $tracker;
+                // All destinations and scratch are fixed and held through this loop.
+                // Reuse only the CPU descriptions, never skip a dependency or a call.
+                let mut inter_build = None;
+                for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+                    desc.ScratchAccelerationStructureData = match at {
+                        Ok(title) => title,
+                        Err(offset) => base + offset,
+                    };
+                    if batch.as_mut().is_some_and(|batch| {
+                        batch.push(
+                            jobs[*k].top,
+                            desc.DestAccelerationStructureData,
+                            result_size,
+                            desc.ScratchAccelerationStructureData,
+                            scratch_size,
+                        )
+                    }) {
+                        let barriers = inter_build.get_or_insert_with(|| build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                        l4.ResourceBarrier(barriers);
+                    }
+                    let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: post_gpu + 8 * u64::from(s.index),
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    });
+                    l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+                }
+            }};
+        }
+        if inline_builds(descs.len()) {
+            record_batch!(Some(InlineBuildBatch::default()));
+        } else {
+            record_batch!((descs.len() > 1).then(BuildBatch::default));
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
-        let mut after = vec![uav_barrier()];
+        let mut after = smallvec::SmallVec::<[_; 2]>::new();
+        after.push(uav_barrier());
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
@@ -5068,6 +5126,83 @@ impl BuildBatch {
         self.results.insert(dest, dest_end);
         self.scratch.insert(scratch, scratch_end);
         barrier
+    }
+}
+
+/// Four pairs need 128 bytes of inline storage. The upper limit bounds the
+/// linear search. Only CPU overlap decisions, never cached AS or GPU data.
+const INLINE_BUILDS: usize = 4;
+
+fn inline_builds(count: usize) -> bool {
+    (2..=INLINE_BUILDS).contains(&count)
+}
+
+#[derive(Default)]
+struct InlineBuildBatch {
+    top: Option<bool>,
+    spans: smallvec::SmallVec<[[u64; 4]; INLINE_BUILDS]>,
+}
+
+impl InlineBuildBatch {
+    #[inline]
+    fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        let dest_end = dest.saturating_add(result_size.max(1));
+        let scratch_end = scratch.saturating_add(scratch_size.max(1));
+        // In each of the two BuildBatch maps, previous ranges are disjoint:
+        // an intersection clears both before insertion. Testing every previous
+        // pair is equivalent to checking each predecessor. Keep all four
+        // directions, strict endpoints, saturating arithmetic and level changes.
+        let barrier = self.top.is_some_and(|old| old != top) || self.spans.iter().any(|&[d, de, s, se]| {
+            (d < dest_end && dest < de)
+                || (s < scratch_end && scratch < se)
+                || (d < scratch_end && scratch < de)
+                || (s < dest_end && dest < se)
+        });
+        if barrier {
+            self.spans.clear();
+        }
+        self.top = Some(top);
+        self.spans.push([dest, dest_end, scratch, scratch_end]);
+        barrier
+    }
+}
+
+#[cfg(test)]
+mod inline_build_tests {
+    use super::{BuildBatch, INLINE_BUILDS, InlineBuildBatch, inline_builds};
+
+    #[test]
+    fn no_tracker_for_single_build_and_no_spill_for_short_batches() {
+        assert!(!inline_builds(0));
+        assert!(!inline_builds(1));
+        assert!(inline_builds(2));
+        assert!(inline_builds(INLINE_BUILDS));
+        assert!(!inline_builds(INLINE_BUILDS + 1));
+        let mut batch = InlineBuildBatch::default();
+        for j in 0..INLINE_BUILDS as u64 {
+            assert!(!batch.push(false, j * 64, 64, 4096 + j * 64, 64));
+        }
+        assert!(!batch.spans.spilled());
+    }
+
+    #[test]
+    fn original_order_for_aliasing_levels_boundaries_and_saturating_addresses() {
+        let cases = [
+            (false, 0, 0, 64, 64), (false, 1, 63, 128, 64),
+            (false, 64, 1, 256, 1), (true, 0, 1, 64, 64),
+            (true, u64::MAX - 1, 128, 0, 1), (true, u64::MAX, 1, 1, 1),
+            (true, u64::MAX - 1, 0, 2, 1), (false, 128, 64, 128, 64),
+        ];
+        for count in 2..=INLINE_BUILDS {
+            for offset in 0..cases.len() {
+                let mut expected = BuildBatch::default();
+                let mut actual = InlineBuildBatch::default();
+                for i in 0..count {
+                    let (t, d, n, s, m) = cases[(offset + i) % cases.len()];
+                    assert_eq!(actual.push(t, d, n, s, m), expected.push(t, d, n, s, m));
+                }
+            }
+        }
     }
 }
 

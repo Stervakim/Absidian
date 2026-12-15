@@ -333,20 +333,11 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
+    let Some(placement) = crate::cardmem::may_place(size, &CARD_BYTES[0], most, crate::cardmem::PlacementKind::Card) else {
         *spilled = true;
         return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        *spilled = true;
-        return None;
-    }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-    }
-    buffer
+    };
+    placement.finish(host.try_uav_buffer(crate::hostmem::Pool::Copies, size))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -434,22 +425,20 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
+    // Unsupported GPU upload heaps cannot produce a window on the card.
+    if !host.card_mapped_supported() {
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
-    if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-    } else {
-        MAPPED[1].fetch_add(1, Ordering::Relaxed);
-    }
-    made
+    let Some(placement) = crate::cardmem::may_place(
+        size, &MAPPED[0], WINDOW_MAPPED_MOST, crate::cardmem::PlacementKind::Mapped,
+    ) else {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled();
+        return None;
+    };
+    let made = placement.finish(host.try_card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true))?;
+    MAPPED[1].fetch_add(1, Ordering::Relaxed);
+    Some(made)
 }
 
 /// The copies in the card's memory whose CPU side changed since they were

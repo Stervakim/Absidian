@@ -1464,7 +1464,7 @@ impl std::ops::Deref for SourceBytes<'_> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = Scratch::intermediate(request.intermediate_size as usize)
+        let mut packed = Scratch::inflate_output(&source, request.intermediate_size as usize)
             .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
         let n = inflate(&source, &mut packed)
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;

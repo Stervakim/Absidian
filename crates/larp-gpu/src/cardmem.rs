@@ -174,9 +174,27 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     placed: u64,
+    generation: u64,
+    // Bytes of ordinary attempts, including failed ones. Extra attempts
+    // count against placed only, so they cannot spend the same room twice.
+    attempted: u64,
+    retry_below: [u64; 2],
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+impl Look {
+    const EMPTY: Self = Self {
+        frame: 0,
+        at: None,
+        figures: None,
+        heaps: 0,
+        placed: 0,
+        generation: 0,
+        attempted: 0,
+        retry_below: [u64::MAX; 2],
+    };
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look::EMPTY);
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -195,9 +213,12 @@ fn refresh_look(l: &mut Look) {
     l.figures = fresh_figures();
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
+    l.generation = l.generation.wrapping_add(1);
+    l.attempted = 0;
+    l.retry_below = [u64::MAX; 2];
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|f| f.budget != 0 && f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
 }
@@ -466,7 +487,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
-    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    // A zero budget is not a valid pressure sample. Do not shrink the title's
+    // elastic pool on this sample; real allocator refusals remain visible.
+    let next_budget = card.filter(|f| f.budget != 0)
+        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
@@ -583,22 +607,94 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget ([`placement_cap`]). Copies are made as
-/// the world loads, before its textures and targets are on the card: the
-/// fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
+/// Keep device-local copies and CPU-mapped windows independent after a failed create.
+#[derive(Clone, Copy)]
+pub(crate) enum PlacementKind {
+    Card,
+    Mapped,
+}
+
+/// One in-flight allocation. Complete it once, outside the sampling lock.
+#[must_use]
+pub(crate) struct Placement<'a> {
+    pool: &'a AtomicU64,
+    kind: PlacementKind,
+    bytes: u64,
+    generation: u64,
+}
+
+impl Placement<'_> {
+    /// Success transfers the local charge to the shadow. A resource that
+    /// was made but failed to map still counts against this sample, just
+    /// as one whose CPU mirror fails afterwards. Do not query DXGI here.
+    pub(crate) fn finish<T>(self, outcome: Result<T, crate::host::BufferFailure>) -> Option<T> {
+        match outcome {
+            Ok(buffer) => Some(buffer),
+            Err(failure) => {
+                let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(failure, crate::host::BufferFailure::NoResource)
+                    && self.generation == look.generation && look.figures.is_some()
+                {
+                    look.placed -= self.bytes;
+                    let below = &mut look.retry_below[self.kind as usize];
+                    *below = (*below).min(self.bytes);
+                }
+                self.pool.fetch_sub(self.bytes, Relaxed);
+                None
+            }
+        }
+    }
+}
+
+/// Reserve a copy against the local pool and the current sample's placement
+/// cap ([`placement_cap`]). With no figures only the local limit applies.
+/// A receipt expires on every refresh, including [`HELD`] within one frame.
+pub(crate) fn may_place(
+    bytes: u64,
+    pool: &AtomicU64,
+    limit: u64,
+    kind: PlacementKind,
+) -> Option<Placement<'_>> {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
-        return false;
+    reserve_placement(&mut look, bytes, pool, limit, kind)
+}
+
+/// Check both limits under the existing look lock. A refused local charge
+/// cannot spend this sample's room, and a request waiting on the look must
+/// not take the local slot from a smaller one. No driver work here.
+fn reserve_placement<'a>(
+    look: &mut Look,
+    bytes: u64,
+    pool: &'a AtomicU64,
+    limit: u64,
+    kind: PlacementKind,
+) -> Option<Placement<'a>> {
+    let mut extra = false;
+    if let Some(f) = look.figures {
+        let capacity = placement_room_since(f, 0, upscaler_on());
+        if bytes > capacity.saturating_sub(look.placed) {
+            return None;
+        }
+        // Beyond the former budget (successful + in-flight + failed),
+        // allow at most one extra create per path per sample. On a path
+        // that failed, it must be smaller than every failed request.
+        extra = bytes > capacity.saturating_sub(look.attempted);
+        if extra && bytes >= look.retry_below[kind as usize] {
+            return None;
+        }
     }
-    look.placed += bytes;
-    true
+    pool.fetch_update(Relaxed, Relaxed, |n| n.checked_add(bytes).filter(|&next| next <= limit)).ok()?;
+    if look.figures.is_some() {
+        look.placed += bytes;
+        if extra {
+            // Claim before leaving LOOK: concurrent failures cannot multiply retries.
+            look.retry_below[kind as usize] = 0;
+        } else {
+            look.attempted += bytes;
+        }
+    }
+    Some(Placement { pool, kind, bytes, generation: look.generation })
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
@@ -804,6 +900,57 @@ mod tests {
         let (_, report) = window.observe(3 * SUMMARY_FRAMES, Some(Figures { used: 0, ..f }), 0).unwrap();
         assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (2, 1, 1, 15));
         assert_eq!(report.min_headroom_mb, Some(-1));
+    }
+
+    #[test]
+    fn placement_refusals_do_not_charge_either_pool() {
+        let f = Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB - (4 << 20) };
+        let mut look = Look { figures: Some(f), ..Look::EMPTY };
+        let full = AtomicU64::new(8 << 20);
+        let free = AtomicU64::new(0);
+        assert!(reserve_placement(&mut look, 4 << 20, &full, 8 << 20, PlacementKind::Card).is_none());
+        assert_eq!(full.load(Relaxed), 8 << 20);
+        assert!(reserve_placement(&mut look, 8 << 20, &free, 8 << 20, PlacementKind::Card).is_none());
+        assert_eq!(free.load(Relaxed), 0);
+        assert_eq!(look.placed, 0);
+        assert!(reserve_placement(&mut look, 4 << 20, &free, 8 << 20, PlacementKind::Card).is_some());
+        assert_eq!(free.load(Relaxed), 4 << 20);
+        assert_eq!(look.placed, 4 << 20);
+    }
+
+    #[test]
+    fn unsampled_placements_still_respect_the_local_limit() {
+        let mut look = Look::EMPTY;
+        let pool = AtomicU64::new(4 << 20);
+        assert!(reserve_placement(&mut look, u64::MAX, &pool, u64::MAX, PlacementKind::Card).is_none());
+        assert!(reserve_placement(&mut look, 8 << 20, &pool, 8 << 20, PlacementKind::Card).is_none());
+        assert!(reserve_placement(&mut look, 4 << 20, &pool, 8 << 20, PlacementKind::Card).is_some());
+        assert_eq!(pool.load(Relaxed), 8 << 20);
+        assert_eq!(look.placed, 0);
+    }
+
+    #[test]
+    fn only_a_fitting_request_can_claim_the_last_slot() {
+        let f = Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB - (4 << 20) };
+        let look = Mutex::new(Look { figures: Some(f), ..Look::EMPTY });
+        let pool = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(8);
+        let accepted = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let bytes = if i < 4 { 8 << 20 } else { 4 << 20 };
+                let (look, pool, start, accepted) = (&look, &pool, &start, &accepted);
+                s.spawn(move || {
+                    start.wait();
+                    if reserve_placement(&mut look.lock().unwrap(), bytes, pool, 8 << 20, PlacementKind::Card).is_some() {
+                        accepted.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Relaxed), 1);
+        assert_eq!(pool.load(Relaxed), 4 << 20);
+        assert_eq!(look.lock().unwrap().placed, 4 << 20);
     }
 
     #[test]

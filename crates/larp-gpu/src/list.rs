@@ -218,14 +218,15 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    let list = if this.is_null() {
+        None
+    } else {
+        // SAFETY: the title passes one of our lists, closed: nothing records
+        // into it while the submission uses the iterator.
+        Some(unsafe { &*this.cast::<List>() })
+    };
+    list.into_iter().flat_map(|list| list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
 }
 
 /// Whether submission of this title list orders the whole batch behind
@@ -640,14 +641,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen = crate::host::FastMap::<This, Option<(usize, Vec<usize>)>>::default();
+    let mut seen = crate::host::FastMap::<This, Option<(usize, std::ops::Range<usize>)>>::default();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some(at) = seen.get(&this) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -680,29 +681,29 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
+        // Without any waits, these pieces occupy one consecutive range
+        // in the current part. Only that case can be replayed as a duplicate.
+        let first = parts.len() - 1;
+        let start = parts[first].1.len();
+        let pieces = earlier.into_iter().map(|part| {
+            (
+                part.waits,
+                Detached {
+                    host: part.host,
+                    _uploads: Vec::new(),
+                    _state: None,
+                },
+            )
+        });
+        let last = (
             gate,
             Detached {
                 host,
                 _uploads: uploads,
                 _state: Some(state),
             },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
+        );
+        for (waits, detached) in pieces.chain(std::iter::once(last)) {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
             }
@@ -711,9 +712,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            places.push(place);
         }
-        seen.insert(this, single.then(|| (parts.len() - 1, places)));
+        seen.insert(this, single.then(|| (first, start..parts[first].1.len())));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());

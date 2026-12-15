@@ -4217,8 +4217,8 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
+        self.from.as_ref().map(|(buffer, _, _)| buffer)
     }
 
     /// The upload buffer, and per subresource of the host texture the

@@ -22,10 +22,14 @@ use tauri::{State, async_runtime};
 
 /// The Linux shell owns the guest lifecycle, paths and preparation output.
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
-pub(crate) const UPDATES: bool = cfg!(windows);
+// This separately tested Windows package must not auto-replace itself with upstream.
+pub(crate) const R1_PORTABLE: bool = cfg!(all(windows, feature = "r1-portable"));
+pub(crate) const UPDATES: bool = cfg!(windows) && !R1_PORTABLE;
 pub(crate) fn authorize_update() -> Reply<()> {
     if UPDATES {
         Ok(())
+    } else if R1_PORTABLE {
+        Err("R1 portable: use a separate folder for another build.".into())
     } else {
         Err("Use the manual Linux release archive".into())
     }
@@ -61,13 +65,17 @@ pub(crate) struct Capabilities {
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
-        update_mode: "automatic",
+        update_mode: if R1_PORTABLE { "manual" } else { "automatic" },
         archive: "vodka-win64.zip",
         profile: true,
         agility: true,
         shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders"],
-        actions: vec!["play", "shaders", "profile", "update"],
+        actions: if R1_PORTABLE {
+            vec!["play", "shaders", "profile", "releases"]
+        } else {
+            vec!["play", "shaders", "profile", "update"]
+        },
         runtime_dir: root.clone(),
         core: c.paths.larp_exe.clone(),
         shader_dir: root.and_then(|r| crate::pcsetup::resolve_shader_replace_dir(c, &r)),

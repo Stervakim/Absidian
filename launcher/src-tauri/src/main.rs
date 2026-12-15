@@ -671,8 +671,8 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
-    // Keep the release identity in stripped ELF binaries under linker GC.
-    #[cfg(target_os = "linux")]
+    // Keep source identity in stripped ELF and R1 portable PE binaries.
+    #[cfg(any(target_os = "linux", all(windows, feature = "r1-portable")))]
     std::hint::black_box(concat!(
         "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
     ));

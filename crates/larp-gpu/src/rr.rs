@@ -494,11 +494,26 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
+// NVIDIA's two supported sources for virtual reflection motion. Do not feed
+// a missing distance/matrix pair to NGX during start-up or after a cut.
+fn reflection_inputs(motion: bool, hit: bool, camera: bool, projection: bool) -> bool {
+    motion || (hit && camera && projection)
+}
+
+#[test]
+fn zen3_reflection_input_contract() {
+    for mask in 0u32..16 {
+        let bit = |n: u32| mask & (1u32 << n) != 0;
+        assert_eq!(reflection_inputs(bit(0), bit(1), bit(2), bit(3)), mask % 2 == 1 || mask == 14);
+    }
+}
+
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    projection_valid: bool,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -544,6 +559,9 @@ pub(crate) fn gather(
         prepared_texture(list, addr, name, &mut held, render)
     };
     let view = view(&fresh);
+    static REQUIRE: OnceLock<bool> = OnceLock::new();
+    let strict = *REQUIRE.get_or_init(|| env_flag("LARP_RR_REQUIRE_REFLECTIONS").unwrap_or(false));
+    let complete = |mv: bool, hit: bool| !strict || reflection_inputs(mv, hit, view.is_some(), projection_valid);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -583,6 +601,9 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        if !complete(specular_mv.is_some(), hit_tex.is_some()) {
+            return fallback("waiting for reflection motion or hit distance and camera matrices");
+        }
         let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
@@ -622,12 +643,16 @@ pub(crate) fn gather(
             Err(why) => return fallback(&why),
         },
     };
-    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
+    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok())
+        .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
     let hit = hit_tex.filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
+    if !complete(specular_mv.is_some(), hit.is_some()) {
+        return fallback("waiting for reflection motion or hit distance and camera matrices");
+    }
     Some(Guides {
         albedo,
         specular,

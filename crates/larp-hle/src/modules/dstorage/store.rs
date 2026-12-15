@@ -34,7 +34,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -186,7 +186,9 @@ impl Loc {
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    // The writer outlives the source file. Share its immutable path instead
+    // of allocating a copy per queued BCPack record.
+    path: Arc<str>,
     bytes: Kept,
 }
 
@@ -627,7 +629,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     size: u64,
     time: u64,
@@ -640,7 +642,7 @@ impl FileId {
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = path.to_lowercase().into();
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -997,7 +999,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = path.to_lowercase().into();
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -1356,4 +1358,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn queued_entries_share_the_immutable_path_and_outlive_the_file() {
+        static LOCAL: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
+        let store = &*LOCAL;
+        let file = fake_file("G:\\data\\БОЛЬШОЙ\\TÊXTURES.RPF");
+        for offset in [0, 4] {
+            Wanted { key: fake_key(&file, offset, 4), file: &file }
+                .put(store.keep(&[0x5a; 4]).expect("reserve"));
+        }
+        let mut queue = store.queue.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(std::ptr::eq(&*queue[0].path, &*file.path));
+        assert!(std::ptr::eq(&*queue[1].path, &*file.path));
+        drop(file);
+        assert_eq!(&*queue[0].path, "g:\\data\\большой\\têxtures.rpf");
+        assert_eq!(queue[0].bytes.data, [0x5a; 4]);
+        queue.clear();
+        assert_eq!(store.pending.load(Relaxed), 0);
+    }
 }

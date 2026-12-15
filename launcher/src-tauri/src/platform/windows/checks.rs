@@ -509,7 +509,8 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
         if let Some(reason) = crate::cpu::incompatibility(exe) {
             checks.push(cpu_check(reason));
-        } else {
+        } else if !crate::platform::R1_PORTABLE {
+            // The profile probe can write user driver state. Do not run it on startup.
             checks.extend(check_nvprofile(&facts, exe, root));
         }
         checks.extend(check_gpu_preference(&facts, exe));

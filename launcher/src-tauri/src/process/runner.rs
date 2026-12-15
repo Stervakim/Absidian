@@ -278,7 +278,8 @@ impl Runner {
                 }
                 crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
-                if nvidia {
+                if nvidia && !crate::platform::R1_PORTABLE {
+                    // Avoid the launcher's automatic profile helper and elevation request.
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }

@@ -183,14 +183,16 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(
-    hosts: &[&super::HostList],
+fn summary<'a>(
+    hosts: impl Iterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
-) -> Summary {
+) -> (usize, Summary) {
     use super::Step;
     let mut s = Summary::default();
+    let mut count = 0;
     for h in hosts {
+        count += 1;
         let d = h.deferred();
         // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
@@ -242,7 +244,7 @@ fn summary(
             }
         }
     }
-    s
+    (count, s)
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -359,20 +361,18 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
+    let (counts, sums): (Vec<_>, Vec<_>) = lists.iter().map(|&list| {
+        let (count, mut summary) = summary(crate::list::host_lists_of(list), Some((&written, &by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
+        (count, summary)
+    }).unzip();
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
     let cuts = cut_bounds_with(&sums, parts(), threshold, || {
