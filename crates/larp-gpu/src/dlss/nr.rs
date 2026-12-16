@@ -49,6 +49,8 @@
 //! as it is; the title presents HDR10.
 
 mod runtime;
+#[cfg(feature = "v8-ntc-stable620-engineering")]
+pub(crate) use runtime::{file_id,local,open_component,resolved_path,same_location,sha256};
 mod timing;
 
 use crate::resource::HostTexture;

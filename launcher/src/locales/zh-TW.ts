@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Neural texture compression (NTC, experimental)": "神經網路材質壓縮（NTC，實驗性）",
+  "Collect textures": "收集材質",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "收集模式會儲存原始材質，供日後壓縮。開啟後，遊戲會在載入時解碼預先產生的 NTC 檔案。如果檔案遺失或解碼失敗，則使用原始 BCn 材質。畫質可能下降。",
   "Approx. VRAM fit": "預估顯示記憶體用量",
   "{0} / {1} GB usable": "{0} / {1} GB 可用",
   "Heavy VRAM": "顯示記憶體用量高",

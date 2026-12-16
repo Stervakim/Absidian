@@ -1609,6 +1609,61 @@ impl Taken {
     }
 }
 
+/// Exact read-only original source of a staged per-list record. This guard
+/// returns no provider handle and cannot bind anything. It cannot certify
+/// source heap writes outside the enforced COW path, material semantics,
+/// completion of a recording, or that its shader can use an NTC alternate.
+#[cfg(feature = "v8-ntc-stable-int8")]
+#[allow(dead_code, reason = "The explicit translated shader import is not yet a title caller.")]
+pub(crate) struct OrdinaryRecording {
+    source: crate::texevents::OrdinaryVersion,
+    view: View,
+    list_key: (u64, u64),
+    live: u64,
+    record_key: u64,
+}
+
+#[cfg(feature = "v8-ntc-stable-int8")]
+impl OrdinaryRecording {
+    /// Before use; a new record, reset, recycled list, or changed origination
+    /// demands the original route. Already submitted experimental GPU
+    /// snapshots must instead have their own fence-retained read-only owner.
+    pub(crate) fn is_current(&self, list: &crate::host::HostList, live: &Live, r: &Record) -> bool {
+        use_record(r) == self.record_key && list.refresh_key() == self.list_key
+            && live.serial() == self.live && self.live != 0 && !list.compute
+            && self.source.current_for(&self.view)
+    }
+}
+
+#[cfg(feature = "v8-ntc-stable-int8")]
+fn use_record(r: &Record) -> u64 {
+    u64::from(r.generation) << 32 | u64::from(r.i)
+}
+
+/// Bind provenance to the exact normal COW source that the staged read
+/// currently keeps, not to an arbitrary native view. Live ownership here
+/// protects the existing staging lookup. It grants no CPU-shadow, bundle,
+/// bindless, promoted-table or raw descriptor access.
+#[cfg(feature = "v8-ntc-stable-int8")]
+#[allow(dead_code, reason = "No translated shader producer attests title role and sampling yet.")]
+pub(crate) fn pin_ordinary_original(r: &Record, live: &Live, list: &crate::host::HostList)
+    -> Option<OrdinaryRecording>
+{
+    let list_key = list.refresh_key();
+    if list.compute || list_key.0 == 0 || live.serial() == 0 { return None; }
+    let Got::Staged(taken) = take(r, live) else { return None };
+    let Shows::Kept(kept) = taken.shows else { return None };
+    let kept: &Kept = live_ref(kept);
+    if kept.key != use_record(r) || !kept.is_texture { return None; }
+    let retained = kept.staged.resource.as_ref()?;
+    let source = crate::texevents::lookup_ordinary_version(&kept.view)?;
+    if !source.matches_retained_original(retained) { return None; }
+    let candidate = OrdinaryRecording {
+        source, view: kept.view.clone(), list_key, live: live.serial(), record_key: use_record(r),
+    };
+    candidate.is_current(list, live, r).then_some(candidate)
+}
+
 /// What a record's entry of a table's list is.
 pub(crate) enum Got {
     /// A staged view.

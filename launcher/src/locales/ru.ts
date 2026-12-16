@@ -1,5 +1,8 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Neural texture compression (NTC, experimental)": "Нейросетевое сжатие текстур (NTC, экспериментально)",
+  "Collect textures": "Сбор текстур",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "В режиме сбора игра сохраняет исходные текстуры для последующего сжатия. При включении NTC игра декодирует готовые файлы во время загрузки. Если файла нет или его не удалось прочитать, игра использует оригинал BCn. Возможны потери качества.",
   "Approx. VRAM fit": "Оценка расхода видеопамяти",
   "{0} / {1} GB usable": "{0} / {1} ГБ доступно",
   "Heavy VRAM": "Высокий расход видеопамяти",

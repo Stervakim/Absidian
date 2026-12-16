@@ -25,6 +25,10 @@ pub(crate) struct HostHeap {
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
     step: u32,
+    /// Exclusive bound of every normal visible/CPU-shadow descriptor. The
+    /// separate private recorder never turns its larger heap into HostHeap.
+    #[cfg(feature = "v8-private-ntc-import")]
+    public_size: u32,
     /// Slots mirroring the title's.
     count: u32,
     /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
@@ -515,6 +519,9 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// [`STAGED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
+/// Conservative maximum of the existing legacy probe policy, not a new cap.
+#[cfg(feature = "v8-ntc-lf1024-engineering")]
+pub(crate) fn engineer_max_legacy_views() -> u32 { UNCAPPED_VIEWS }
 
 // vkd3d can accept a larger heap even though replacement shaders still
 // require the portable layout (PR #204).
@@ -661,7 +668,31 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Same native allocation primitive for ordinary view/sampler heaps and
+/// the distinct exact-shader engineering capsule. It registers nothing.
+pub(crate) fn create_visible_descriptor_heap(
+    device: &ID3D12Device,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    count: u32,
+) -> windows::core::Result<ID3D12DescriptorHeap> {
+    // SAFETY: local complete descriptor, live selected device.
+    unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: kind, NumDescriptors: count,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
+    }) }
+}
+#[cfg(all(feature = "v8-private-ntc-import", feature = "v8-ntc-stable620-engineering"))]
+#[path = "ntc_private_tail.rs"]
+pub(crate) mod ntc_private_tail;
+
 impl HostHeap {
+    #[inline]
+    fn legacy_span(&self, first: u32, len: u32) -> bool {
+        #[cfg(feature = "v8-private-ntc-import")]
+        { first.checked_add(len).is_some_and(|end| end <= self.public_size) }
+        #[cfg(not(feature = "v8-private-ntc-import"))]
+        { let _ = (first, len); true }
+    }
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
@@ -675,16 +706,7 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
-            // SAFETY: plain heap creation.
-            let heap = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            };
+            let heap = create_visible_descriptor_heap(&host.device, kind, count);
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
@@ -844,6 +866,8 @@ impl HostHeap {
             shadow,
             gpu,
             step,
+            #[cfg(feature = "v8-private-ntc-import")]
+            public_size: size,
             count,
             dynamic,
             dynamic_base,
@@ -1715,6 +1739,7 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
+        if !self.legacy_span(index, 1) { return; }
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
@@ -1722,6 +1747,7 @@ impl HostHeap {
     /// for RTAS slots) for host slot `index` directly from system RAM.
     #[inline]
     pub(crate) fn slot_shift(&self, index: u32) -> u8 {
+        if !self.legacy_span(index, 1) { return 0; }
         self.shifts
             .as_ref()
             .and_then(|s| s.1.held.get(index as usize))
@@ -1731,12 +1757,14 @@ impl HostHeap {
     /// Records the encoded DXIL SRV/UAV shape of host slot `index`.
     #[inline]
     pub(crate) fn set_slot_shape(&self, index: u32, shape: u8) {
+        if !self.legacy_span(index, 1) { return; }
         write_slot_shape(self.shifts.as_ref().map(|s| &*s.1), index, shape);
     }
 
     /// Reads the recorded encoded DXIL SRV/UAV shape for host slot `index`.
     #[inline]
     pub(crate) fn slot_shape(&self, index: u32) -> u8 {
+        if !self.legacy_span(index, 1) { return 0; }
         self.shifts
             .as_ref()
             .and_then(|s| s.1.shape.get(index as usize))
@@ -2376,6 +2404,7 @@ impl HostHeap {
     /// Copies the view of slot `from` to slot `to` (a dynamic one a list
     /// holds), with what the heap's tables say of it.
     pub(crate) fn copy_slot(&self, to: u32, from: u32) {
+        if !self.legacy_span(to, 1) || !self.legacy_span(from, 1) { return; }
         let Some(host) = host() else { return };
         let Some(shadow) = &self.shadow else { return };
         // SAFETY: the dynamic destination is distinct from the source. Publish
@@ -2393,6 +2422,10 @@ impl HostHeap {
     /// Copies `from_slots` into consecutive dynamic slots starting at `first`
     /// in the CPU shadow, publishing each completed batch to the visible heap.
     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
+        #[cfg(feature = "v8-private-ntc-import")]
+        if !u32::try_from(from_slots.len()).ok().is_some_and(|n| self.legacy_span(first, n))
+            || from_slots.iter().any(|&i| !self.legacy_span(i, 1))
+        { return; }
         match from_slots {
             [] => return,
             &[from] => return self.copy_slot(first, from),
@@ -2508,12 +2541,14 @@ impl HostHeap {
 
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        assert!(self.legacy_span(index, 1), "ordinary descriptor index outside legacy heap");
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
     }
 
     pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        assert!(self.legacy_span(index, 1), "ordinary descriptor index outside legacy heap");
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -2521,6 +2556,7 @@ impl HostHeap {
 
     #[inline]
     fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        assert!(self.legacy_span(index, 1), "ordinary descriptor index outside legacy heap");
         self.shadow.as_ref().map_or_else(|| self.cpu(index), |shadow| shadow.at(index))
     }
 
@@ -2873,6 +2909,9 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
+                // This is a persistent title slot, not a private draw descriptor:
+                // made_ready, shader heap indexing and descriptor copies can all
+                // reuse it without seeing a stable provider's content revision.
                 let event = make_event_found(at, found.take());
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
@@ -2886,7 +2925,7 @@ impl HostHeap {
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
                     (Some(_), None) => {}
                 }
-                event.map(|(kept, _, shape)| (kept, 0, shape))
+                event.map(|event| (event.kept, 0, event.shape))
             } else {
                 match make_shaped(&view, at) {
                     Ok(kept) => kept,
@@ -3409,6 +3448,8 @@ pub(super) struct ViewShadow {
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: usize,
+    #[cfg(feature = "v8-private-ntc-import")]
+    public_size: u32,
 }
 
 impl ViewShadow {
@@ -3423,10 +3464,18 @@ impl ViewShadow {
         let heap = create()?;
         // SAFETY: the returned shadow owns this CPU-only heap.
         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
-        Ok(Some(Self { _heap: heap, cpu, step: step as usize }))
+        // A CPU clone carries the public bound, not a physical suffix.
+        #[cfg(feature = "v8-private-ntc-import")]
+        let public_size = unsafe { heap.GetDesc() }.NumDescriptors;
+        Ok(Some(Self { _heap: heap, cpu, step: step as usize,
+            #[cfg(feature = "v8-private-ntc-import")]
+            public_size,
+        }))
     }
 
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        #[cfg(feature = "v8-private-ntc-import")]
+        assert!(index < self.public_size, "descriptor index outside public CPU shadow");
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step }
     }
 }
@@ -4588,6 +4637,8 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                         }
                     }
                 }
+                #[cfg(feature = "v8-ntc-source-view")]
+                let asked = desc.as_ref().map(|w| w[0]);
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return Ok(None);
@@ -4609,6 +4660,13 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
+                #[cfg(feature = "v8-ntc-source-view")]
+                if let Some(link) = copy.source_view.as_deref() {
+                    match (asked, &desc) {
+                        (Some(asked), Some(d)) => crate::mips::source_srv(link, asked, view_words(d)),
+                        _ => crate::mips::unresolved_srv(link),
+                    }
+                }
                 let shape = srv_desc_shape(desc.as_ref(), Some(texture));
                 Some((Some(texture.clone()), 0, shape, None))
             } else if let (Some((data, len)), Some(desc)) =
@@ -4703,7 +4761,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return Ok(make_event(view, at).map(|(kept, _, shape)| (kept, 0, shape, None)));
+                return Ok(make_event(view, at).map(|event| (event.kept, 0, event.shape, None)));
             }
             if let Some(view) = placed_texture_with(view, true) {
                 let made = make_inner(&view, at);
@@ -4744,6 +4802,12 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
     })
 }
 
+/// The original placed resource and an ordinary retained descriptor.
+struct PlacedView {
+    kept: Kept,
+    shape: u8,
+}
+
 /// The host view of a placed texture of `crate::texevents`: of its entry's
 /// texture, with the view's levels moved to those it holds; with the entry's
 /// texture. `None` (a null view): no entry of the view's description at its
@@ -4751,7 +4815,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
 fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
+) -> Option<PlacedView> {
     make_event_found(at, crate::texevents::lookup(view))
 }
 
@@ -4761,7 +4825,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
-) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
+) -> Option<PlacedView> {
     let host = host()?;
     let (hosted, words) = match found {
         Ok(found) => found,
@@ -4793,12 +4857,21 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
+    // Every ordinary heap path publishes the native original. An alternate
+    // must not be written into a title CPU shadow: copied bundles, bindless
+    // indices and already recorded/in-flight lists can outlive any epoch check.
     crate::residency::settle(texture);
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
+    #[cfg(feature = "v8-ntc-source-view")]
+    if let Some(link) = hosted.source_view.as_deref() {
+        // Use the accepted host format, not a pre-fits format or an address.
+        // Observe an SRV creation request only: D3D12 returns no sample here.
+        crate::mips::source_srv(link, words[0], view_words(&desc));
+    }
     let shape = srv_desc_shape(Some(&desc), Some(texture));
-    Some((Some(texture.clone()), hosted, shape))
+    Some(PlacedView { kept: Some(texture.clone()), shape })
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

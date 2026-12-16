@@ -1634,7 +1634,7 @@ fn finish_readback(t: &At, item: usize) {
 /// What `tex_create_d3d_resource` does with the handle is the title's own;
 /// once it has returned the layer is told whether the memory field names
 /// the handle (a handle nothing names is released there by the layer).
-extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+extern "system" fn init_loaded<const PREFLIGHT: bool>(texture: u64, map: u64) -> u64 {
     let t = at();
     let c = &t.m.calls;
     let tex = texture as usize;
@@ -1683,13 +1683,22 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
             let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
-            Some(layer::hand_out_loaded(&layer::Loaded {
+            let placed = layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
                 row_prefix_len: (rows * words * 4) as usize,
-            }))
+            };
+            #[cfg(feature = "v8-ntc-runtime-preflight")]
+            let handle = if PREFLIGHT {
+                layer::hand_out_loaded_v8_preflight(&placed)
+            } else {
+                layer::hand_out_loaded(&placed)
+            };
+            #[cfg(not(feature = "v8-ntc-runtime-preflight"))]
+            let handle = layer::hand_out_loaded(&placed);
+            Some(handle)
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
         let mut placement = Block::<48>::new();
@@ -2645,7 +2654,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ("desc_write_texture_srv", &m.write_view, write_view as *const () as usize),
         ("desc_rewrite_texture_srv_mip_range", &m.rewrite_view, rewrite_view as *const () as usize),
         ("tex_hashed_texture_readback_once_q", &m.readback_once, readback_once as *const () as usize),
-        ("tex_init_loaded_q", &m.init_loaded, init_loaded as *const () as usize),
+        ("tex_init_loaded_q", &m.init_loaded, init_loaded::<false> as *const () as usize),
         ("tex_release", &m.release, release as *const () as usize),
         ("tex_bc_readback_sync_level0_q", &m.bc_level0, bc_level0 as *const () as usize),
         ("tex_wind_entry_level_readbacks_create_q", &m.wind_levels, wind_levels as *const () as usize),
@@ -2678,6 +2687,14 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
              mip levels only under handles, through their replacements",
             site.rva
         ));
+    }
+    // After both exact image/entry checks, choose a monomorphic handler once.
+    // The false handler and ordinary placements have no per-texture mode lookup.
+    #[cfg(feature = "v8-ntc-runtime-preflight")]
+    if layer::select_v8_loaded_texture_preflight() {
+        let loaded = replacements.iter_mut().find(|(name, _, _)| *name == "tex_init_loaded_q")
+            .expect("validated loaded texture hook");
+        loaded.2 = init_loaded::<true> as *const () as usize;
     }
     let _ = AT.set(At { m, base });
     for (name, site, hook) in sites {

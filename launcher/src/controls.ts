@@ -230,6 +230,13 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'ntcMode',
+    label: 'Neural texture compression (NTC, experimental)',
+    description: 'Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.',
+    control: 'select',
+    choices: [['off', 'Off'], ['collect', 'Collect textures'], ['on', 'On']],
+  },
+  {
     key: 'prepareMode',
     label: 'Shader preparation',
     description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
@@ -534,6 +541,7 @@ export const advancedEngineFields: string[] = [
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',
+  'ntcMode',
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',

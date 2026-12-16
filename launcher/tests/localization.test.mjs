@@ -372,6 +372,38 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
   await setLanguage('en', null)
 })
 
+test('NTC choices round trip in Advanced only when the launcher supplies this option', async () => {
+  const key = 'ntcMode'
+  const field = launchFields.find(f => f.key === key)
+  assert.equal(advancedEngineFields.filter(id => id === key).length, 1)
+  assert.equal(field.control, 'select')
+  assert.deepEqual(field.choices.map(([id]) => id), ['off', 'collect', 'on'])
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
+    'handleLaunchInput', 'setLaunchOptionValue']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { [key]: 'off' } }
+  const state = {
+    config, boot: { defaultLaunch: {} }, launchFields, dualsenseFields, hdrSliderFields,
+    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
+    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    saveConfig: async () => {},
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  assert.equal(state.renderLaunchFieldRow(field), '')
+  state.boot.defaultLaunch = { ...config.launch }
+  for (const code of ['ru', 'en']) {
+    await setLanguage(code, null)
+    for (const [value, label] of field.choices) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, key)
+      assert.equal(config.launch[key], value)
+      assert.equal(state.isLaunchModified(key), value !== 'off')
+      const row = state.renderLaunchFieldRow(field)
+      assert.ok(row.includes(esc(t(field.description))))
+      assert.ok(row.includes(`<option value="${value}" selected>${esc(t(label))}</option>`), code)
+    }
+  }
+})
+
 test('shader preparation modes are available in Advanced and use translated labels', async () => {
   const field = launchFields.find(field => field.key === 'prepareMode')
   assert.equal(field.control, 'select')

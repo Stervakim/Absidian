@@ -1,4 +1,7 @@
 export default {
+  "Neural texture compression (NTC, experimental)": "Sinir ağıyla doku sıkıştırma (NTC, deneysel)",
+  "Collect textures": "Dokuları topla",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "Toplama modu özgün dokuları daha sonra sıkıştırmak için kaydeder. Özellik açıldığında hazır NTC dosyaları yükleme sırasında çözülür. Dosya eksikse veya çözme başarısız olursa özgün BCn dokusu kullanılır. Kalite düşebilir.",
   "Approx. VRAM fit": "Tahmini VRAM kullanımı",
   "{0} / {1} GB usable": "{0} / {1} GB kullanılabilir",
   "Heavy VRAM": "Yüksek VRAM kullanımı",

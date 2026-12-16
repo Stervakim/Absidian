@@ -426,6 +426,17 @@ const MIP_HANDLE: usize = 3;
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
 pub(crate) struct Hosted {
+    // Owned by this exact allocation; never propagated on compaction.
+    #[cfg(feature = "v8-ntc-source-view")]
+    pub(crate) source_view: Option<Arc<crate::mips::mip_source_view::Link>>,
+    // One staged descriptor companion of this exact native allocation.
+    // Never propagated on compaction, already returned Kept refs survive.
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    pub(crate) ntc_publication: crate::stable_ntc::publication::Publication,
+    /// Only present on a fresh, optionally tracked ordinary mip COW owner;
+    /// never set on loaded, address-backed or relocated resources.
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    pub(crate) ordinary_snapshot: Option<Box<crate::mips::mip_frozen_original::State<crate::mips::mip_source_view::Source>>>,
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
@@ -677,6 +688,12 @@ impl Hosted {
 
     fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
         Hosted {
+            #[cfg(feature = "v8-ntc-source-view")]
+            source_view: None,
+            #[cfg(feature = "v8-ntc-stable-int8")]
+            ntc_publication: Default::default(),
+            #[cfg(feature = "v8-ntc-stable-int8")]
+            ordinary_snapshot: None,
             desc,
             title,
             made: OnceLock::new(),
@@ -697,7 +714,23 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let made = Hosted::make(shape, MIP_HANDLE)?;
+        #[cfg(feature = "v8-ntc-stable-int8")]
+        let made = {
+            let mut made = made;
+            let d = made.desc();
+            if crate::mips::observe_ordinary_snapshot()
+                && shape.levels() == (0, 0) && shape.layout().desc.mips == 1
+                && d.Format.0 == 80 && d.MipLevels == 1 && d.DepthOrArraySize == 1
+                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.SampleDesc.Count == 1 && d.SampleDesc.Quality == 0 && d.Flags.0 == 0
+            {
+                made.ordinary_snapshot = Some(Box::default());
+                made.source_view = Some(Arc::default());
+            }
+            made
+        };
+        Some(Arc::new(made))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -737,6 +770,12 @@ impl Hosted {
         let made = OnceLock::new();
         let _ = made.set(Some((texture, bytes)));
         Arc::new(Hosted {
+            #[cfg(feature = "v8-ntc-source-view")]
+            source_view: None,
+            #[cfg(feature = "v8-ntc-stable-int8")]
+            ntc_publication: Default::default(),
+            #[cfg(feature = "v8-ntc-stable-int8")]
+            ordinary_snapshot: None,
             desc: self.desc,
             title: self.title,
             made,
@@ -758,6 +797,45 @@ impl Hosted {
     /// (LarpCity PR #5691: heap compaction.)
     pub(crate) fn heap(&self) -> u64 {
         self.heap.load(Relaxed)
+    }
+
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    pub(crate) fn ntc_original_live(&self)->bool {
+        // The separate sampler fence establishes actual copy completion; this
+        // does not treat the first submission number as a completion proof.
+        let sent=self.sent.load(std::sync::atomic::Ordering::Acquire);
+        self.kind==MIP_HANDLE&&self.entries.load(Relaxed)!=0
+            && !self.left.load(Relaxed) && self.ready.load(Relaxed)
+            && sent!=0 && sent!=u64::MAX && self.queued.load(Relaxed)==0
+            && self.rest.0==(SHADER_READ.0|D3D12_RESOURCE_STATE_COPY_SOURCE.0)
+            && self.desc.Format.0==80
+            && self.desc.Flags.0==0
+    }
+
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    pub(crate) fn ntc_original_ref(&self)->Option<&ID3D12Resource> {
+        self.made.get()?.as_ref().map(|(r,_)|r)
+    }
+
+    #[inline]
+    pub(crate) fn ntc_original_will_change(&self) {
+        // Called under some registry locks: only atomic invalidation here.
+        // The private BC4 keeps its references until ordinary Hosted/Kept
+        // retirement. No native calls or drops while a lock is held.
+        #[cfg(feature = "v8-ntc-stable-int8")]
+        {
+            self.ntc_publication.invalidate();
+            if let Some(p) = self.ordinary_snapshot.as_ref() { p.invalidate(); }
+        }
+    }
+
+    /// MIPS writes go to the successor of a normal COW change. The optional
+    /// proof admits one independently captured upload only; later writes
+    /// preserve original renderer behavior but revoke future recording rights.
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    pub(crate) fn ntc_mip_write_queued(&self) {
+        self.ntc_publication.invalidate();
+        if let Some(p) = self.ordinary_snapshot.as_ref() { let _ = p.initial_write(); }
     }
 
     /// Its first drain's copy is behind every list: what is in it now is
@@ -893,6 +971,7 @@ impl Hosted {
     /// An entry that held it left the registry: it has left with the last.
     fn leave(&self) {
         if self.entries.fetch_sub(1, Relaxed) <= 1 {
+            self.ntc_original_will_change();
             self.entries.store(0, Relaxed);
             self.left.store(true, Relaxed);
         }
@@ -1882,6 +1961,7 @@ fn filled_watch() {
                 return;
             }
             FILLED[2].fetch_add(1, Relaxed);
+            hosted.ntc_original_will_change();
             let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
             let shards = texture_shards();
             with_queue(|q| q.enqueue(late, frame, shards));
@@ -2088,6 +2168,7 @@ pub(crate) fn placed(view: &View) {
             }
         }
         // Under the registry's lock: the queue's order is the registry's.
+        hosted.ntc_original_will_change();
         let late = Late::new(hosted, shape, address, ReadBy::Either);
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         let shards = texture_shards();
@@ -2244,6 +2325,52 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
 /// handle with no texture yet.
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
     with_registry(|r| find(r, view)).take()
+}
+
+/// Read-only provenance for one exact submitted ordinary COW source. Owns
+/// the captured Native object's Hosted, but not a raw descriptor, a GPU
+/// selector or a declaration that the title's sampler is compatible.
+#[cfg(feature = "v8-ntc-stable-int8")]
+pub(crate) struct OrdinaryVersion {
+    hosted: Arc<Hosted>,
+    serial: u64,
+    provenance: (crate::mips::mip_frozen_original::Origin, crate::mips::mip_source_view::Source),
+}
+#[cfg(feature = "v8-ntc-stable-int8")]
+impl OrdinaryVersion {
+    pub(crate) fn matches_retained_original(&self, retained: &ID3D12Resource) -> bool {
+        use windows::core::Interface as _;
+        self.hosted.made().is_some_and(|r| r.as_raw() == retained.as_raw())
+    }
+
+    pub(crate) fn current_for(&self, view: &View) -> bool {
+        lookup_ordinary_version(view).is_some_and(|again| {
+            Arc::ptr_eq(&again.hosted, &self.hosted) && again.serial == self.serial
+                && again.provenance == self.provenance
+        })
+    }
+}
+
+/// Read the same registry version used for placed texture lookup. A future
+/// command binding with authority must revalidate this immediately before
+/// the proper recording/submission boundary, never mutate an existing slot.
+#[cfg(feature = "v8-ntc-stable-int8")]
+pub(crate) fn lookup_ordinary_version(view: &View) -> Option<OrdinaryVersion> {
+    let View::Placed(false, key, desc) = view else { return None };
+    let handle = address(desc);
+    if !crate::mips::is_handle(handle) { return None; }
+    let key = crate::resource::placed_desc_key(key);
+    with_registry(|r| {
+        let entry = r.entries.get(&handle)?;
+        if entry.first != 0 || entry.serial == 0 { return None; }
+        let (hosted, w) = find_entry(Some(entry), handle, key, desc).texture.ok()?;
+        if (w[0], w[1], w[2], w[4], w[5], w[6], w[7]) != (80, 4, 5768, 0, 1, 0, 0) { return None; }
+        let provenance = hosted.ordinary_snapshot.as_ref()?.observed(handle)?;
+        if !crate::mips::observed_ordinary_input(hosted.source_view.as_deref()?) || !hosted.ready() {
+            return None;
+        }
+        Some(OrdinaryVersion { hosted, serial: entry.serial, provenance })
+    })
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view
@@ -3425,6 +3552,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
+                    e.hosted.ntc_original_will_change();
                     let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
                     q.enqueue(late, crate::frame::current(), shards);
                 }

@@ -44,6 +44,8 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+#[cfg(feature = "ntc-onload")]
+pub mod ntc;
 mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -91,6 +93,16 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+#[cfg(feature = "v8-ntc-stable-int8")]
+#[allow(dead_code, reason = "The native provider has no startup caller until paired GPU proof.")]
+mod stable_ntc;
+#[cfg(feature = "v8-ntc-stable-int8")]
+pub use stable_ntc::{start_policy::{Block as PrivateNtcBlock, Status as PrivateNtcStatus},
+    startup::private_ntc_startup_status};
+#[cfg(feature = "v8-ntc-stable620-engineering")]
+pub use stable_ntc::{lab::private_stable620_lab,lab_policy::LabMode};
+#[cfg(feature = "v8-ntc-lf1024-engineering")]
+pub use stable_ntc::{lab::private_stable620_tail_lab,lf1024_policy::TailMode};
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

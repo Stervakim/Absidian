@@ -89,6 +89,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check the local NTC pack with a synthetic BC4 texture, without a game.
+    #[cfg(feature = "ntc-onload")]
+    NtcCheck { #[arg(long)] collect: bool },
+    /// Isolated Stable 620 engineering evidence, never the game or normal Play.
+    #[cfg(feature = "v8-ntc-stable620-engineering")]
+    AbcentStable620Engineering {
+        #[arg(long, required_unless_present = "run", conflicts_with = "run")]
+        describe: bool,
+        #[arg(long, required_unless_present = "describe", conflicts_with = "describe")]
+        run: bool,
+    },
+    /// One owned LF1024-A stable renderer test, never a game or cache command.
+    #[cfg(feature = "v8-ntc-lf1024-engineering")]
+    AbcentStable620TailEngineering {
+        #[arg(long, required_unless_present = "run", conflicts_with = "run")]
+        describe: bool,
+        #[arg(long, required_unless_present = "describe", conflicts_with = "describe")]
+        run: bool,
+    },
+    /// Read the private native NTC gate without opening the title, runtime or caches.
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    AbcentNtcReadiness {
+        #[arg(long, value_enum)]
+        console: Console,
+    },
     /// Replay a private descriptor table trace on the CPU with the title closed.
     #[cfg(feature = "replay")]
     ReplayTables {
@@ -248,6 +273,30 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    let cli = {
+        let cli = Cli::parse();
+        #[cfg(feature = "v8-ntc-stable620-engineering")]
+        if let Command::AbcentStable620Engineering {describe,run:_} = &cli.command {
+            let mode=if *describe {larp_gpu::LabMode::Describe} else {larp_gpu::LabMode::Run};
+            let (exit,report)=larp_gpu::private_stable620_lab(mode);
+            println!("{report}");
+            std::process::exit(exit);
+        }
+        #[cfg(feature = "v8-ntc-lf1024-engineering")]
+        if let Command::AbcentStable620TailEngineering { describe, run:_ } = &cli.command {
+            let mode=if *describe {larp_gpu::TailMode::Describe} else {larp_gpu::TailMode::Run};
+            let (exit,report)=larp_gpu::private_stable620_tail_lab(mode);
+            println!("{report}");
+            std::process::exit(exit);
+        }
+        if let Command::AbcentNtcReadiness {console} = &cli.command {
+            let status = larp_gpu::private_ntc_startup_status(matches!(console, Console::SeriesX));
+            println!("{}", status.json());
+            return Ok(());
+        }
+        cli
+    };
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
@@ -282,11 +331,20 @@ fn main() -> Result<()> {
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
+    #[cfg(not(feature = "v8-ntc-stable-int8"))]
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });
     match cli.command {
+        #[cfg(feature = "ntc-onload")]
+        Command::NtcCheck { collect } => larp_gpu::ntc::exercise(collect),
+        #[cfg(feature = "v8-ntc-stable620-engineering")]
+        Command::AbcentStable620Engineering { .. } => unreachable!("lab already returned"),
+        #[cfg(feature = "v8-ntc-lf1024-engineering")]
+        Command::AbcentStable620TailEngineering { .. } => unreachable!("LF1024 lab already returned"),
+        #[cfg(feature = "v8-ntc-stable-int8")]
+        Command::AbcentNtcReadiness { .. } => unreachable!("read-only status already returned"),
         #[cfg(feature = "replay")]
         Command::ReplayTables { capture, out, iterations, workers } => {
             larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
@@ -352,16 +410,11 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
-            if execute {
-                mods::start_ultrawide(exe.parent());
-                mods::load_mods();
-            }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
         Command::Nvprofile => {
-            if cfg!(feature = "abcent-private-playtest") {
+            if cfg!(any(feature = "abcent-private-playtest", feature = "v8-preflight-alpha")) {
                 anyhow::bail!("NVIDIA profile changes are disabled in this build");
             }
             let status = larp_hle::nvprofile::command();
@@ -422,5 +475,27 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+}
+
+#[cfg(all(test, feature = "v8-ntc-stable-int8"))]
+mod private_ntc_cli_tests {
+    use super::*;
+    #[test]
+    fn readiness_cli_is_read_only_without_force_or_asset_inputs() {
+        let c=Cli::try_parse_from(["vodka","abcent-ntc-readiness","--console","series-x"]).unwrap();
+        assert!(matches!(c.command,Command::AbcentNtcReadiness{console: Console::SeriesX}));
+        for flag in ["--force","--receipt","--manifest","--execute"] {
+            assert!(Cli::try_parse_from(["vodka","abcent-ntc-readiness","--console","series-x",flag]).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_run_is_blocked_before_opening_title_even_without_execute() {
+        for execute in [false,true] {
+            let failure=run::run(std::path::Path::new("MUST_NOT_OPEN_TITLE.bin"),Unimplemented::Trap,
+                false,execute,Console::SeriesX,None,None,&[]).unwrap_err();
+            assert!(failure.to_string().contains("Play remains locked"));
+        }
     }
 }

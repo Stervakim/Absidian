@@ -1119,6 +1119,9 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    // Shared only by a loaded object's own original and its object views.
+    #[cfg(feature = "v8-ntc-source-view")]
+    pub(crate) source_view: Option<std::sync::Arc<crate::mips::mip_source_view::Link>>,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
@@ -1884,6 +1887,8 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            #[cfg(feature = "v8-ntc-source-view")]
+            source_view: None,
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,
@@ -2892,6 +2897,8 @@ pub(crate) extern "system" fn create_at_address(
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    #[cfg(feature = "v8-ntc-source-view")]
+    let mut observed = None;
     let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
@@ -2902,6 +2909,11 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         }
         crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
         crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        #[cfg(feature = "v8-ntc-source-view")]
+        crate::mips::AtHandle::Observed(texture, rest, link) => {
+            observed = Some(link);
+            (texture, rest)
+        }
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -2912,7 +2924,14 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    let host = HostTexture::at_handle(texture, rest);
+    #[cfg(feature = "v8-ntc-source-view")]
+    let host = {
+        let mut host = host;
+        host.source_view = observed;
+        host
+    };
+    let host = std::sync::Arc::new(host);
     let _ = resource.host.made.set((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)

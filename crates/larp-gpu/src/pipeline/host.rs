@@ -21,6 +21,12 @@ use windows::core::{Interface, PCSTR};
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[cfg(feature = "v8-private-ntc-import")]
+#[path = "ntc_private_root.rs"]
+mod ntc_private_root;
+#[cfg(all(feature = "v8-private-ntc-import", feature = "v8-ntc-stable620-engineering"))]
+pub(crate) use ntc_private_root::native::exact_tail_root;
+
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 

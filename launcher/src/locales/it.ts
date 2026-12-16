@@ -1,4 +1,7 @@
 export default {
+  "Neural texture compression (NTC, experimental)": "Compressione neurale delle texture (NTC, sperimentale)",
+  "Collect textures": "Raccogli texture",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "La raccolta salva le texture originali per comprimerle in seguito. Se attiva, la funzione decodifica i file NTC preparati durante il caricamento. Se manca un file o la decodifica fallisce, viene usata la texture BCn originale. La qualità può diminuire.",
   "Approx. VRAM fit": "Uso stimato della VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB utilizzabili",
   "Heavy VRAM": "Uso elevato di VRAM",

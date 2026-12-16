@@ -1,5 +1,8 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Neural texture compression (NTC, experimental)": "神经网络纹理压缩（NTC，实验性）",
+  "Collect textures": "收集纹理",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "收集模式会保存原始纹理，供之后压缩。开启后，游戏会在加载时解码预先生成的 NTC 文件。如果文件缺失或解码失败，则使用原始 BCn 纹理。画质可能下降。",
   "Approx. VRAM fit": "显存占用估算",
   "{0} / {1} GB usable": "{0} / {1} GB 可用",
   "Heavy VRAM": "显存占用高",

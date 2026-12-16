@@ -1,6 +1,9 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Neural texture compression (NTC, experimental)": "Compression neuronale des textures (NTC, expérimental)",
+  "Collect textures": "Collecter les textures",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "La collecte enregistre les textures originales pour les compresser plus tard. Une fois la fonction activée, les fichiers NTC préparés sont décodés au chargement. Si un fichier manque ou si le décodage échoue, la texture BCn originale est utilisée. La qualité peut diminuer.",
   "Approx. VRAM fit": "Utilisation estimée de la VRAM",
   "{0} / {1} GB usable": "{0} / {1} Go utilisables",
   "Heavy VRAM": "VRAM élevée",

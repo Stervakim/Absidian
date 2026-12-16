@@ -31,9 +31,21 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+ntc-onload = ["larp-gpu/ntc-onload", "abcent-private-playtest"]
+ntc-local-fixture = ["v8-ntc-stable620-engineering", "larp-gpu/ntc-local-fixture"]
 # Private baseline: disable application-initiated NVIDIA profile changes.
 abcent-private-playtest = ["larp-gpu/abcent-private-playtest"]
 replay = ["larp-gpu/replay"]
+v8-ntc-runtime-preflight = ["larp-gpu/v8-ntc-runtime-preflight"]
+v8-preflight-alpha = ["v8-ntc-runtime-preflight", "larp-gpu/v8-preflight-alpha"]
+# Private observational build. Never substitutes a texture or enables Play/cache.
+v8-ntc-source-view = ["v8-preflight-alpha", "larp-gpu/v8-ntc-source-view"]
+# Private native source ownership observation, intentionally not a launch preset.
+v8-ntc-native-custody = ["v8-ntc-source-view", "larp-gpu/v8-ntc-native-custody"]
+# Private ABI only, never a launch preset.
+v8-ntc-stable-int8 = ["abcent-private-playtest", "v8-ntc-native-custody", "larp-gpu/v8-ntc-stable-int8"]
+v8-ntc-stable620-engineering = ["v8-ntc-stable-int8", "larp-gpu/v8-ntc-stable620-engineering"]
+v8-ntc-lf1024-engineering = ["v8-ntc-stable620-engineering", "larp-gpu/v8-ntc-lf1024-engineering"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

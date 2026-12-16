@@ -1,0 +1,623 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 4cc0040..33373e0 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -984,6 +984,16 @@ impl UniformJoins {
+ }
+
+ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
++    lower_with_private_import(parts, false)
++}
++
++#[cfg(feature = "v8-private-ntc-import")]
++pub(super) fn lower_ntc_import_probe(parts: &Parts) -> Result<Lowered, ShaderError> {
++    lower_with_private_import(parts, true)
++}
++
++#[allow(unused_variables)]
++fn lower_with_private_import(parts: &Parts, permit_private_import: bool) -> Result<Lowered, ShaderError> {
+     let _zone = larp_tracy::zone!("shader: lower");
+     let shared = Shared::of(parts);
+     let mut bad = HashMap::new();
+@@ -1000,7 +1010,11 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+     loop {
+         // The kills are counted for the attempt that stands, not for each one tried.
+         LIVE_QUADS.set([0; 2]);
+-        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
++        #[allow(unused_mut)]
++        let mut attempt = Lower::new(parts, &shared, &bad, &ask, &together, &wavewise);
++        #[cfg(feature = "v8-private-ntc-import")]
++        { attempt.private_ntc_import = permit_private_import; }
++        match attempt.run() {
+             Ok(l) if shrunk < 2 && root_budget_guard() && root_overshoot(parts.native.stage, &l).is_some() => {
+                 let over = root_overshoot(parts.native.stage, &l).unwrap_or(0);
+                 if shrunk == 0 {
+@@ -1219,6 +1233,8 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
+
+ struct Lower<'a> {
+     s: Shader,
++    #[cfg(feature = "v8-private-ntc-import")]
++    private_ntc_import: bool,
+     x: &'a Parts<'a>,
+     shared: &'a Shared,
+     bad: &'a HashMap<Value, Why>,
+@@ -4010,6 +4026,8 @@ impl<'a> Lower<'a> {
+         });
+         Lower {
+             s,
++            #[cfg(feature = "v8-private-ntc-import")]
++            private_ntc_import: false,
+             x,
+             shared,
+             bad,
+@@ -5026,7 +5044,9 @@ impl<'a> Lower<'a> {
+             .map(|(&(slot, entry), &(t_reg, max_bytes))| (t_reg, slot, entry, max_bytes))
+             .collect();
+         promoted_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
+-        let emitted_table_srvs: HashSet<u8> = self.s.table_srvs.iter().map(|r| r.0).collect();
++        let emitted_table_srvs: HashSet<u8> = self.s.table_srvs.iter()
++            .filter(|r| r.0 == super::shader::PROMOTED_TABLE_SRV_SPACE)
++            .map(|r| r.1).collect();
+         let mut promoted_table_srvs: Vec<(u8, u8, u32, u8)> = self
+             .promoted_table_srvs
+             .iter()
+@@ -16048,6 +16068,20 @@ impl<'a> Lower<'a> {
+                 .used_kind(src)
+                 .is_some_and(|u| u.kind == ResourceType::Uav);
+         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
++        #[cfg(feature = "v8-private-ntc-import")]
++        let import_private = if self.private_ntc_import && self.table_place(src)
++            == Some(super::private_ntc_import::PROBE_PLACE)
++        {
++            if self.x.native.stage != HwStage::Cs || kind != 2 || coords != 2 || uav
++                || name != "image_sample_lz" || *dmask != 1 || *unorm || *a16 || *d16
++                || self.s.table_srvs.iter().any(|r| r.0 == super::private_ntc_import::SPACE)
++            {
++                return Err("unsupported or duplicated private SampleLevel import");
++            }
++            true
++        } else {
++            false
++        };
+         if let Some(op) = name.strip_prefix("image_atomic_") {
+             // GLC returns the old value. DXIL implements subtraction by adding
+             // the two's complement of the operand at the same width.
+@@ -16275,6 +16309,9 @@ impl<'a> Lower<'a> {
+         } else {
+             props
+         };
++        #[cfg(feature = "v8-private-ntc-import")]
++        let h = if import_private { self.s.private_ntc_srv_handle() } else { self.handle(site, src, false, load_props)? };
++        #[cfg(not(feature = "v8-private-ntc-import"))]
+         let h = self.handle(site, src, false, load_props)?;
+         let fu = self.s.m.undef(self.s.t.f32);
+         let iu = self.s.m.undef(self.s.t.i32);
+@@ -17063,6 +17100,36 @@ impl<'a> Lower<'a> {
+             .copied()
+             .ok_or("an untracked buffer")?;
+         let used = self.used_kind(src);
++        #[cfg(feature = "v8-private-ntc-import")]
++        if self.private_ntc_import {
++            use super::private_ntc_import::{OUTPUT_PLACE, OUTPUT_REGISTER};
++            // For this exact authored probe, the owner binds a four-byte raw
++            // output, not a title descriptor slot. No promoted table, heap
++            // index, stride, guest offset or shift is read from the title.
++            if self.x.native.stage != HwStage::Cs
++                || name != "buffer_store_dword" || typed || count != 1
++                || *offset != 0 || *offen || *idxen || format.is_some()
++                || !matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
++                || self.table_place(src) != Some(OUTPUT_PLACE)
++                || !used.is_some_and(|u| u.kind == ResourceType::Uav && u.stride == 0)
++                || !matches!(self.built_offset(src)?, (0, None))
++            {
++                return Err("unsupported private raw output store");
++            }
++            let [value] = self.vgprs(inst, data.as_ref().ok_or("private output data")?, 1)?
++                .try_into().map_err(|_| "private output must have one dword")?;
++            let h = self.s.root_uav_handle(OUTPUT_REGISTER as u8);
++            let void = self.s.t.void;
++            let zero = self.s.m.i32(0);
++            let undef = self.s.m.undef(self.s.t.i32);
++            let mask = self.s.m.i8(1);
++            let align = self.s.m.i32(4);
++            let at = self.begin_guarded(guard);
++            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140,
++                &[h, zero, undef, value, undef, undef, undef, mask, align]);
++            self.end_guarded(at, &[]);
++            return Ok(());
++        }
+         let scalar_uint = typed && !d16 && used.is_some_and(|u| {
+             u.kind == ResourceType::Uav
+                 && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 5f733bb..1e054cd 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -123,6 +123,8 @@ mod postfx;
+ pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+ mod rect;
+ mod sampler;
++#[cfg(feature = "v8-private-ntc-import")]
++pub mod private_ntc_import;
+ mod shader;
+ mod threading;
+ pub mod validator;
+diff --git a/crates/larp-shader/src/emit/private_ntc_import.rs b/crates/larp-shader/src/emit/private_ntc_import.rs
+new file mode 100644
+index 0000000..867ed2d
+--- /dev/null
++++ b/crates/larp-shader/src/emit/private_ntc_import.rs
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Engineering-only procedural shader. Never exported as a HostShader or
++//! put into the ordinary shader cache. No game shader, assets or vendor code.
++use super::{ShaderError, lower};
++use crate::{Container, FourCC, io, ir, resource, structure};
++use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
++
++/// One private read-only Texture2D<float4> descriptor, R selected at its only sample.
++pub const REGISTER: u32 = 0;
++pub const SPACE: u32 = 37;
++/// Reflected one-dword raw root UAV, in the engine's root view space.
++pub const OUTPUT_REGISTER: u32 = 1;
++pub const OUTPUT_SPACE: u32 = super::ROOT_CBV_SPACE;
++/// The reflected b0, space0 is one complete 4-dword cbuffer vector.
++pub const USER_DWORDS: u32 = 4;
++pub(super) const OUTPUT_PLACE: (u8, u32) = (1, 0);
++const TABLE: u8 = 2;
++const DWORD: u32 = 0;
++pub(super) const PROBE_PLACE: (u8, u32) = (TABLE, DWORD);
++
++pub struct ImportProbe {
++    dxil: Vec<u8>,
++    imported: bool,
++    static_samplers: Vec<[u32; 4]>,
++}
++impl ImportProbe {
++    pub fn dxil(&self) -> &[u8] { &self.dxil }
++    pub fn imported(&self) -> bool { self.imported }
++    pub fn static_samplers(&self) -> &[[u32; 4]] { &self.static_samplers }
++}
++
++const fn mov_scalar(dst: u32, op: u32) -> u32 {
++    0xbe80_0300 | dst << 16 | op
++}
++const fn load_scalar(dst: u32, base: u32, code: u32) -> [u32; 2] {
++    [0x3d << 26 | code << 18 | dst << 6 | base >> 1, 125 << 25]
++}
++fn probe_native(variant: u32, dmask: u32) -> NativeProgram {
++    let mut words = vec![mov_scalar(5, 128), mov_scalar(7, 128)];
++    words.extend(load_scalar(8, 4, 2));
++    words.extend(load_scalar(16, 6, 3));
++    // (u,v) from root constants.
++    for i in 0..4u32 {
++        words.push(0x7e00_0000 | (i + 1) << 17 | 1 << 9 | i);
++    }
++    // Known point/clamp sampler and no comparison/bias in the owned probe.
++    words.extend([mov_scalar(12, 255), 2 | 2 << 3 | 2 << 6,
++        mov_scalar(13, 128), mov_scalar(14, 128), mov_scalar(15, 128)]);
++    words.extend([
++        0x3c << 26 | variant << 18 | dmask << 8 | 1 << 3,
++        3 << 21 | 4 << 16 | 1,
++        0x38 << 26 | 0x1c << 18,
++        0x80 << 24 | 2 << 16,
++        0xbf81_0000,
++    ]);
++    NativeProgram {
++        stage: HwStage::Cs, wave64: false, vgprs: 8,
++        layout: vec![
++            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
++            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
++            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: TABLE },
++        ],
++        used: vec![
++            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
++                lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
++            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
++                lower_bound: 0, stride: 0, dwords: 8, user_data: 6, slot: TABLE },
++        ],
++        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
++        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
++    }
++}
++
++fn seal(dxil: &[u8]) -> Result<usize, ShaderError> {
++    let c = Container::parse(dxil)?;
++    let v = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("private import: PSV missing"))?.data;
++    let u32_at = |off| crate::dxbc::u32_at(v, off);
++    if u32_at(0)? != 48 || v.get(28) != Some(&5) || u32_at(56)? != 24 {
++        return Err(ShaderError::Malformed("private import: wrong PSV envelope"));
++    }
++    let count = u32_at(52)?;
++    if count > 64 { return Err(ShaderError::Malformed("private import: too many reflected resources")); }
++    let mut imported = 0usize;
++    for i in 0..count {
++        let start = 60 + i as usize * 24;
++        if u32_at(start + 4)? != SPACE { continue; }
++        if [u32_at(start)?, u32_at(start + 8)?, u32_at(start + 12)?,
++            u32_at(start + 16)?, u32_at(start + 20)?] != [3, REGISTER, REGISTER, 2, 0]
++        { return Err(ShaderError::Malformed("private import: unexpected reflected SRV")); }
++        imported += 1;
++    }
++    Ok(imported)
++}
++
++fn seal_private_abi(dxil: &[u8]) -> Result<(), ShaderError> {
++    let c = Container::parse(dxil)?;
++    let v = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("private import: PSV missing"))?.data;
++    let u32_at = |off| crate::dxbc::u32_at(v, off);
++    let sfi = c.part(FourCC::SFI0).ok_or(ShaderError::Malformed("private import: SFI missing"))?.data;
++    let bits = u64::from_le_bytes(sfi.try_into().map_err(|_| ShaderError::Malformed("private import: wrong SFI size"))?);
++    if bits & (0x0200_0000 | 0x0400_0000) != 0 || u32_at(52)? != 4 {
++        return Err(ShaderError::Malformed("private import: dynamic heap or unexpected binding"));
++    }
++    let mut records = [[0u32; 6]; 4];
++    for (i, record) in records.iter_mut().enumerate() {
++        for (k, word) in record.iter_mut().enumerate() {
++            *word = u32_at(60 + (i*6 + k)*4)?;
++        }
++    }
++    records.sort();
++    if records != [
++        [1, 0, 0, 0, 14, 0],
++        [2, 0, 0, 0, 13, 0],
++        [3, SPACE, REGISTER, REGISTER, 2, 0],
++        [7, OUTPUT_SPACE, OUTPUT_REGISTER, OUTPUT_REGISTER, 11, 0],
++    ] {
++        return Err(ShaderError::Malformed("private import: incomplete fixed ABI"));
++    }
++    Ok(())
++}
++
++fn build(native: NativeProgram, import: bool) -> Result<ImportProbe, ShaderError> {
++    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
++    let st = structure::structure(&p)?;
++    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
++    let io = io::raise(&p, &native)?;
++    let parts = lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
++        inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
++    let l = if import { lower::lower_ntc_import_probe(&parts)? } else { lower::lower(&parts)? };
++    if seal(&l.dxil)? != usize::from(import) {
++        return Err(ShaderError::Malformed("private import: reflected count mismatch"));
++    }
++    if import {
++        seal_private_abi(&l.dxil)?;
++        let dwords = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
++        if dwords != USER_DWORDS || l.user_data.iter().any(|u| u.slot != 0 || u.root != RootType::Constants
++            || u.index != u.dword) || l.samplers != [[146, 0, 0, 0]] {
++            return Err(ShaderError::Malformed("private import: wrong constants or static sampler"));
++        }
++    }
++    Ok(ImportProbe { dxil: l.dxil, imported: import, static_samplers: l.samplers })
++}
++
++/// Builds only this authored compute probe, not any title code.
++pub fn build_probe(import: bool) -> Result<ImportProbe, ShaderError> {
++    build(probe_native(0x27, 1), import)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn exact_private_texture_binding_and_original_layout_separate() {
++        let original = build_probe(false).expect("unmodified original probe");
++        let private = build_probe(true).expect("one exact private SRV");
++        assert!(!original.imported() && private.imported());
++        assert_eq!(seal(original.dxil()).unwrap(), 0);
++        assert_eq!(seal(private.dxil()).unwrap(), 1);
++        assert_ne!(original.dxil(), private.dxil());
++        // Integration test parses the LLVM symbol table for exact SampleLevel.
++    }
++
++    #[test]
++    fn private_variant_refuses_displaced_or_wider_output() {
++        for word_tweak in [4u32, 1 << 18] {
++            let mut probe = probe_native(0x27, 1);
++            let at = probe.code.len() - 12; // first dword of the authored store
++            let word = u32::from_le_bytes(probe.code[at..at + 4].try_into().unwrap());
++            probe.code[at..at + 4].copy_from_slice(&(word | word_tweak).to_le_bytes());
++            assert!(build(probe, true).is_err());
++        }
++    }
++
++    #[test]
++    fn private_variant_refuses_offset_mip_and_other_channels() {
++        for (opcode, dmask) in [(0x37, 1), (0x26, 1), (0x27, 3)] {
++            assert!(build(probe_native(opcode, dmask), true).is_err());
++        }
++    }
++}
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 91e83b8..cb587f6 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -394,8 +394,9 @@ pub(crate) struct Shader {
+     pub root_cbvs: Vec<(u8, V)>,
+     /// Root SRVs (raw buffers) read, likewise.
+     pub root_srvs: Vec<(u8, V)>,
+-    /// Tier-3 promoted 1-DWORD descriptor-table SRVs in [`PROMOTED_TABLE_SRV_SPACE`].
+-    pub table_srvs: Vec<(u8, u8, u8, V)>,
++    /// Typed 1-DWORD table SRVs: (register space, register, shape, component type, handle).
++    /// Normal promotions only use PROMOTED_TABLE_SRV_SPACE.
++    pub table_srvs: Vec<(u32, u8, u8, u8, V)>,
+     /// Promoted table samplers in [`PROMOTED_TABLE_SRV_SPACE`].
+     pub table_samplers: Vec<(u8, bool, V)>,
+     /// Promoted table UAVs in [`PROMOTED_TABLE_SRV_SPACE`].
+@@ -700,21 +701,31 @@ impl Shader {
+     /// The handle of a Tier-3 promoted 1-DWORD descriptor-table SRV `t<slot>` in
+     /// [`PROMOTED_TABLE_SRV_SPACE`], annotated with `props`, made in the entry block.
+     pub fn table_srv_handle(&mut self, slot: u8, props: (u32, u32)) -> V {
++        self.table_srv_handle_in(PROMOTED_TABLE_SRV_SPACE, slot, props)
++    }
++
++    #[cfg(feature = "v8-private-ntc-import")]
++    pub(super) fn private_ntc_srv_handle(&mut self) -> V {
++        use super::private_ntc_import::{REGISTER, SPACE};
++        self.table_srv_handle_in(SPACE, REGISTER as u8, (2, 0x409))
++    }
++
++    fn table_srv_handle_in(&mut self, space: u32, slot: u8, props: (u32, u32)) -> V {
+         let shape = (props.0 & 0xFF) as u8;
+         let comp_type = if shape == 11 {
+             0u8
+         } else {
+             (props.1 & 0xFF) as u8
+         };
+-        if let Some(&(_, _, _, h)) = self
++        if let Some(&(_, _, _, _, h)) = self
+             .table_srvs
+             .iter()
+-            .find(|r| r.0 == slot && r.1 == shape && r.2 == comp_type)
++            .find(|r| r.0 == space && r.1 == slot && r.2 == shape && r.3 == comp_type)
+         {
+             return h;
+         }
+         let r = self.m.i32(u32::from(slot));
+-        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(0)];
++        let bind = [r, r, self.m.i32(space), self.m.i8(0)];
+         let bind = self.m.aggregate(self.t.bind, &bind);
+         let f = self.m.bool(false);
+         let block = self.entry;
+@@ -730,7 +741,7 @@ impl Shader {
+         if shape == 11 {
+             self.flags |= flags::RAW_BUFFERS;
+         }
+-        self.table_srvs.push((slot, shape, comp_type, h));
++        self.table_srvs.push((space, slot, shape, comp_type, h));
+         h
+     }
+
+@@ -1182,7 +1193,7 @@ impl Shader {
+                         dxil_kind: shape,
+                     });
+                 }
+-                for (slot, shape, comp_type, _) in self.table_srvs.clone() {
++                for (space, slot, shape, comp_type, _) in self.table_srvs.clone() {
+                     let id = list.len() as u32;
+                     let (u, extra, psv_kind) = if shape == 11 {
+                         (raw_u, None, 4u32)
+@@ -1217,7 +1228,7 @@ impl Shader {
+                         Some(i32c(&mut self, id)),
+                         Some(self.m.md_value(u)),
+                         Some(empty),
+-                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
++                        Some(i32c(&mut self, space)),
+                         Some(i32c(&mut self, u32::from(slot))),
+                         Some(i32c(&mut self, 1)),
+                         Some(i32c(&mut self, u32::from(shape))),
+@@ -1227,7 +1238,7 @@ impl Shader {
+                     list.push(Some(self.m.md_node(ops)));
+                     bindings.push(Binding {
+                         kind: psv_kind,
+-                        space: PROMOTED_TABLE_SRV_SPACE,
++                        space,
+                         register: u32::from(slot),
+                         dxil_kind: u32::from(shape),
+                     });
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 956b8b0..7e1d71f 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -96,6 +96,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/mod.rs"),
+         include_str!("emit/own_bits.rs"),
+         include_str!("emit/postfx.rs"),
++        include_str!("emit/private_ntc_import.rs"),
+         include_str!("emit/rect.rs"),
+         include_str!("emit/rayquery.rs"),
+         include_str!("emit/sampler.rs"),
+diff --git a/crates/larp-shader/tests/private_ntc_import.rs b/crates/larp-shader/tests/private_ntc_import.rs
+new file mode 100644
+index 0000000..d072dac
+--- /dev/null
++++ b/crates/larp-shader/tests/private_ntc_import.rs
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#![cfg(feature = "v8-private-ntc-import")]
++
++use larp_shader::{Container, FourCC, emit::private_ntc_import::{REGISTER, SPACE, build_probe}};
++
++fn u32_at(src: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes(src[at..at + 4].try_into().unwrap())
++}
++
++fn bindings(dxil: &[u8]) -> Vec<[u32; 6]> {
++    let c = Container::parse(dxil).unwrap();
++    let v = c.part(FourCC::PSV0).unwrap().data;
++    assert_eq!(u32_at(v, 0), 48);
++    assert_eq!(v[28], 5); // compute stage
++    assert_eq!(u32_at(v, 56), 24);
++    let count = u32_at(v, 52) as usize;
++    (0..count).map(|i| std::array::from_fn(|w| u32_at(v, 60 + (i*6 + w)*4))).collect()
++}
++
++#[test]
++fn actual_samplelevel_translation_has_exactly_one_private_srv_range() {
++    let plain = build_probe(false).expect("normal authored sample compiles");
++    let alternate = build_probe(true).expect("private engineering sample compiles");
++    let a = bindings(plain.dxil());
++    let mut b = bindings(alternate.dxil());
++    assert!(!a.iter().any(|e| e[1] == SPACE));
++    let private: Vec<_> = b.iter().copied().filter(|e| e[1] == SPACE).collect();
++    assert_eq!(private, [[3, SPACE, REGISTER, REGISTER, 2, 0]]);
++    b.retain(|e| e[1] != SPACE && *e != [7, 1, 1, 1, 11, 0]);
++    // The two imported fixed bindings are new; all retained user/sampler
++    // bindings must come from the normal probe.
++    assert!(b.iter().all(|e| a.contains(e)));
++    for shader in [plain.dxil(), alternate.dxil()] {
++        assert!(dxil_names(shader).iter().any(|name| name == "dx.op.sampleLevel.f32"));
++    }
++    assert!(!plain.imported() && alternate.imported());
++}
++
++#[test]
++fn one_private_build_does_not_change_subsequent_ordinary_translation() {
++    let before = build_probe(false).unwrap();
++    assert!(build_probe(true).unwrap().imported());
++    let later = build_probe(false).unwrap();
++    assert_eq!(before.dxil(), later.dxil());
++}
++
++// Tests decode the actual LLVM value symbol table, not a byte-string search.
++fn dxil_records(dxil: &[u8], mut visit: impl FnMut(u64, u64, &[u64])) {
++    // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
++    let start = dxil
++        .windows(4)
++        .position(|w| w == b"BC\xc0\xde")
++        .expect("BC magic in DXIL");
++    let bc = &dxil[start + 4..];
++    struct Bits<'a> {
++        data: &'a [u8],
++        pos: usize,
++    }
++    impl Bits<'_> {
++        fn read(&mut self, n: usize) -> u64 {
++            let mut v = 0u64;
++            for i in 0..n {
++                let byte = self.data[self.pos / 8];
++                let bit = (byte >> (self.pos % 8)) & 1;
++                v |= u64::from(bit) << i;
++                self.pos += 1;
++            }
++            v
++        }
++        fn vbr(&mut self, width: usize) -> u64 {
++            let mask = (1u64 << (width - 1)) - 1;
++            let mut v = 0u64;
++            let mut shift = 0;
++            loop {
++                let chunk = self.read(width);
++                v |= (chunk & mask) << shift;
++                if chunk >> (width - 1) == 0 {
++                    return v;
++                }
++                shift += width - 1;
++            }
++        }
++        fn align32(&mut self) {
++            let rem = self.pos % 32;
++            if rem != 0 {
++                self.pos += 32 - rem;
++            }
++        }
++    }
++    let mut b = Bits { data: bc, pos: 0 };
++    let mut stack: Vec<(u64, usize)> = Vec::new();
++    while b.pos + 2 <= bc.len() * 8 {
++        let width = stack.last().map_or(2, |s| s.1);
++        let abbrev = b.read(width);
++        match abbrev {
++            0 => {
++                b.align32();
++                if stack.pop().is_none() {
++                    break;
++                }
++            }
++            1 => {
++                let id = b.vbr(8);
++                let new_width = b.vbr(4) as usize;
++                b.align32();
++                let _len_words = b.read(32);
++                stack.push((id, new_width));
++            }
++            3 => {
++                let code = b.vbr(6);
++                let n = b.vbr(6) as usize;
++                let mut ops = Vec::with_capacity(n);
++                for _ in 0..n {
++                    ops.push(b.vbr(6));
++                }
++                visit(stack.last().unwrap().0, code, &ops);
++            }
++            _ => break,
++        }
++    }
++}
++
++fn dxil_names(dxil: &[u8]) -> Vec<String> {
++    let mut names = Vec::new();
++    dxil_records(dxil, |block, code, ops| {
++        let chars = match (block, code) {
++            (14, 1) => &ops[1..], // VALUE_SYMTAB entry
++            (17, 19) => ops,      // STRUCT_NAME
++            _ => return,
++        };
++        names.push(chars.iter().map(|&c| c as u8 as char).collect());
++    });
++    names
++}
++
++// This probe uses only the explicitly emitted LLVM 3.7 record dialect.
++// Resolve relative callee IDs to VALUE_SYMTAB names; a mere symbol does
++// not prove a call. Count result-producing records exactly like the writer.
++fn called_dxil(dxil: &[u8]) -> Vec<String> {
++    use std::collections::{BTreeMap, BTreeSet};
++    let mut value = 0u64;
++    let mut symbols = BTreeMap::new();
++    let mut void_returns = BTreeSet::new();
++    let mut void_type = None;
++    let mut next_type = 0;
++    let mut calls = Vec::new();
++    dxil_records(dxil, |block, code, ops| match (block, code) {
++        (17, 1 | 19) => {} // type count and name do not allocate a type
++        (17, 2) => { void_type = Some(next_type); next_type += 1; }
++        (17, 21) => { if Some(ops[1]) == void_type { void_returns.insert(next_type); } next_type += 1; }
++        (17, _) => next_type += 1,
++        (8, 7 | 8) | (11, 3 | 4 | 6 | 7) => value += 1,
++        (14, 1) => { symbols.insert(ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect::<String>()); }
++        (12, 34) => {
++            assert_eq!(ops[1], 1 << 15, "expected explicit function type");
++            calls.push(value.checked_sub(ops[3]).expect("backward callee"));
++            value += u64::from(!void_returns.contains(&ops[2]));
++        }
++        (12, 2 | 3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46) => value += 1,
++        (12, 1 | 10 | 11 | 44) => {}
++        (12, other) => panic!("unhandled function record {other}"),
++        _ => {}
++    });
++    calls.into_iter().map(|id| symbols.get(&id).expect("callee has name").clone()).collect()
++}
++
++#[test]
++fn private_dispatch_uses_fixed_root_uav_without_direct_heap_indexing() {
++    let probe = build_probe(true).expect("private engineering sample compiles");
++    let mut actual = bindings(probe.dxil());
++    actual.sort();
++    assert_eq!(actual, [
++        [1, 0, 0, 0, 14, 0],
++        [2, 0, 0, 0, 13, 0],
++        [3, SPACE, REGISTER, REGISTER, 2, 0],
++        [7, 1, 1, 1, 11, 0],
++    ]);
++    let container = Container::parse(probe.dxil()).unwrap();
++    let features = u64::from_le_bytes(container.part(FourCC::SFI0).unwrap().data.try_into().unwrap());
++    assert_eq!(features & (0x0200_0000 | 0x0400_0000), 0);
++    assert_eq!(probe.static_samplers(), [[146, 0, 0, 0]]);
++    let calls = called_dxil(probe.dxil());
++    assert!(!calls.iter().any(|name| name == "dx.op.createHandleFromHeap"));
++    for required in ["dx.op.rawBufferStore.i32", "dx.op.sampleLevel.f32"] {
++        assert_eq!(calls.iter().filter(|name| name.as_str() == required).count(), 1);
++    }
++    assert!(!dxil_names(probe.dxil()).iter().any(|name| name == "dx.op.createHandleFromHeap"));
++}

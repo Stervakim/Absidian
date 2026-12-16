@@ -160,6 +160,12 @@ pub(super) fn build(
         anyhow::bail!(reason);
     }
     let mut child = ctx.child(config, root, kind);
+    #[cfg(windows)]
+    if kind == Kind::Play {
+        child.env("ABSIDIAN_NTC", &config.launch.ntc_mode);
+    } else {
+        child.env_remove("ABSIDIAN_NTC");
+    }
     child
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

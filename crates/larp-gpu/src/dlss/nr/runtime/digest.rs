@@ -35,7 +35,7 @@ impl Drop for Hash {
     }
 }
 
-pub(super) fn sha256(mut reader: impl Read) -> Option<String> {
+pub(crate) fn sha256(mut reader: impl Read) -> Option<String> {
     use std::fmt::Write;
     // Windows 10+ pseudo-handle (bcrypt.h). CNG owns the hash object buffer.
     const BCRYPT_SHA256_ALG_HANDLE: *mut c_void = 65 as _;

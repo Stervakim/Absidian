@@ -249,6 +249,65 @@ use crate::texevents::{Hosted, Shape};
 mod mip_cpu_route;
 #[path = "mip_loaded_route.rs"]
 mod mip_loaded_route;
+#[cfg(feature = "ntc-onload")]
+#[path = "mips_ntc.rs"]
+mod mips_ntc;
+#[cfg(feature = "ntc-onload")]
+pub(crate) use mips_ntc::exercise as ntc_fixture;
+
+#[cfg(any(test, feature = "v8-ntc-runtime-preflight"))]
+#[path = "mip_ntc_admission.rs"]
+mod mip_ntc_admission;
+
+#[cfg(test)]
+#[path = "mip_ntc_admission_tests.rs"]
+mod mip_ntc_admission_tests;
+
+#[cfg(feature = "v8-ntc-runtime-preflight")]
+#[path = "mip_ntc_preflight.rs"]
+mod mip_ntc_preflight;
+
+/// Read only the existing advisory launcher handoff, before any title/cache initialization.
+#[cfg(feature = "v8-ntc-stable-int8")]
+pub(crate) fn private_ntc_early_request() -> bool {
+    mip_ntc_admission::requested(std::env::var_os(mip_ntc_preflight::REQUEST).as_deref())
+}
+
+#[cfg(feature = "v8-ntc-source-view")]
+#[path = "mip_source_view.rs"]
+pub(crate) mod mip_source_view;
+
+#[cfg(feature = "v8-ntc-source-view")]
+#[path = "mip_source_bridge.rs"]
+mod mip_source_bridge;
+
+#[cfg(feature = "v8-ntc-source-view")]
+pub(crate) use mip_source_bridge::{source_srv, unresolved_srv};
+
+#[path = "mip_native_custody.rs"]
+mod mip_native_custody;
+
+#[cfg(feature = "v8-ntc-stable-int8")]
+#[path = "mip_frozen_original.rs"]
+pub(crate) mod mip_frozen_original;
+
+#[cfg(feature = "v8-ntc-stable-int8")]
+pub(crate) fn observed_ordinary_input(link: &mip_source_view::Link) -> bool {
+    let facts = link.lifetime_facts();
+    facts.one_mip_slot && facts.executed && !facts.escaped && !facts.conflict
+}
+
+#[cfg(feature = "v8-ntc-stable-int8")]
+pub(crate) fn observe_ordinary_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    mip_ntc_preflight::enabled() && *ON.get_or_init(||
+        std::env::var_os("ABCENT_NTC_OWNED_MIP_SNAPSHOT_V1").is_some_and(|v| v == "metadata-v1"))
+}
+
+
+#[cfg(feature = "v8-ntc-native-custody")]
+#[path = "mip_lifetime_audit.rs"]
+mod mip_lifetime_audit;
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -689,12 +748,24 @@ pub(crate) enum Op {
     /// showing the handle are made again after them.
     Shows { handle: u64, hosted: Arc<Hosted> },
 }
+#[cfg(feature = "v8-ntc-stable-int8")]
+impl Op {
+    fn before_gpu_write(&self) {
+        match self {
+            Self::Upload { into,.. }|Self::GpuUpload { into,.. }|Self::Copy { into,.. } =>
+                into.ntc_mip_write_queued(),
+            Self::Shows { .. }=>{}
+        }
+    }
+}
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    let ops=ops.into_iter().inspect(Op::before_gpu_write);
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
@@ -1322,7 +1393,7 @@ pub fn landed(into: Destination, ok: bool) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
+    let (id, d, shape, hosted, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
@@ -1336,7 +1407,7 @@ pub fn landed(into: Destination, ok: bool) {
             if d.upload.is_some() || !d.gpu.is_empty() {
                 made_ahead(&hosted);
             }
-            (id, d, shape, new, origin)
+            (id, d, shape, hosted, new, origin)
         }
     };
     if d.misplaced {
@@ -1357,14 +1428,39 @@ pub fn landed(into: Destination, ok: bool) {
             )
         });
     }
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    let source = if hosted.ordinary_snapshot.is_some()
+        && origin.0 == Kind::Whole && !origin.1 && new == (0, 1)
+        && b.offset == 0 && !d.misplaced && d.done.as_slice() == [(0, 0)]
+        && ((d.gpu.is_empty() && matches!(&d.upload, Some(Op::Upload { copies, .. })
+                if matches!(copies.as_slice(), [(0, _)])))
+            || (d.upload.is_none() && matches!(d.gpu.as_slice(), [Op::GpuUpload { subresource: 0, .. }])))
+    {
+        mip_source_view::capture(shape.layout(), bytes, 80).ok()
+    } else { None };
     // The buffer goes here, its bytes in upload memory: the map's reference
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
     let mut pending = None;
+    let mut work = Some(d);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        // Queued under the handles' lock, before a completion it allows.
+        let Some(at) = r.changes.iter().position(|c| mip_native_custody::exact_change(
+            c.id, c.open, c.found, c.shape.as_ref(), c.hosted.as_ref(), id, &shape, &hosted,
+        )) else { return };
+        let d = work.take().expect("one completed storage read");
+        // Ownership was rechecked after detile, before exposing CPU slices
+        // or either upload. Failed ownership keeps the upload/scratch in
+        // work; its destructors run outside the handles' lock.
+        #[cfg(feature = "v8-ntc-stable-int8")]
+        if let Some(source) = source && let Some(p) = hosted.ordinary_snapshot.as_ref()
+            && let Some(link) = hosted.source_view.as_deref()
+            && p.capture(mip_frozen_original::Origin { handle, change: id }, source)
+            && link.source(source) == mip_source_view::Finding::Conflict
+        {
+            p.invalidate();
+        }
         if let Some(upload) = d.upload {
             queue([upload]);
         }
@@ -1375,12 +1471,13 @@ pub fn landed(into: Destination, ok: bool) {
         if r.range.cpu_read && r.cpu_image.is_none() {
             r.cpu_image = cpu_image_of(r, &shape);
         }
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        let c = &mut r.changes[at];
         record_pieces(c, new, shape.layout().slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         pending = advance_ready(&mut m.store, handle, r);
     });
+    drop(work);
     confirm_allocations(pending);
 }
 
@@ -2017,6 +2114,10 @@ fn detile(
     }
     // Loaded textures retain CPU pointers into their upload buffer. Streamed
     // changes need those pointers only for CPU reads or kept-texture hashes.
+    // Only a ready, validated NTC result takes a streamed piece off the
+    // normal path. Never make a GPU upload wait for it.
+    #[cfg(feature = "ntc-onload")]
+    let mut replacements = Vec::new();
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
@@ -2034,6 +2135,15 @@ fn detile(
             let start = usize::try_from(start.checked_sub(offset)?).ok()?;
             let end = usize::try_from(end.checked_sub(offset)?).ok()?;
             let source = bytes.get(start..end)?;
+            #[cfg(feature = "ntc-onload")]
+            if crate::ntc::enabled() && hosted.desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && hosted.desc().DepthOrArraySize == 1 && hosted.desc().SampleDesc.Count == 1
+            {
+                if let Some(ready) = mips_ntc::request(layout, level - shift, source, f.Footprint, n) {
+                    replacements.push((sub, ready));
+                    return None;
+                }
+            }
             crate::detile_gpu::prepare(layout, level - shift, source, f, n)
         })();
         if let Some(prepared) = source {
@@ -2065,10 +2175,15 @@ fn detile(
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&part in &these {
+            #[cfg(feature = "ntc-onload")]
+            if replacements.iter().any(|(sub, _)| *sub == part.2) {
+                continue;
+            }
+            let (mip, _, _, footprint, rows, _, _) = part;
+            detile_parts.push(crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows });
+        }
         #[cfg(feature = "v8-texture-route-seam")]
         let filled = mip_cpu_route::OriginalSlice::new(&r, bytes, &detile_parts)
             .fill(data, mip_cpu_route::Disabled, crate::texture::detile_into);
@@ -2079,6 +2194,13 @@ fn detile(
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+            #[cfg(feature = "ntc-onload")]
+            if let Some((_, ready)) = replacements.iter().find(|(index, _)| *index == sub) {
+                // SAFETY: this subresource retained its pitch and byte count.
+                // Its new offset reserves those bytes in the upload allocation.
+                unsafe { ready.copy_into(data.add(f.Offset as usize)) };
+                crate::ntc::published(ready.len());
+            }
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -2371,6 +2493,14 @@ fn complete(
         add(CARD_BYTES, bytes);
         ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
     }
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    if let Some(p) = hosted.ordinary_snapshot.as_ref() {
+        if whole && c.first == 0 && c.new == (0, 1) && ops.is_empty() {
+            let _ = p.close(mip_frozen_original::Origin { handle, change: c.id });
+        } else {
+            p.invalidate();
+        }
+    }
     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -2396,6 +2526,8 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    let ops=ops.into_iter().inspect(Op::before_gpu_write);
     queued.extend(ops);
 }
 
@@ -3031,6 +3163,34 @@ impl<T, U> Readback<T, U> {
         }
     }
 
+    /// The queue carrier names the executed native allocation, not just a
+    /// handle. While detached work or a future replacement is still pending,
+    /// keep the previous CPU/readback owner. Partial readback still follows
+    /// the exact original, but never counts as a full input.
+    fn exact_submit(&mut self, current: Option<&Arc<T>>, executed: &Arc<T>, pending: bool) -> bool {
+        if !self::mip_native_custody::exact_shown(current, executed, pending) {
+            return false;
+        }
+        self.submitted(executed);
+        matches!(self, Self::Card(source, None) if Arc::ptr_eq(source, executed))
+    }
+
+    /// Held under MIPS after a successful original-owner handoff. This
+    /// permits recording CPU provenance only, never promotion or retirement.
+    #[cfg(any(test, feature = "v8-ntc-source-view"))]
+    fn source_owner<S>(
+        &self, shown: Option<&(u32, Arc<S>, Arc<T>)>, pending: bool,
+        shape: &Arc<S>, hosted: &Arc<T>,
+    ) -> bool {
+        let Some((0, s, h)) = shown else { return false };
+        Arc::ptr_eq(s, shape) && Arc::ptr_eq(h, hosted) && !pending
+            && match self {
+                Self::Upload(_, None) => true,
+                Self::Card(card, None) => Arc::ptr_eq(card, hosted),
+                _ => false,
+            }
+    }
+
     fn on_card(&self, shown: &Arc<T>) -> bool {
         matches!(self, Self::Card(source, _) if Arc::ptr_eq(source, shown))
     }
@@ -3076,6 +3236,29 @@ struct Unsent {
 unsafe impl Send for Unsent {}
 unsafe impl Sync for Unsent {}
 
+// Classification only: a mismatch excludes this original from the detached
+// pilot. It must not change vanilla publishing of unsupported textures.
+#[cfg(test)]
+impl mip_loaded_route::OriginalCheck<Hosted, Op> for Readback<Hosted, Unsent> {
+    fn complete(&self, hosted: &Arc<Hosted>, op: &Op, mip: u16, slice: u16) -> bool {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
+        };
+
+        let (Op::Upload { into, buffer, copies }, Readback::Upload(src, None)) = (op, self) else {
+            return false;
+        };
+        let desc = hosted.desc();
+        Arc::ptr_eq(hosted, into) && !src.base.is_null()
+            && buffer.as_raw() == src._buffer.as_raw()
+            && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+            && matches!(desc.Format, DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB)
+            && mip_loaded_route::complete_footprints(desc.MipLevels, mip, slice, copies, &src.copies)
+    }
+}
+
 thread_local! {
     /// The loaded textures handed out on this thread since its last place
     /// ended ([`placed_pages`]): handle, memory, bytes.
@@ -3087,12 +3270,43 @@ thread_local! {
 /// At the end of the place the title's source pages may be given up, so the
 /// worker owns the snapshot. If it cannot be staged, detiling runs inline.
 /// The texture rests in shader-read and copy-source states. Never returns 0.
+#[inline]
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    hand_out_loaded_impl::<false>(l)
+}
+
+/// Select the private metadata observer once, at confirmed title-hook install.
+/// Request is not a GPU capability and this does not initialize the host/cache.
+#[cfg(feature = "v8-ntc-runtime-preflight")]
+pub fn select_v8_loaded_texture_preflight() -> bool {
+    mip_ntc_preflight::select_for_install()
+}
+
+/// Loaded placement variant for the explicitly selected hook. Always produces
+/// the same original resource/descriptor path: this reports advisory states only.
+#[cfg(feature = "v8-ntc-runtime-preflight")]
+pub fn hand_out_loaded_v8_preflight(l: &Loaded) -> u64 {
+    if !mip_ntc_preflight::enabled() {
+        return hand_out_loaded(l);
+    }
+    hand_out_loaded_impl::<true>(l)
+}
+
+fn hand_out_loaded_impl<const PREFLIGHT: bool>(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    #[cfg(feature = "v8-ntc-source-view")]
+    let hosted = hosted.map(|mut original| {
+        if PREFLIGHT && let Some(h) = Arc::get_mut(&mut original)
+            && matches!(h.desc().Format.0, 70..=84 | 94..=99)
+        {
+            h.source_view = Some(Arc::default());
+        }
+        original
+    });
     if let Some(ref h) = hosted {
         made_ahead(h);
     }
@@ -3162,8 +3376,18 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         });
     }
+    #[cfg(feature = "v8-ntc-runtime-preflight")]
+    let mut observation = None;
+    #[cfg(feature = "v8-ntc-source-view")]
+    let inline_source = if PREFLIGHT && job.is_none() {
+        shape.clone().zip(hosted.clone())
+    } else { None };
     let handle = with_mips(|m| {
         let handle = insert(m, record);
+        #[cfg(feature = "v8-ntc-runtime-preflight")]
+        if PREFLIGHT {
+            observation = Some(mip_ntc_preflight::observe_locked(m, handle, hosted.as_ref(), bytes.len()));
+        }
         if handle != HANDLE
             && has_bytes
             && let (Some(shape), Some(hosted)) = (shape, hosted)
@@ -3174,18 +3398,30 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                let ops=upload.into_iter().chain([Op::Shows { handle, hosted }]);
+                #[cfg(feature = "v8-ntc-stable-int8")]
+                let ops=ops.inspect(Op::before_gpu_write);
+                queued.extend(ops);
             }
         }
         handle
     });
+    #[cfg(feature = "v8-ntc-runtime-preflight")]
+    if PREFLIGHT && let Some(input) = observation {
+        mip_ntc_preflight::note(mip_ntc_preflight::Stage::Placement, input);
+        #[cfg(feature = "v8-ntc-source-view")]
+        if let Some((shape, hosted)) = inline_source {
+            // Inline: the title's placement borrow ends with this call.
+            mip_source_bridge::placed(handle, &shape, &hosted, input, bytes);
+        }
+    }
     if handle != HANDLE {
         if let Some(job) = job {
-            match send_loaded_detile(handle, job) {
+            match send_loaded_detile::<PREFLIGHT>(handle, job) {
                 Ok(()) => add(DEFERRED, 1),
                 Err(job) => {
                     add(FALLBACK, 1);
-                    run_loaded_detile(handle, job);
+                    run_loaded_detile::<PREFLIGHT>(handle, job);
                 }
             }
         }
@@ -3241,12 +3477,14 @@ struct LoadedDetile {
     landing: Arc<Landing>,
 }
 
-fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+fn send_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
     // Bound small jobs as well as snapshot bytes (STAGED). A full queue
     // returns the original snapshot and Landing for immediate inline work.
     static WORKERS: OnceLock<Option<Workers<(u64, LoadedDetile)>>> = OnceLock::new();
-    let workers = WORKERS.get_or_init(|| {
-        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job)| run_loaded_detile(handle, job))
+    static OBSERVE: OnceLock<Option<Workers<(u64, LoadedDetile)>>> = OnceLock::new();
+    let pool = if PREFLIGHT { &OBSERVE } else { &WORKERS };
+    let workers = pool.get_or_init(|| {
+        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job)| run_loaded_detile::<PREFLIGHT>(handle, job))
     });
     match workers {
         Some(workers) => workers.queue.try_push((handle, job)).map_err(|(_, (_, job))| job),
@@ -3254,45 +3492,96 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
     }
 }
 
-fn run_loaded_detile(handle: u64, job: LoadedDetile) {
+fn run_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) {
+    #[cfg(feature = "v8-ntc-source-view")]
+    let mut accepted = mip_ntc_admission::Input::Stale;
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
-            publish_loaded_detile(handle, &job, upload, readback);
+            publish_loaded_detile::<PREFLIGHT>(
+                handle, &job.hosted,
+                &job.landing,
+                #[cfg(feature = "v8-ntc-runtime-preflight")]
+                if PREFLIGHT { job.snapshot.0.len() } else { 0 },
+                upload, readback,
+                #[cfg(feature = "v8-ntc-source-view")]
+                &mut accepted,
+            );
         }
     }));
     if finished.is_err() {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
-        publish_loaded_detile(handle, &job, None, Readback::Unavailable);
+        publish_loaded_detile::<PREFLIGHT>(
+            handle, &job.hosted,
+            &job.landing,
+            #[cfg(feature = "v8-ntc-runtime-preflight")]
+            if PREFLIGHT { job.snapshot.0.len() } else { 0 },
+            None, Readback::Unavailable,
+            #[cfg(feature = "v8-ntc-source-view")]
+            &mut accepted,
+        );
     }
     job.landing.finish();
+    #[cfg(feature = "v8-ntc-source-view")]
+    if PREFLIGHT && finished.is_ok() {
+        // No waiter depends on this work. Never touch released title pages.
+        mip_source_bridge::placed(handle, &job.shape, &job.hosted, accepted, &job.snapshot.0);
+    }
 }
 
-fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
-    // Drop discarded uploads and retired readbacks after releasing the registry lock.
-    let mut pending = Some(mip_loaded_route::OriginalPublication::new(&job.hosted, &job.landing, upload, readback));
+fn publish_loaded_detile<const PREFLIGHT: bool>(
+    handle: u64, hosted: &Arc<Hosted>,
+    landing: &Arc<Landing>,
+    #[cfg(feature = "v8-ntc-runtime-preflight")] source_bytes: usize,
+    upload: Option<Op>, readback: Readback<Hosted, Unsent>,
+    #[cfg(feature = "v8-ntc-source-view")] accepted: &mut mip_ntc_admission::Input,
+) {
+    #[cfg(feature = "v8-ntc-runtime-preflight")]
+    let mut observation = mip_ntc_admission::Input::Stale;
+    let mut original = Some(mip_loaded_route::OriginalPublication::new(hosted, landing, upload, readback));
     let mut retired = (None, None);
     with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
-        let Some(loading) = r.loaded.as_mut() else { return };
-        let Some(landing) = loading.landing.as_ref() else { return };
-        let hosted = r.shown.as_ref().map(|(_, _, hosted)| hosted);
-        let Some(original) = pending.as_ref() else { return };
-        // A wrapped generation can refer to a new landing with the same handle.
-        if !original.owns_landing(landing) {
-            return;
-        }
-        if !original.owns_hosted(hosted) {
-            if matches!(loading.readback, Readback::Unavailable) {
-                retired.0 = loading.landing.take();
+        if let Ok(r) = record(m, handle)
+            && let Some(loading) = r.loaded.as_mut()
+            && loading.landing.is_some()
+        {
+            #[cfg(feature = "v8-ntc-runtime-preflight")]
+            let observe_exact_landing = PREFLIGHT
+                && loading.landing.as_ref().is_some_and(|live| Arc::ptr_eq(live, landing))
+                && r.shown.as_ref().is_some_and(|(_, _, live)| Arc::ptr_eq(live, hosted));
+            let (upload, readback) = {
+                let Some(live_landing) = loading.landing.as_ref() else { return };
+                let live_hosted = r.shown.as_ref().map(|(_, _, hosted)| hosted);
+                let Some(pending) = original.as_ref() else { return };
+                match pending.disposition(live_hosted, live_landing,
+                    matches!(loading.readback, Readback::Unavailable))
+                {
+                    mip_loaded_route::OriginalDisposition::Preserve => return,
+                    mip_loaded_route::OriginalDisposition::DetachOnlyObsoleteLanding => {
+                        retired.0 = loading.landing.take();
+                        return;
+                    }
+                    mip_loaded_route::OriginalDisposition::PublishOriginal => {}
+                }
+                let Some(pair) = original.take().and_then(|p| p.take(live_hosted, live_landing)) else { return };
+                pair
+            };
+            let previous = std::mem::replace(&mut loading.readback, readback);
+            retired = (loading.landing.take(), Some(previous));
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            #[cfg(feature = "v8-ntc-runtime-preflight")]
+            if observe_exact_landing {
+                observation = mip_ntc_preflight::observe_locked(m, handle, Some(hosted), source_bytes);
             }
-            return;
         }
-        let Some((upload, readback)) = pending.take().and_then(|p| p.take(hosted, landing)) else { return };
-        let previous = std::mem::replace(&mut loading.readback, readback);
-        retired = (loading.landing.take(), Some(previous));
-        queue(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]));
     });
+    drop((original, retired));
+    #[cfg(feature = "v8-ntc-runtime-preflight")]
+    if PREFLIGHT {
+        mip_ntc_preflight::note(mip_ntc_preflight::Stage::DeferredUpload, observation);
+        #[cfg(feature = "v8-ntc-source-view")]
+        { *accepted = observation; }
+    }
 }
 
 fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
@@ -3358,6 +3647,9 @@ pub(crate) enum AtHandle {
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
     Loaded(ID3D12Resource, u32),
+    // Parallel diagnostic metadata only; no extra Hosted or COM owner.
+    #[cfg(feature = "v8-ntc-source-view")]
+    Observed(ID3D12Resource, u32, Arc<mip_source_view::Link>),
     /// Refused (said).
     Refused,
 }
@@ -3421,6 +3713,14 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            #[cfg(feature = "v8-ntc-native-custody")]
+            if let Some(link) = hosted.source_view.as_deref() {
+                // A direct title resource can later be written or copied
+                // without going through the texture-view registry. This
+                // escape is irreversible for this allocation's provider lane.
+                hosted.ntc_original_will_change();
+                mip_source_bridge::native_object_escape(link);
+            }
         }
         Ok(hosted)
     });
@@ -3442,6 +3742,10 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 }
             });
             add(OBJECTS_MADE, 1);
+            #[cfg(feature = "v8-ntc-source-view")]
+            if let Some(link) = hosted.source_view.as_ref() {
+                return AtHandle::Observed(texture.clone(), hosted.rest().0 as u32, link.clone());
+            }
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
@@ -3549,17 +3853,36 @@ thread_local! {
 /// Uploaded levels can be read on the card after their command list
 /// is submitted. Apply the exchanges in order under one lock per batch
 /// (larpcity/larp#5698), without deferring a mark past a later upload.
-pub(crate) fn sent(handles: &[u64]) {
-    if handles.is_empty() {
+pub(crate) fn sent(executed: &[(u64, Arc<Hosted>)]) {
+    if executed.is_empty() {
         return;
     }
     with_mips(|m| {
-        for &handle in handles {
-            if let Ok(r) = record(m, handle)
+        for (handle, owner) in executed {
+            #[cfg(feature = "v8-ntc-stable-int8")]
+            if let Some(p) = owner.ordinary_snapshot.as_ref()
+                && let Ok(r) = record_ref(m, *handle)
+                && r.loaded.is_none() && r.shown_whole
+                && r.shown.as_ref().is_some_and(|(base, _, shown)| *base == 0 && Arc::ptr_eq(shown, owner))
+                && owner.made().is_some() && p.executed(*handle)
+                && let Some(link) = owner.source_view.as_deref()
+            {
+                // Same Arc as the actually executed, whole private upload;
+                // no comparison of a recycled handle or just ordinal/shape.
+                mip_source_bridge::native_original_executed(link);
+            }
+            if let Ok(r) = record(m, *handle)
                 && let Some(l) = r.loaded.as_mut()
                 && let Some((_, _, shown)) = &r.shown
+                && owner.made().is_some()
             {
-                l.readback.submitted(shown);
+                let _full = l.readback.exact_submit(Some(shown), owner, l.landing.is_some());
+                #[cfg(feature = "v8-ntc-native-custody")]
+                if _full && let Some(link) = owner.source_view.as_deref() {
+                    // CPU-only marker on the exact owning Link. It records
+                    // queue submission, not Signal, completion or a sample.
+                    mip_source_bridge::native_original_executed(link);
+                }
             }
         }
     });
@@ -4067,6 +4390,12 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "ntc-onload")]
+    crate::ntc::report();
+    #[cfg(feature = "v8-ntc-source-view")]
+    if mip_ntc_preflight::enabled() { mip_source_bridge::line(); }
+    #[cfg(feature = "v8-ntc-native-custody")]
+    mip_lifetime_audit::schedule();
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

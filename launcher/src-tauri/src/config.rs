@@ -94,6 +94,8 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
+    #[cfg(windows)]
+    pub ntc_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
@@ -136,6 +138,8 @@ impl Default for LaunchOptions {
             subrender_workers: 0,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
+            #[cfg(windows)]
+            ntc_mode: "off".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -343,6 +347,11 @@ impl Config {
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
+        );
+        #[cfg(windows)]
+        ensure!(
+            matches!(options.ntc_mode.as_str(), "off" | "collect" | "on"),
+            "Choose a supported NTC mode"
         );
         ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
@@ -576,6 +585,23 @@ mod tests {
             assert!(saved["launch"].get("dsPreferNative").is_none());
             assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn old_configs_disable_ntc_and_only_known_modes_round_trip() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert_eq!(config.launch.ntc_mode, "off");
+        for mode in ["collect", "on", "off"] {
+            config.launch.ntc_mode = mode.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["ntcMode"], mode);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.ntc_mode, mode);
+        }
+        config.launch.ntc_mode = "unsupported".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

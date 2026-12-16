@@ -62,6 +62,7 @@ fn shared() -> Env {
 fn play() -> Env {
     let mut env = shared();
     env.extend([
+        ("ABSIDIAN_NTC", "off"),
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_LAZY_PIPELINES", "0"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
@@ -146,6 +147,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         subrender_workers: 5,
         lazy_pipelines: true,
         prepare_mode: "balanced".into(),
+        ntc_mode: "collect".into(),
         perf_overlay: true,
         hide_pipeline_banner: true,
         game_language: "pt-BR".into(),
@@ -217,6 +219,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     assert!(!root.join(MFG_UI_INI).exists());
 
     expected.extend([
+        ("ABSIDIAN_NTC", "collect"),
         ("LARP_ASYNC_COMPUTE", "0"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
@@ -480,6 +483,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 child.env(key, "stale");
             }
             child.env("larp_hdr", "mixed case");
+            child.env("ABSIDIAN_NTC", "collect");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
@@ -515,6 +519,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                expected.insert("ABSIDIAN_NTC".into(), None);
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),

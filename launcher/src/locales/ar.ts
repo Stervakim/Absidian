@@ -1,4 +1,7 @@
 export default {
+  "Neural texture compression (NTC, experimental)": "ضغط الأنسجة العصبي (NTC، تجريبي)",
+  "Collect textures": "جمع الأنسجة",
+  "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "يحفظ وضع الجمع الأنسجة الأصلية لضغطها لاحقًا. عند التفعيل، تفك اللعبة ترميز ملفات NTC المُعدّة مسبقًا أثناء التحميل. إذا كان الملف مفقودًا أو تعذّر فك ترميزه، تستخدم اللعبة نسيج BCn الأصلي. قد تنخفض الجودة.",
   "Approx. VRAM fit": "تقدير استهلاك ذاكرة الفيديو",
   "{0} / {1} GB usable": "{0} / {1} غيغابايت متاحة",
   "Heavy VRAM": "استهلاك مرتفع لذاكرة الفيديو",

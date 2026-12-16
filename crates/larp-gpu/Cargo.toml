@@ -34,8 +34,11 @@ windows = { workspace = true, features = [
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
+blake3.workspace = true
 
 [features]
+ntc-onload = ["v8-texture-route-seam"]
+ntc-local-fixture = ["v8-ntc-stable620-engineering"]
 # Private baseline: disable application-initiated NVIDIA profile changes.
 abcent-private-playtest = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
@@ -44,6 +47,21 @@ diagnostics = []
 replay = []
 # Source-only CPU upload seam. No runtime NTC candidate is available.
 v8-texture-route-seam = []
+# Private loaded-texture metadata preflight; never enables a GPU/cache provider.
+v8-ntc-runtime-preflight = []
+v8-preflight-alpha = ["v8-ntc-runtime-preflight", "v8-texture-route-seam"]
+# Private observational build. Never substitutes a texture or enables Play/cache.
+v8-ntc-source-view = ["v8-preflight-alpha"]
+# Private native source ownership observation. No NTC device/provider activation.
+v8-ntc-native-custody = ["v8-ntc-source-view"]
+# Private ABI only, never a launch preset.
+v8-ntc-stable-int8 = ["abcent-private-playtest", "v8-ntc-native-custody"]
+# Separate, one-off engineering proof, never a gameplay preset.
+v8-ntc-stable620-engineering = ["v8-ntc-stable-int8"]
+# Source-only experimental translated SRV root ABI; never a Title route.
+v8-private-ntc-import = ["larp-shader/v8-private-ntc-import"]
+# Separate LF1024-A engineering qualification. Default/legacy/title do not call it.
+v8-ntc-lf1024-engineering = ["v8-ntc-stable620-engineering", "v8-private-ntc-import"]
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
 

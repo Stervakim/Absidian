@@ -21,6 +21,23 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // A direct CLI invocation is not broker admission. A no-execute Run also
+    // maps the title and opens its storage, so this check precedes both paths.
+    #[cfg(feature = "v8-ntc-stable-int8")]
+    {
+        let status = larp_gpu::private_ntc_startup_status(matches!(console, Console::SeriesX));
+        if let Err(reason) = status.require_game() {
+            anyhow::bail!("Abcent private NTC: {}; Play remains locked", reason.code());
+        }
+    }
+
+    // Existing default behavior. Never reach mod loads for a refused private Run.
+    if execute {
+        #[cfg(feature = "ntc-onload")]
+        larp_gpu::ntc::initialize();
+        crate::mods::start_ultrawide(exe.parent());
+        crate::mods::load_mods();
+    }
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;

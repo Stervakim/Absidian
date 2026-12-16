@@ -218,6 +218,8 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    #[cfg(feature = "v8-ntc-stable620-engineering")]
+    pub(crate) is_private_off_title: bool,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -2135,9 +2137,17 @@ pub(crate) fn shadow_od() -> bool {
 enum HostUse {
     Gameplay,
     ShaderPreparation,
+    #[cfg(feature = "v8-ntc-stable620-engineering")]
+    PrivateStable620(u64),
 }
 
 impl HostUse {
+    fn is_stable620_lab(self) -> bool {
+        #[cfg(feature = "v8-ntc-stable620-engineering")]
+        if matches!(self, Self::PrivateStable620(_)) { return true; }
+        false
+    }
+
     fn needs_streamline(self, xess_fg: bool) -> bool {
         self == Self::Gameplay && !xess_fg
     }
@@ -2153,6 +2163,14 @@ fn only_gameplay_without_xess_fg_loads_streamline() {
 
 /// Offline commands own their process. Select the same device before probing
 /// cache limits, without loading presentation plugins or their interposers.
+#[cfg(feature = "v8-ntc-stable620-engineering")]
+pub(crate) fn stable620_lab_host(luid:u64) -> Result<&'static Host, &'static str> {
+    if HOST.get().is_some() || on_wine() { return Err("unreviewed host already initialized"); }
+    let h=host_for(HostUse::PrivateStable620(luid))?;
+    if !h.is_private_off_title { return Err("not a private engineering host"); }
+    Ok(h)
+}
+
 pub(crate) fn offline_host() -> Result<&'static Host, &'static str> {
     host_for(HostUse::ShaderPreparation)
 }
@@ -2298,6 +2316,25 @@ type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
+    #[cfg(feature = "v8-ntc-stable620-engineering")]
+    if let HostUse::PrivateStable620(expected)=usage {
+        let luid=windows::Win32::Foundation::LUID{LowPart:expected as u32,HighPart:(expected>>32) as i32};
+        // SAFETY: exact allowlisted current-boot LUID, no enumeration/fallback.
+        let adapter:IDXGIAdapter1=unsafe{factory.EnumAdapterByLuid(luid)?};
+        // SAFETY: live adapter from this factory.
+        let desc=unsafe{adapter.GetDesc1()?};
+        let got=(u64::from(desc.AdapterLuid.HighPart as u32)<<32)|u64::from(desc.AdapterLuid.LowPart);
+        if !crate::stable_ntc::lab_policy::matches_adapter(expected,got,desc.VendorId,
+            !hardware_adapter(&desc)||desc.Flags&DXGI_ADAPTER_FLAG_REMOTE.0 as u32!=0) {
+            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED,"wrong engineering adapter").into());
+        }
+        let (device,_)=checked_device(&adapter,desc.VendorId,usage)?;
+        // SAFETY: query this single reviewed hardware device.
+        if unsafe{device.GetAdapterLuid()}!=luid {
+            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED,"engineering device drift").into());
+        }
+        return Ok((device,adapter,desc));
+    }
     let preferred = factory.cast::<IDXGIFactory6>().ok();
     let enumerate = |high: bool| {
         (0..)
@@ -2367,7 +2404,7 @@ fn checked_device(
     vendor: u32,
     usage: HostUse,
 ) -> Result<(ID3D12Device, bool), DeviceFailure> {
-    if vendor == 0x10de {
+    if !usage.is_stable620_lab() && vendor == 0x10de {
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
@@ -2524,14 +2561,16 @@ fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
 
 fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
     // Before the device: vkd3d-proton reads its options when it is made.
-    crate::pipeline::prepare_host();
-    // And PIX's capture libraries hook its making.
-    crate::pix::load();
+    if !usage.is_stable620_lab() {
+        crate::pipeline::prepare_host();
+        // And PIX's capture libraries hook its making.
+        crate::pix::load();
+    }
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        let debug = !usage.is_stable620_lab() && std::env::var_os("LARP_D3D12_DEBUG").is_some();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2559,7 +2598,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed. Said in the log either
         // way it goes, so a crash report shows whether it was on.
-        if dred_hw_on() {
+        if !usage.is_stable620_lab() && dred_hw_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             match D3D12GetDebugInterface(&mut dred).map(|()| dred) {
                 Ok(Some(dred)) => {
@@ -2614,7 +2653,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 crate::streamline::init(&device);
             }
             #[cfg(feature = "aftermath")]
-            crate::aftermath::initialize(&device);
+            if !usage.is_stable620_lab() { crate::aftermath::initialize(&device); }
         }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
@@ -2692,6 +2731,8 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
             device,
+            #[cfg(feature = "v8-ntc-stable620-engineering")]
+            is_private_off_title: usage.is_stable620_lab(),
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
@@ -5501,6 +5542,11 @@ fn prove_host_fence(completed: u64, target: u64) -> Result<(), HostFenceProof> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn coverage_fence_fact(completed: u64, target: u64) -> bool {
+    target != 0 && prove_host_fence(completed, target).is_ok()
+}
+
 fn check_fence_after_wake(fence: &ID3D12Fence, target: u64) -> windows::core::Result<()> {
     // SAFETY: the live fence whose event was armed and waited for.
     match prove_host_fence(unsafe { fence.GetCompletedValue() }, target) {
@@ -8201,9 +8247,9 @@ fn mip_texture_slot<T>(
 #[derive(Default)]
 struct PreludeSends {
     lists: Vec<Option<ID3D12CommandList>>,
-    /// Loaded mip handles whose upload was deferred in `lists`; notified via
-    /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
-    mips_sent: Vec<u64>,
+    /// Exact mip allocations whose ops were closed in `lists`. Report only
+    /// after actual `ExecuteCommandLists` (not descriptor creation/recording).
+    mips_sent: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
     heap_scatter: Option<&'static HeapScatter>,
 }
 
@@ -9541,12 +9587,16 @@ impl Host {
         }
         crate::texevents::handles_sent(&shows);
         let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
-        // Publish the card reads only after ExecuteCommandLists, including
-        // when this prelude is coalesced with a later graphics submission.
+        // Report the exact submitted owners, not whatever is now at the
+        // handles. Move their existing Arcs; no new reference increments.
         if let Some(batch) = coalesce.as_deref_mut() {
-            batch.mips_sent.extend_from_slice(&handles);
+            if batch.mips_sent.is_empty() {
+                batch.mips_sent = std::mem::take(&mut shows);
+            } else {
+                batch.mips_sent.append(&mut shows);
+            }
         } else {
-            crate::mips::sent(&handles);
+            crate::mips::sent(&shows);
         }
         if ahead {
             self.card_sent(crate::queues::GRAPHICS);

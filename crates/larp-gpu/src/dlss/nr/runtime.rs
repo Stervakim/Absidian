@@ -1,6 +1,8 @@
 //! Local, opt-in model discovery and ownership for both Feature 18 backends.
 mod caller;
 mod digest;
+#[cfg(feature = "v8-ntc-stable620-engineering")]
+pub(crate) use digest::sha256;
 mod direct;
 
 use super::{Host, Map, OnceLock, succeeded};
@@ -120,7 +122,7 @@ fn drive_letter(path: &Path) -> Option<u8> {
 
 // Reject UNC, network drives, SUBST aliases and ambiguous relative locations
 // before walking any directories. NGX's global search policy is unchanged.
-fn local(path: &Path) -> bool {
+pub(crate) fn local(path: &Path) -> bool {
     let Some(drive) = drive_letter(path) else {
         return false;
     };
@@ -176,7 +178,7 @@ fn check_component(
     Ok(())
 }
 
-fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
+pub(crate) fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let mut options = OpenOptions::new();
@@ -199,7 +201,7 @@ fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static
     Ok(Some(file))
 }
 
-fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
+pub(crate) fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
@@ -221,7 +223,7 @@ fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
     Ok(std::ffi::OsString::from_wide(&path[..n]).into())
 }
 
-fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
+pub(crate) fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandleEx(
@@ -245,7 +247,7 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
     (ok != 0).then_some(id).ok_or(UNVERIFIED)
 }
 
-fn same_location(path: &Path, resolved: &Path) -> bool {
+pub(crate) fn same_location(path: &Path, resolved: &Path) -> bool {
     // The handle uses a verbatim drive prefix even for an ordinary DOS
     // path. Compare the drive and each component, preserving non-UTF8 names.
     let name = |c: Component<'_>| c.as_os_str().to_ascii_lowercase();
