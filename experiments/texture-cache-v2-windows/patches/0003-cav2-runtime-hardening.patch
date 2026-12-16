@@ -1,0 +1,184 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -9,6 +9,8 @@
+  "windows-sys/Wdk_Foundation","windows-sys/Wdk_Storage_FileSystem",
+  "windows-sys/Win32_Security","windows-sys/Win32_Security_Authorization",
+  "windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading",
++ "windows-sys/Win32_System_LibraryLoader","windows-sys/Win32_System_Environment",
++ "windows-sys/Win32_System_Console",
+  "windows-sys/Win32_System_SystemServices","windows-sys/Win32_System_WindowsProgramming",
+ ]
+ [target.'cfg(windows)'.dependencies]
+--- a/src/cav2_windows.rs
++++ b/src/cav2_windows.rs
+@@ -8,12 +8,12 @@
+ use windows_sys::Win32::Storage::FileSystem::*;
+ 
+ pub fn run_scratch_diagnostic()->u8{
+-    let argv:Vec<_>=std::env::args_os().skip(1).take(2).collect();
+-    let Some(args)=argv.iter().map(|s|s.to_str()).collect::<Option<Vec<_>>>() else{return 64};
+-    if !probe::opt_in(&args){return 64}
++    crate::native_entry::run(run_admitted)
++}
++fn run_admitted(invoked_path:&str)->u8{
+     // Known-answer check before scope creation. No external input or payload.
+     if !probe::hash_ok(win::sha256){return 65}
+-    let scope=match Scope::fresh(){
++    let scope=match Scope::fresh(invoked_path){
+         Ok(s)=>s,Err(e)=>{eprintln!("CAV2 scope {e:?}");return 66}
+     };
+     for (code,case) in [(67,Case::Complete),(68,Case::Cut),(69,Case::Collision)]{
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -56,3 +56,6 @@
+ mod scope;
+ #[cfg(all(windows,feature="scratch-diagnostic"))]
+ pub use cav2_windows::run_scratch_diagnostic;
++
++#[cfg(all(windows,feature="scratch-diagnostic"))]
++mod native_entry;
+--- /dev/null
++++ b/src/native_entry.rs
+@@ -0,0 +1,56 @@
++//! Post-entry hardening of the detached one-shot test; not a system policy.
++use crate::probe::{enter,INVOCATION_LIMIT};
++use std::ptr::null;
++use windows_sys::Win32::{
++    Foundation::INVALID_HANDLE_VALUE,
++    System::{
++        Console::{GetConsoleMode,GetStdHandle,STD_ERROR_HANDLE,WriteConsoleW},
++        Environment::GetCommandLineW,
++        LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32,SetDefaultDllDirectories},
++        Threading::{ExitProcess,GetCurrentProcess,TerminateProcess},
++    },
++};
++
++pub(crate) fn run(admitted:impl FnOnce(&str)->u8)->u8{
++    // Private mode never needs an unbounded allocation, parsed args,
++    // a fallback to current_exe(), environment keys or source-file reads.
++    let p=unsafe{GetCommandLineW()};
++    if p.is_null(){return 64}
++    let mut ascii=[0u8;INVOCATION_LIMIT];
++    for index in 0..ascii.len(){
++        // SAFETY: GetCommandLineW returns a readable NUL-terminated string.
++        // We never read past its first NUL or mutate the string.
++        let unit=unsafe{p.add(index).read()};
++        if unit==0{return enter(&ascii[..index], restrict_search,install_panic,admitted)}
++        if unit>0x7f{return 64}
++        ascii[index]=unit as u8;
++    }
++    64
++}
++
++fn restrict_search()->bool{
++    // True only when the process-only default is actually set. Does not
++    // repair startup imports, installed shims, explicit paths, or symbol search.
++    unsafe{SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)!=0}
++}
++
++const PANIC_MSG:[u16;12]=[67,65,86,50,32,112,97,110,105,99,13,10]; // CAV2 panic CRLF
++fn install_panic(){
++    std::panic::set_hook(Box::new(|_|panic_exit()));
++}
++fn panic_exit()->!{
++    // Do not inspect PanicHookInfo, format, allocate, wait on a pipe,
++    // run the old hook, unwind/delete scratch, or let std print a backtrace.
++    unsafe{
++        let err=GetStdHandle(STD_ERROR_HANDLE);
++        let mut mode=0;
++        if !err.is_null() && err!=INVALID_HANDLE_VALUE && GetConsoleMode(err,&mut mode)!=0{
++            let mut written=0;
++            let _=WriteConsoleW(err,PANIC_MSG.as_ptr(),PANIC_MSG.len() as u32,&mut written,null());
++        }
++        // Windows closes owned handles; unfinished scratch remains quarantined.
++        // Redirected stderr gets only exit status, no panic output via a pipe.
++        let _=TerminateProcess(GetCurrentProcess(),70);
++        ExitProcess(70)
++    }
++}
+--- a/src/probe/tests.rs
++++ b/src/probe/tests.rs
+@@ -10,8 +10,6 @@
+ 
+ #[test]
+ fn operator_must_opt_in_once_under_only_a_reserved_fresh_parent() {
+-    assert!(!opt_in(&[]));assert!(!opt_in(&["--scratch-cav2-once","more"]));
+-    assert!(!opt_in(&["--scratch-cav2-once "]));assert!(opt_in(&["--scratch-cav2-once"]));
+     let good="D:\\Abcent-CAV2-Lab-0f65b09f1052de22c97abb239f98143d\\abcent-cav2-probe.exe";
+     assert!(approved_image(good));
+     for s in [good.replace("D:","C:"),good.replace("Lab-","Lab-..\\"),
+@@ -147,3 +145,29 @@
+ 
+ #[cfg(all(target_env="gnu",target_arch="x86_64"))]
+ mod disk;
++
++#[test]
++fn recognized_raw_invocation_orders_policy_and_panic_then_passes_only_exact_path() {
++    const IMAGE:&str="D:\\Abcent-CAV2-Lab-0f65b09f1052de22c97abb239f98143d\\abcent-cav2-probe.exe";
++    let args=[format!("\x22{IMAGE}\x22 --scratch-cav2-once"),format!("{IMAGE} --scratch-cav2-once")];
++    for invocation in args {
++        let called=RefCell::new(Vec::new());
++        assert_eq!(enter(invocation.as_bytes(),||{called.borrow_mut().push(1);true},
++            ||called.borrow_mut().push(2),|path|{assert_eq!(path,IMAGE);called.borrow_mut().push(3);67}),67);
++        assert_eq!(called.into_inner(),vec![1,2,3]);
++        assert_eq!(enter(invocation.as_bytes(),||false,||panic!("hook"),|_|panic!("IO")),71);
++    }
++}
++#[test]
++fn malformed_or_adversarial_raw_invocation_neither_configures_nor_runs() {
++    const IMAGE:&str="D:\\Abcent-CAV2-Lab-0f65b09f1052de22c97abb239f98143d\\abcent-cav2-probe.exe";
++    for args in [String::new(), IMAGE.to_string(), format!("{IMAGE} --SCRATCH-CAV2-ONCE"),
++        format!("\x22{IMAGE} --scratch-cav2-once"),format!("{IMAGE}\x22 --scratch-cav2-once"),
++        format!("{IMAGE} --scratch-cav2-once --other"),format!("{IMAGE} --scratch-cav2-once \x22\x22"),
++        format!("{IMAGE} --scratch-cav2-once "),format!("{IMAGE}\t--scratch-cav2-once"),
++        format!("{IMAGE}  --scratch-cav2-once"),format!("{IMAGE}\0 --scratch-cav2-once"),
++        format!("{} --scratch-cav2-once", IMAGE.replace("D:","C:")), format!("--scratch-cav2-once {IMAGE}")]{
++        assert_eq!(enter(args.as_bytes(),||panic!("policy"),||panic!("hook"),|_|panic!("IO")),64,"{args:?}");
++    }
++    assert_eq!(enter(&[0xff;160],||panic!("policy"),||panic!("hook"),|_|panic!("IO")),64);
++}
+--- a/src/probe.rs
++++ b/src/probe.rs
+@@ -31,7 +31,6 @@
+     fn read(&self,lease:&Self::Lease<'_>)->Result<Snapshot<Self::Id>,End>;
+ }
+ 
+-pub(crate) fn opt_in(args:&[&str])->bool {args==["--scratch-cav2-once"]}
+ pub(crate) fn approved_image(path:&str)->bool {
+     let Some(nonce)=path.strip_prefix("D:\\Abcent-CAV2-Lab-")
+         .and_then(|s|s.strip_suffix("\\abcent-cav2-probe.exe")) else{return false};
+@@ -104,3 +103,19 @@
+         _=>Err(End::Verify),
+     }
+ }
++
++// Deliberately not a general command-line parser. Restricted ASCII, one
++// fixed executable pattern + one flag. The native scope opens/cross-checks
++// the actual executable path later; no trust is placed in received argv[0].
++pub(crate) const INVOCATION_LIMIT:usize=160;
++pub(crate) fn enter(raw:&[u8], policy:impl FnOnce()->bool,
++    hook:impl FnOnce(), run:impl FnOnce(&str)->u8)->u8{
++    if raw.len()>=INVOCATION_LIMIT{return 64}
++    let Some(argv0)=core::str::from_utf8(raw).ok()
++        .and_then(|s|s.strip_suffix(" --scratch-cav2-once")) else{return 64};
++    let path=argv0.strip_prefix('"').and_then(|s|s.strip_suffix('"')).unwrap_or(argv0);
++    if !approved_image(path){return 64}
++    if !policy(){return 71}
++    hook();
++    run(path)
++}
+--- a/src/scope.rs
++++ b/src/scope.rs
+@@ -155,10 +155,10 @@
+     _drive:File,_exe:File,_token:Owned,token:Vec<usize>,sd:Local,
+ }
+ impl Scope{
+-    pub(crate) fn fresh()->Check<Self>{
++    pub(crate) fn fresh(invoked_path:&str)->Check<Self>{
+         let exe=std::env::current_exe().map_err(|_|End::Admission)?;
+         let path=exe.to_str().ok_or(End::Admission)?;
+-        if !probe::approved_image(path){return Err(End::Admission)}
++        if path!=invoked_path||!probe::approved_image(path){return Err(End::Admission)}
+         let (token_handle,token)=token()?;
+         let sid=unsafe{(*token.as_ptr().cast::<TOKEN_USER>()).User.Sid};
+         if sid.is_null()||unsafe{IsValidSid(sid)}==0{return Err(End::Admission)}

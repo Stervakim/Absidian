@@ -1,0 +1,22 @@
+[package]
+name="abcent-cav2-scratch-ledger"
+version="0.1.0"
+edition="2024"
+publish=false
+autobins=false
+[features]
+scratch-diagnostic=[
+ "windows-sys/Wdk_Foundation","windows-sys/Wdk_Storage_FileSystem",
+ "windows-sys/Win32_Security","windows-sys/Win32_Security_Authorization",
+ "windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading",
+ "windows-sys/Win32_System_LibraryLoader","windows-sys/Win32_System_Environment",
+ "windows-sys/Win32_System_Console",
+ "windows-sys/Win32_System_SystemServices","windows-sys/Win32_System_WindowsProgramming",
+]
+[target.'cfg(windows)'.dependencies]
+windows-sys={version="=0.61.2",features=["Win32_Foundation","Win32_Storage_FileSystem"]}
+
+[[bin]]
+name="abcent-cav2-probe"
+path="src/main.rs"
+required-features=["scratch-diagnostic"]

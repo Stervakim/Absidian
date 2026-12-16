@@ -1,0 +1,918 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,7 +2,19 @@
+ name="abcent-cav2-scratch-ledger"
+ version="0.1.0"
+ edition="2024"
++publish=false
++autobins=false
+ [features]
+-scratch-diagnostic=[]
++scratch-diagnostic=[
++ "windows-sys/Wdk_Foundation","windows-sys/Wdk_Storage_FileSystem",
++ "windows-sys/Win32_Security","windows-sys/Win32_Security_Authorization",
++ "windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading",
++ "windows-sys/Win32_System_SystemServices","windows-sys/Win32_System_WindowsProgramming",
++]
+ [target.'cfg(windows)'.dependencies]
+ windows-sys={version="=0.61.2",features=["Win32_Foundation","Win32_Storage_FileSystem"]}
++
++[[bin]]
++name="abcent-cav2-probe"
++path="src/main.rs"
++required-features=["scratch-diagnostic"]
+--- a/src/cav2_windows.rs
++++ b/src/cav2_windows.rs
+@@ -1,48 +1,87 @@
+-//! Typechecked diagnostic prototype. No reachable authority constructor.
+-#![allow(dead_code)]
+-use crate::{ledger::{self,End,Intent,RECORD,Scratch},win::{self,ObservedId,ScratchLock},Digest};
+-use std::{fs::{File,OpenOptions},io::{Read,Seek,SeekFrom,Write},mem::{size_of,offset_of},
+-    os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},path::PathBuf};
+-use windows_sys::Win32::{Storage::FileSystem::*,Foundation::{GENERIC_READ,GENERIC_WRITE}};
++//! Single-use, synthetic Win32 verification, never an engine or cache adapter.
++use crate::{
++    ledger::{End,Intent,RECORD,Scratch},probe::{self,Case,Ids,Slot,Snapshot},
++    scope::{Scope,Zone,OWNER},win::{self,ObservedId,ScratchLock},
++};
++use std::{fs::File,io::{Read,Seek,SeekFrom,Write},mem::{size_of,offset_of},
++    os::windows::{fs::MetadataExt,io::AsRawHandle}};
++use windows_sys::Win32::Storage::FileSystem::*;
+ 
+-// Future independent approval must establish the fresh exact owner-only,
+-// local NTFS namespace, ACL, all held parents and private marker. Existing
+-// observe_dirs is observation only and cannot construct this capability.
+-enum AuditedFreshOwnerRoot {}
+-struct Admitted { _proof:AuditedFreshOwnerRoot, path:PathBuf,
+-    ancestors:Vec<(File,ObservedId)>, marker:ObservedId, lease:ScratchLock }
+-// Field drop order: staging cleanup retains the lease until both owned files close.
+-struct Tx { index:Option<Pending>, segment:Option<Pending>, checked:Admitted }
+-impl Admitted{
++pub fn run_scratch_diagnostic()->u8{
++    let argv:Vec<_>=std::env::args_os().skip(1).take(2).collect();
++    let Some(args)=argv.iter().map(|s|s.to_str()).collect::<Option<Vec<_>>>() else{return 64};
++    if !probe::opt_in(&args){return 64}
++    // Known-answer check before scope creation. No external input or payload.
++    if !probe::hash_ok(win::sha256){return 65}
++    let scope=match Scope::fresh(){
++        Ok(s)=>s,Err(e)=>{eprintln!("CAV2 scope {e:?}");return 66}
++    };
++    for (code,case) in [(67,Case::Complete),(68,Case::Cut),(69,Case::Collision)]{
++        let slot=match scope.case(case){
++            Ok(d)=>d,Err(e)=>{eprintln!("CAV2 {case:?} establish {e:?}");return code}
++        };
++        match probe::exercise(Intent::AcknowledgedOn,case,win::sha256,||Ok(&slot)){
++            Ok(e)=>println!("CAV2 {case:?} {e:?}"),
++            Err(e)=>{eprintln!("CAV2 {case:?} verify {e:?}");return code}
++        }
++    }
++    println!("CAV2 synthetic-only; durability=unknown; engine=off");
++    0
++}
++
++struct Admitted<'a>{zone:&'a Zone<'a>,lease:&'a ScratchLock}
++impl Admitted<'_>{
+     fn recheck(&self)->Result<(),End>{
+-        if self.path.file_name()!=Some(std::ffi::OsStr::new("abcent-cav2-scratch"))
+-            || self.ancestors.is_empty()||self.lease.observed_id().ok()!=Some(self.marker){return Err(End::Admission)}
+-        let fresh=win::observe_dirs(&self.path).map_err(|_|End::Admission)?;
+-        if fresh.len()!=self.ancestors.len()||fresh.iter().zip(&self.ancestors).any(|(a,b)|a.1!=b.1)
+-            || self.ancestors.last().ok_or(End::Admission)?.1.volume!=self.marker.volume{return Err(End::Admission)}
+-        let marker=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(self.path.join(".owner")).map_err(|_|End::Admission)?;
+-        let m=marker.metadata().map_err(|_|End::Admission)?;
+-        if !m.is_file()||m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||
+-            win::observe_id(&marker).ok()!=Some(self.marker){return Err(End::Admission)}
++        self.zone.dir()?;
++        if self.lease.observed_id().ok()!=Some(self.zone.marker){return Err(End::Admission)}
++        drop(self.zone.owner()?);
+         Ok(())
+     }
+-    fn dir(&self)->Result<&File,End>{Ok(&self.ancestors.last().ok_or(End::Admission)?.0)}
++    fn dir(&self)->Result<&File,End>{self.zone.dir()}
+ }
+-struct ApprovedScratch{proof:AuditedFreshOwnerRoot,path:PathBuf,marker:ObservedId}
+-fn diagnose(intent:Intent, approved:Option<ApprovedScratch>,key:Digest, synthetic:&[u8])->End{
+-    ledger::write_one(intent,key,synthetic,win::sha256,||{
+-        let a=approved.ok_or(End::Admission)?;
+-        if a.path.file_name()!=Some(std::ffi::OsStr::new("abcent-cav2-scratch")){return Err(End::Admission)}
+-        let ancestors=win::observe_dirs(&a.path).map_err(|_|End::Admission)?;
+-        let lease=win::try_existing_scratch_lock(&a.path.join(".owner"),a.marker).map_err(|err|
+-            match err {win::LockError::Busy=>End::Busy,win::LockError::Io(_)=>End::Io})?;
+-        let checked=Admitted{_proof:a.proof,path:a.path,ancestors,marker:a.marker,lease};
++pub(crate) struct Tx<'a>{
++    index:Option<Pending>,segment:Option<Pending>,checked:Admitted<'a>,
++    expected:&'a mut Ids<ObservedId>,cut:bool,
++}
++impl Slot for Zone<'_>{
++    type Id=ObservedId;
++    type Lease<'a>=ScratchLock where Self:'a;
++    type Writer<'a>=Tx<'a> where Self:'a;
++    fn lock(&self)->Result<ScratchLock,End>{
++        ScratchLock::try_held(self.owner()?,self.marker,OWNER).map_err(|e|match e{
++            win::LockError::Busy=>End::Busy,win::LockError::Io(e)=>io_error(e)
++        })
++    }
++    fn writer<'a>(&'a self,lease:&'a ScratchLock,expected:&'a mut Ids<ObservedId>,cut:bool)->Tx<'a>{
++        Tx{index:None,segment:None,checked:Admitted{zone:self,lease},expected,cut}
++    }
++    fn read(&self,lease:&ScratchLock)->Result<Snapshot<ObservedId>,End>{
++        let checked=Admitted{zone:self,lease};
+         checked.recheck()?;
+-        Ok(Tx{checked,segment:None,index:None})
+-    })
++        // Simultaneously pin both names, without sharing write or delete.
++        let mut i=self.open_read("index.cav2")?;
++        let mut s=self.open_read("segment.cav2")?;
++        let mut t=self.open_read("segment.stage")?;
++        if self.open_read("index.stage")?.is_some(){return Err(End::Verify)}
++        let get=|f:&mut File,n:usize|->Result<(ObservedId,Vec<u8>),End>{
++            let id=self.audit(f)?;
++            if f.metadata().map_err(io_error)?.len()!=n as u64{return Err(End::Verify)}
++            let mut out=Vec::with_capacity(n+1);
++            f.take(n as u64+1).read_to_end(&mut out).map_err(io_error)?;
++            if out.len()!=n||self.audit(f)?!=id{return Err(End::Verify)}
++            Ok((id,out))
++        };
++        let index=i.as_mut().map(|f|get(f,RECORD)).transpose()?;
++        let segment=s.as_mut().map(|f|get(f,probe::DATA.len())).transpose()?;
++        if let Some(f)=&mut t{
++            let (id,bytes)=get(f,probe::RETRY.len())?;
++            if bytes!=probe::RETRY||segment.as_ref().is_some_and(|s|s.0==id)||
++                index.as_ref().is_some_and(|i|i.0==id){return Err(End::Verify)}
++        }
++        checked.recheck()?;
++        Ok(Snapshot{staged:t.is_some(),segment,index})
++    }
+ }
+-
+ struct Pending{file:File,id:Option<ObservedId>,rename_attempted:bool}
+ impl Drop for Pending{
+     fn drop(&mut self){
+@@ -56,23 +95,21 @@
+     }
+ }
+ fn io_error(e:std::io::Error)->End{
+-    match e.raw_os_error(){Some(80|183)=>End::Collision,_=>End::Io}
++    eprintln!("CAV2 file IO win32={:?}",e.raw_os_error());
++    End::Io
+ }
+ impl Pending{
+     fn stage(root:&Admitted,name:&str,data:&[u8])->Result<Self,End>{
+         root.recheck()?;
+         if !matches!(name,"segment.stage"|"index.stage"){return Err(End::Admission)}
+-        let f=OpenOptions::new().access_mode(GENERIC_READ|GENERIC_WRITE|DELETE)
+-            .share_mode(0).create_new(true)
+-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+-            .open(root.path.join(name)).map_err(io_error)?;
++        let f=root.zone.stage(name)?;
+         let mut out=Self{file:f,id:None,rename_attempted:false};
+         let meta=out.file.metadata().map_err(io_error)?;
+         let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+         let ok=unsafe{GetFileInformationByHandle(out.file.as_raw_handle(),&mut i)}!=0;
+         let file_id=win::observe_id(&out.file).map_err(io_error)?;
+         if !ok||i.nNumberOfLinks!=1||!meta.is_file()||meta.len()!=0
+-            ||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||file_id.volume!=root.marker.volume{
++            ||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0||file_id.volume!=root.zone.marker.volume{
+             return Err(End::Admission)
+         }
+         out.id=Some(file_id);
+@@ -96,12 +133,14 @@
+             // Union and rest of padding are zero from storage: ReplaceIfExists=false.
+             std::ptr::copy_nonoverlapping(u.as_ptr(),p.cast::<u8>().add(offset).cast(),u.len());
+         }
++        if root.zone.audit(&self.file)?!=self.id.ok_or(End::Verify)?{return Err(End::Verify)}
+         self.rename_attempted=true; // Unknown result must not lead to unlink.
+         if unsafe{SetFileInformationByHandle(self.file.as_raw_handle(),FileRenameInfo,p.cast(),len as u32)}==0{
+-            return Err(io_error(std::io::Error::last_os_error()))
++            let e=std::io::Error::last_os_error();
++            return Err(if matches!(e.raw_os_error(),Some(80|183)){End::RenameRefused}else{io_error(e)})
+         }
+-        if win::observe_id(&self.file).map_err(io_error)?!=self.id.ok_or(End::Verify)?{return Err(End::Verify)}
+-        Ok(())
++        if root.zone.audit(&self.file)?!=self.id.ok_or(End::Verify)?{return Err(End::Verify)}
++        self.flush()
+     }
+     fn check_bytes(&mut self,want:&[u8])->Result<(),End>{
+         self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+@@ -111,13 +150,30 @@
+         Ok(())
+     }
+ }
+-impl Scratch for Tx{
+-    fn stage_segment(&mut self,bytes:&[u8])->Result<(),End>{self.segment=Some(Pending::stage(&self.checked,"segment.stage",bytes)?);Ok(())}
++impl Scratch for Tx<'_>{
++    fn stage_segment(&mut self,bytes:&[u8])->Result<(),End>{
++        self.segment=Some(Pending::stage(&self.checked,"segment.stage",bytes)?);Ok(())
++    }
+     fn flush_segment(&mut self)->Result<(),End>{self.segment.as_ref().ok_or(End::Verify)?.flush()}
+-    fn name_segment(&mut self)->Result<(),End>{self.segment.as_mut().ok_or(End::Verify)?.publish(&self.checked,"segment.cav2")}
+-    fn stage_index(&mut self,index:&[u8;RECORD])->Result<(),End>{self.index=Some(Pending::stage(&self.checked,"index.stage",index)?);Ok(())}
++    fn name_segment(&mut self)->Result<(),End>{
++        let file=self.segment.as_mut().ok_or(End::Verify)?;
++        file.publish(&self.checked,"segment.cav2")?;
++        self.expected.segment=file.id;
++        Ok(())
++    }
++    fn stage_index(&mut self,index:&[u8;RECORD])->Result<(),End>{
++        // Deterministic interruption directly after segment publication.
++        // Leave that immutable segment alone, never synthesize an index on replay.
++        if self.cut{return Err(End::Interrupted)}
++        self.index=Some(Pending::stage(&self.checked,"index.stage",index)?);Ok(())
++    }
+     fn flush_index(&mut self)->Result<(),End>{self.index.as_ref().ok_or(End::Verify)?.flush()}
+-    fn name_index(&mut self)->Result<(),End>{self.index.as_mut().ok_or(End::Verify)?.publish(&self.checked,"index.cav2")}
++    fn name_index(&mut self)->Result<(),End>{
++        let file=self.index.as_mut().ok_or(End::Verify)?;
++        file.publish(&self.checked,"index.cav2")?;
++        self.expected.index=file.id;
++        Ok(())
++    }
+     fn verify(&mut self,data:&[u8],index:&[u8;RECORD])->Result<(),End>{
+         self.checked.recheck()?;
+         self.index.as_mut().ok_or(End::Verify)?.check_bytes(index)?;
+--- a/src/ledger.rs
++++ b/src/ledger.rs
+@@ -3,7 +3,7 @@
+ const MAGIC:&[u8;8]=b"CAV2\x01\0\0\0";
+ pub const RECORD:usize=INDEX+8;
+ pub enum Intent { Off, Unknown, AcknowledgedOn }
+-#[derive(Debug,PartialEq,Eq)] pub enum End { Off, Invalid, Admission, Busy, Io, Collision, Verify, DurabilityUnknown }
++#[derive(Debug,PartialEq,Eq)] pub enum End { Off, Invalid, Admission, Busy, Io, Collision, RenameRefused, Verify, Interrupted, DurabilityUnknown }
+ pub trait Scratch {
+     fn stage_segment(&mut self, bytes:&[u8])->Result<(),End>;
+     fn flush_segment(&mut self)->Result<(),End>;
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -49,3 +49,10 @@
+ mod ledger;
+ #[cfg(all(windows, feature="scratch-diagnostic"))]
+ mod cav2_windows;
++
++#[cfg(any(test, all(windows, feature="scratch-diagnostic")))]
++mod probe;
++#[cfg(all(windows,feature="scratch-diagnostic"))]
++mod scope;
++#[cfg(all(windows,feature="scratch-diagnostic"))]
++pub use cav2_windows::run_scratch_diagnostic;
+--- /dev/null
++++ b/src/main.rs
+@@ -0,0 +1,7 @@
++// No game, launcher or production-cache mode. No fallback paths.
++fn main()->std::process::ExitCode {
++    #[cfg(windows)]
++    {std::process::ExitCode::from(abcent_cav2_scratch_ledger::run_scratch_diagnostic())}
++    #[cfg(not(windows))]
++    {std::process::ExitCode::from(64)}
++}
+--- /dev/null
++++ b/src/probe/tests/disk.rs
+@@ -0,0 +1,97 @@
++//! Exercises the identical runner on real local Linux files. This is not
++//! evidence of LockFileEx, NTFS, process kill, or power-failure durability.
++use super::{hash,*};
++use std::{ffi::CString,fs::{DirBuilder,File,OpenOptions,TryLockError},io::{Read,Seek,Write},
++    os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,MetadataExt,OpenOptionsExt}},path::PathBuf};
++struct ScratchDir(PathBuf);
++struct Writer<'a>{dir:&'a ScratchDir,ids:&'a mut Ids<u64>,cut:bool,se:Option<File>,ix:Option<File>}
++fn no_replace(dir:&ScratchDir,staged:&str,final_name:&str)->Result<(),End>{
++    unsafe extern "C"{fn renameat2(a:i32,old:*const i8,b:i32,new:*const i8,flags:u32)->i32;}
++    let old=CString::new(dir.0.join(staged).as_os_str().as_bytes()).unwrap();
++    let new=CString::new(dir.0.join(final_name).as_os_str().as_bytes()).unwrap();
++    // Linux x86_64 AT_FDCWD, RENAME_NOREPLACE
++    if unsafe{renameat2(-100,old.as_ptr(),-100,new.as_ptr(),1)}==0{return Ok(())}
++    if std::io::Error::last_os_error().kind()==std::io::ErrorKind::AlreadyExists{
++        Err(End::RenameRefused)
++    }else{Err(End::Io)}
++}
++fn stage(dir:&ScratchDir,name:&str,bytes:&[u8])->File{
++    let mut f=OpenOptions::new().create_new(true).read(true).write(true).mode(0o600)
++        .open(dir.0.join(name)).unwrap();
++    f.write_all(bytes).unwrap();f
++}
++impl Scratch for Writer<'_>{
++    fn stage_segment(&mut self,bytes:&[u8])->Result<(),End>{
++        self.se=Some(stage(self.dir,"segment.stage",bytes));Ok(())
++    }
++    fn flush_segment(&mut self)->Result<(),End>{self.se.as_ref().unwrap().sync_all().map_err(|_|End::Io)}
++    fn name_segment(&mut self)->Result<(),End>{
++        no_replace(self.dir,"segment.stage","segment.cav2")?;
++        self.ids.segment=Some(self.se.as_ref().unwrap().metadata().unwrap().ino());Ok(())
++    }
++    fn stage_index(&mut self,bytes:&[u8;RECORD])->Result<(),End>{
++        if self.cut{return Err(End::Interrupted)}
++        self.ix=Some(stage(self.dir,"index.stage",bytes));Ok(())
++    }
++    fn flush_index(&mut self)->Result<(),End>{self.ix.as_ref().unwrap().sync_all().map_err(|_|End::Io)}
++    fn name_index(&mut self)->Result<(),End>{
++        no_replace(self.dir,"index.stage","index.cav2")?;
++        self.ids.index=Some(self.ix.as_ref().unwrap().metadata().unwrap().ino());Ok(())
++    }
++    fn verify(&mut self,data:&[u8],index:&[u8;RECORD])->Result<(),End>{
++        for (f,want) in [(self.se.as_mut().unwrap(),data),(self.ix.as_mut().unwrap(),index.as_slice())]{
++            let mut out=Vec::new();f.rewind().unwrap();f.read_to_end(&mut out).unwrap();
++            assert_eq!(out,want);
++        }
++        Ok(())
++    }
++}
++impl Slot for ScratchDir{
++    type Id=u64;
++    type Lease<'a>=Rc<File>;
++    type Writer<'a>=Writer<'a>;
++    fn lock(&self)->Result<Rc<File>,End>{
++        let f=OpenOptions::new().read(true).write(true).open(self.0.join(".owner")).unwrap();
++        match f.try_lock(){
++            Ok(())=>Ok(Rc::new(f)),Err(TryLockError::WouldBlock)=>Err(End::Busy),
++            Err(TryLockError::Error(_))=>Err(End::Io)
++        }
++    }
++    fn writer<'a>(&'a self,_:&'a Rc<File>,ids:&'a mut Ids<u64>,cut:bool)->Writer<'a>{
++        Writer{dir:self,ids,cut,se:None,ix:None}
++    }
++    fn read(&self,_:&Rc<File>)->Result<Snapshot<u64>,End>{
++        let open=|name:&str|{
++            let mut f=match File::open(self.0.join(name)){
++                Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return None,
++                Err(e)=>panic!("unexpected fixture read error: {e}"),
++            };
++            let mut bytes=Vec::new();
++            (&mut f).take(256).read_to_end(&mut bytes).unwrap();
++            Some((f.metadata().unwrap().ino(),bytes))
++        };
++        let staged=open("segment.stage");
++        if let Some((_,b))=&staged{assert_eq!(b,RETRY)}
++        assert!(open("index.stage").is_none());
++        Ok(Snapshot{segment:open("segment.cav2"),index:open("index.cav2"),staged:staged.is_some()})
++    }
++}
++#[test]
++fn actual_lease_flush_no_clobber_close_and_reopen(){
++    let seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++    for (case,e) in [(Case::Complete,Evidence::ReopenedDurabilityUnknown),(Case::Cut,Evidence::OrphanBlocked),
++        (Case::Collision,Evidence::CollisionBlocked)]{
++        let d=ScratchDir(std::env::temp_dir().join(format!("abcent-unit-{}-{seed}-{case:?}",std::process::id())));
++        DirBuilder::new().mode(0o700).create(&d.0).unwrap();
++        drop(stage(&d,".owner",b"CAV2 synthetic-only test"));
++        assert_eq!(exercise(Intent::AcknowledgedOn,case,hash,||Ok(&d)),Ok(e));
++        drop(d.lock().unwrap());
++        // Remove only the tiny fixtures created by this invocation in our new private directory.
++        for n in [".owner","index.cav2","segment.cav2","segment.stage"]{
++            match std::fs::remove_file(d.0.join(n)){
++                Ok(())=>(),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),Err(e)=>panic!("{e}")
++            }
++        }
++        std::fs::remove_dir(&d.0).unwrap();
++    }
++}
+--- /dev/null
++++ b/src/probe/tests.rs
+@@ -0,0 +1,149 @@
++use super::*;
++use std::cell::{Cell,RefCell};
++use std::rc::Rc;
++#[link(name="crypto")]
++unsafe extern "C" { fn SHA256(input:*const u8,len:usize,out:*mut u8)->*mut u8; }
++fn hash(data:&[u8])->Option<Digest>{
++    let mut out=[0;32];
++    (unsafe{SHA256(data.as_ptr(),data.len(),out.as_mut_ptr())}==out.as_mut_ptr()).then_some(out)
++}
++
++#[test]
++fn operator_must_opt_in_once_under_only_a_reserved_fresh_parent() {
++    assert!(!opt_in(&[]));assert!(!opt_in(&["--scratch-cav2-once","more"]));
++    assert!(!opt_in(&["--scratch-cav2-once "]));assert!(opt_in(&["--scratch-cav2-once"]));
++    let good="D:\\Abcent-CAV2-Lab-0f65b09f1052de22c97abb239f98143d\\abcent-cav2-probe.exe";
++    assert!(approved_image(good));
++    for s in [good.replace("D:","C:"),good.replace("Lab-","Lab-..\\"),
++        good.replace("0f65","ABC1"),good.replace("0f65",""),good.replace("abcent-cav2","vodka"),
++        good.replace("0f65","0:65"),good.replace("0f65","0/65"),format!("{}:ads",good),
++        format!("\\\\?\\{}",good),good.replace("0f65b09f1052de22c97abb239f98143d","00000000000000000000000000000000")]{
++        assert!(!approved_image(&s),"{s}");
++    }
++}
++#[derive(Default)]
++struct Disk {
++    lock:Cell<bool>, locks:Cell<u32>, disk:RefCell<Snapshot<u32>>,
++    rival_error:Cell<bool>, broken_lock:Cell<bool>, corrupt:Cell<bool>, allow_overwrite:Cell<bool>,
++    stage_collision:Cell<bool>,refuse_reopen:Cell<bool>,reads:Cell<usize>, flushes:Cell<usize>
++}
++struct Held<'a>(&'a Disk);
++impl Drop for Held<'_>{fn drop(&mut self){self.0.lock.set(false);}}
++struct Tx<'a>{disk:&'a Disk,expected:&'a mut Ids<u32>,cut:bool,pending:Vec<u8>}
++impl Scratch for Tx<'_>{
++    fn stage_segment(&mut self,b:&[u8])->Result<(),End>{
++        if self.disk.stage_collision.get() && self.disk.disk.borrow().segment.is_some(){
++            self.disk.disk.borrow_mut().staged=true;return Err(End::Collision)
++        }
++        self.pending=b.to_vec();Ok(())
++    }
++    fn flush_segment(&mut self)->Result<(),End>{self.disk.flushes.set(self.disk.flushes.get()+1);Ok(())}
++    fn name_segment(&mut self)->Result<(),End>{
++        let mut d=self.disk.disk.borrow_mut();
++        if d.segment.is_some() && !self.disk.allow_overwrite.get(){d.staged=true;return Err(End::RenameRefused)}
++        d.segment=Some((11,self.pending.clone()));self.expected.segment=Some(11);Ok(())
++    }
++    fn stage_index(&mut self,i:&[u8;RECORD])->Result<(),End>{
++        if self.cut{return Err(End::Interrupted)}
++        self.pending=i.to_vec();Ok(())
++    }
++    fn flush_index(&mut self)->Result<(),End>{self.flush_segment()}
++    fn name_index(&mut self)->Result<(),End>{
++        self.disk.disk.borrow_mut().index=Some((12,self.pending.clone()));self.expected.index=Some(12);Ok(())
++    }
++    fn verify(&mut self,b:&[u8],i:&[u8;RECORD])->Result<(),End>{
++        let d=self.disk.disk.borrow();
++        assert_eq!(d.segment.as_ref().unwrap().1,b);assert_eq!(d.index.as_ref().unwrap().1,i);Ok(())
++    }
++}
++impl Slot for Disk {
++    type Id=u32;
++    type Lease<'a>=Rc<Held<'a>>;
++    type Writer<'a>=Tx<'a>;
++    fn lock(&self)->Result<Self::Lease<'_>,End>{
++        self.locks.set(self.locks.get()+1);
++        if self.lock.get() && !self.broken_lock.get(){return Err(if self.rival_error.get(){End::Io}else{End::Busy})}
++        if self.refuse_reopen.get() && self.locks.get()>1{return Err(End::Io)}
++        self.lock.set(true);Ok(Rc::new(Held(self)))
++    }
++    fn writer<'a>(&'a self,_:&'a Self::Lease<'_>,expected:&'a mut Ids<u32>,cut:bool)->Self::Writer<'a>{
++        assert!(self.lock.get());Tx{disk:self,expected,cut,pending:vec![]}
++    }
++    fn read(&self,_:&Self::Lease<'_>)->Result<Snapshot<u32>,End>{
++        assert!(self.lock.get());self.reads.set(self.reads.get()+1);
++        let mut d=self.disk.borrow().clone();
++        if self.corrupt.get(){d.segment.as_mut().unwrap().1[0]^=1}
++        Ok(d)
++    }
++}
++#[test]
++fn off_unknown_and_bad_hash_do_not_open() {
++    for intent in [Intent::Off,Intent::Unknown]{
++        assert_eq!(exercise::<Disk>(intent,Case::Complete,|_|panic!(),||panic!()),Err(End::Off))
++    }
++    assert_eq!(exercise::<Disk>(Intent::AcknowledgedOn,Case::Complete,|_|Some([1;32]),||panic!()),Err(End::Invalid));
++}
++#[test]
++fn handoff_and_restart_and_collision_do_not_claim_durability(){
++    for (case,out,flush) in [(Case::Complete,Evidence::ReopenedDurabilityUnknown,2),
++        (Case::Cut,Evidence::OrphanBlocked,1),(Case::Collision,Evidence::CollisionBlocked,3)] {
++        let d=Disk::default();
++        assert_eq!(exercise(Intent::AcknowledgedOn,case,hash,||Ok(&d)),Ok(out));
++        assert_eq!(d.flushes.get(),flush);assert!(!d.lock.get());
++        assert_eq!(d.locks.get(),4);assert_eq!(d.reads.get(),1);
++        assert_eq!(crate::route(true),crate::Route::Original);
++    }
++}
++#[test]
++fn wrong_lock_result_io_reopen_or_changed_content_never_pass() {
++    for fault in 0..5{
++        let d=Disk::default();
++        let f=[&d.rival_error,&d.broken_lock,&d.refuse_reopen,&d.corrupt,&d.allow_overwrite][fault];f.set(true);
++        assert_eq!(exercise(Intent::AcknowledgedOn,if fault==4{Case::Collision}else{Case::Complete},hash,||Ok(&d)),
++            Err(if fault==0||fault==2{End::Io}else{End::Verify}));
++        if fault<3 {assert_eq!(d.reads.get(),0)}
++    }
++}
++fn sample()->(Ids<u32>,Snapshot<u32>){
++    let d=Disk::default();exercise(Intent::AcknowledgedOn,Case::Complete,hash,||Ok(&d)).unwrap();
++    (Ids{segment:Some(11),index:Some(12)},d.disk.into_inner())
++}
++#[test]
++fn full_mutation_record_and_segment_truncation_tail_alias_and_id_swap(){
++    let (ids,d)=sample();
++    for index in [true,false]{
++        let n=if index{RECORD}else{DATA.len()};
++        for i in 0..n+3 {
++            let mut s=d.clone();
++            let entry=if index{&mut s.index}else{&mut s.segment}.as_mut().unwrap();
++            if i<n {entry.1[i]^=1}
++            else if i==n {entry.1.push(0)}
++            else if i==n+1 {entry.1.pop();}
++            else{entry.0=99}
++            assert_eq!(classify(&ids,&s,hash),Err(End::Verify));
++        }
++    }
++    let mut same=d.clone();same.index.as_mut().unwrap().0=11;
++    assert_eq!(classify(&Ids{segment:Some(11),index:Some(11)},&same,hash),Err(End::Verify));
++    let mut stale=d;stale.staged=true;
++    assert_eq!(classify(&ids,&stale,hash),Ok(Evidence::CollisionBlocked));
++}
++#[test]
++fn missing_or_torn_names_never_become_a_successful_reopen(){
++    let (ids,d)=sample();
++    let mut s=d.clone();s.index=None;
++    assert_eq!(classify(&ids,&s,hash),Err(End::Verify));
++    let mut s=d;s.segment=None;
++    assert_eq!(classify(&ids,&s,hash),Err(End::Verify));
++    assert_eq!(classify(&ids,&Snapshot::default(),hash),Err(End::Verify));
++}
++#[test]
++fn existing_stage_is_not_proof_that_rename_would_refuse_replacement(){
++    let d=Disk::default();
++    d.stage_collision.set(true);
++    assert_eq!(exercise(Intent::AcknowledgedOn,Case::Collision,hash,||Ok(&d)),Err(End::Collision));
++    assert_eq!(d.reads.get(),0);
++}
++
++#[cfg(all(target_env="gnu",target_arch="x86_64"))]
++mod disk;
+--- /dev/null
++++ b/src/probe.rs
+@@ -0,0 +1,106 @@
++//! Synthetic-only verification. This module cannot select an engine route.
++#![allow(dead_code)]
++use crate::{ledger::{self,End,Intent,Scratch,RECORD},Digest,diagnostic_valid};
++
++#[cfg(all(test,target_os="linux"))]
++mod tests;
++
++pub(crate) const DATA:&[u8]=b"abcent-cav2-synthetic-segment-v1\x00\x80\xff\n";
++pub(crate) const KEY:Digest=[23,100,225,124,86,227,253,235,163,19,161,48,138,135,125,83,110,135,187,190,248,105,238,152,185,192,215,63,55,71,140,115];
++pub(crate) const RETRY:&[u8]=b"must-not-replace";
++const PAYLOAD_SHA:Digest=[191,124,62,165,166,161,149,50,49,118,135,130,36,25,52,231,18,227,34,38,120,127,249,236,15,237,53,166,181,153,122,212];
++const RECORD_SHA:Digest=[100,157,43,231,41,102,217,212,93,249,244,151,87,105,208,201,94,90,251,214,66,144,51,113,188,14,180,91,113,96,39,41];
++type Hash=fn(&[u8])->Option<Digest>;
++
++#[derive(Debug,Clone,Copy,PartialEq,Eq)]
++pub(crate) enum Case {Complete,Cut,Collision}
++#[derive(Debug,PartialEq,Eq)]
++pub(crate) enum Evidence {ReopenedDurabilityUnknown,OrphanBlocked,CollisionBlocked}
++#[derive(Default)]
++pub(crate) struct Ids<I> {pub segment:Option<I>,pub index:Option<I>}
++#[derive(Clone,Default)]
++pub(crate) struct Snapshot<I> {
++    pub staged:bool,pub segment:Option<(I,Vec<u8>)>,pub index:Option<(I,Vec<u8>)>
++}
++pub(crate) trait Slot {
++    type Id:Copy+Eq;
++    type Lease<'a>:Clone where Self:'a;
++    type Writer<'a>:Scratch where Self:'a;
++    fn lock(&self)->Result<Self::Lease<'_>,End>;
++    fn writer<'a>(&'a self,lease:&'a Self::Lease<'_>,expected:&'a mut Ids<Self::Id>,cut:bool)->Self::Writer<'a>;
++    fn read(&self,lease:&Self::Lease<'_>)->Result<Snapshot<Self::Id>,End>;
++}
++
++pub(crate) fn opt_in(args:&[&str])->bool {args==["--scratch-cav2-once"]}
++pub(crate) fn approved_image(path:&str)->bool {
++    let Some(nonce)=path.strip_prefix("D:\\Abcent-CAV2-Lab-")
++        .and_then(|s|s.strip_suffix("\\abcent-cav2-probe.exe")) else{return false};
++    nonce.len()==32 && nonce.bytes().any(|b|b!=b'0') &&
++        nonce.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
++}
++
++// Independently pinned payload and complete outer index: even a valid,
++// recomputed inner CRC/SHA and attacker-chosen key cannot pick the fixture.
++fn classify<I:Copy+Eq>(ids:&Ids<I>,d:&Snapshot<I>,hash:Hash)->Result<Evidence,End>{
++    let Some((segment_id,data))=&d.segment else{return Err(End::Verify)};
++    if ids.segment!=Some(*segment_id) || data!=DATA || hash(data)!=Some(PAYLOAD_SHA){
++        return Err(End::Verify)
++    }
++    let Some((index_id,record))=&d.index else{
++        return if ids.index.is_none() && !d.staged{Ok(Evidence::OrphanBlocked)}else{Err(End::Verify)}
++    };
++    if ids.index!=Some(*index_id) || index_id==segment_id || record.len()!=RECORD
++        || &record[..8]!=b"CAV2\x01\0\0\0" || hash(record)!=Some(RECORD_SHA)
++        || !diagnostic_valid(&record[8..],data,KEY,PAYLOAD_SHA,DATA.len() as u64,hash){
++        return Err(End::Verify)
++    }
++    Ok(if d.staged{Evidence::CollisionBlocked}else{Evidence::ReopenedDurabilityUnknown})
++}
++
++fn expect_busy(slot:&impl Slot)->Result<(),End>{
++    match slot.lock(){Err(End::Busy)=>Ok(()),Err(e)=>Err(e),Ok(_)=>Err(End::Verify)}
++}
++pub(crate) fn hash_ok(hash:Hash)->bool{
++    hash(DATA)==Some(PAYLOAD_SHA) && hash(b"abcent/cav2/private/synthetic-v1")==Some(KEY)
++}
++pub(crate) fn exercise<'a,S:Slot+'a>(intent:Intent,case:Case,hash:Hash,
++    open:impl FnOnce()->Result<&'a S,End>)->Result<Evidence,End>{
++    if !matches!(intent,Intent::AcknowledgedOn){return Err(End::Off)}
++    if !hash_ok(hash){
++        return Err(End::Invalid)
++    }
++    let slot=open()?;
++    let owner=slot.lock()?;
++    let guard=owner.clone();
++    let mut ids=Ids{segment:None,index:None};
++    let status=ledger::write_one(intent,KEY,DATA,hash,||Ok(slot.writer(&owner,&mut ids,case==Case::Cut)));
++    match (&case,status){
++        (Case::Cut,End::Interrupted)|(Case::Complete|Case::Collision,End::DurabilityUnknown)=>(),
++        (_,End::Interrupted|End::DurabilityUnknown)=>return Err(End::Verify),
++        (_,err)=>return Err(err),
++    }
++    if case==Case::Collision {
++        // Deliberately different bytes. The second rename must not replace the first.
++        let mut other=Ids{segment:None,index:None};
++        let retry=ledger::write_one(Intent::AcknowledgedOn,KEY,RETRY,hash,
++            ||Ok(slot.writer(&owner,&mut other,false)));
++        match retry{End::RenameRefused if other.segment.is_none()&&other.index.is_none()=>(),
++            End::Collision=>return Err(End::Collision),End::Io=>return Err(End::Io),_=>return Err(End::Verify)}
++    }
++    drop(owner);
++    // Last independent reader clone must still bar a second native handle.
++    expect_busy(slot)?;
++    drop(guard);
++    // New lease + fresh file objects, not a seek of the writer's old handles.
++    let reader=slot.lock()?;
++    expect_busy(slot)?;
++    let snapshot=slot.read(&reader)?;
++    let observed=classify(&ids,&snapshot,hash)?;
++    drop(reader);
++    match (case,&observed){
++        (Case::Complete,Evidence::ReopenedDurabilityUnknown)|
++        (Case::Cut,Evidence::OrphanBlocked)|
++        (Case::Collision,Evidence::CollisionBlocked)=>Ok(observed),
++        _=>Err(End::Verify),
++    }
++}
+--- /dev/null
++++ b/src/scope.rs
+@@ -0,0 +1,262 @@
++//! One-shot synthetic lab. No arbitrary path entry. Direction of custody:
++//! fixed drive -> exact staged parent -> fresh private root -> fresh case.
++//! Parent owner/ACL checks adapted from the existing C1 lab, not its launcher.
++use crate::{ledger::End,probe::{self,Case},win::{self,ObservedId}};
++use std::{fs::{File,OpenOptions},io::Write,mem::{size_of,zeroed},os::windows::{
++    fs::OpenOptionsExt,io::{AsRawHandle,FromRawHandle}},ptr::{null,null_mut}};
++use windows_sys::{
++    Wdk::{Foundation::OBJECT_ATTRIBUTES,Storage::FileSystem as nt},
++    Win32::{Foundation::*,Security::{*,Authorization::*},Storage::FileSystem::*,
++        System::{IO::IO_STATUS_BLOCK,Threading::*,SystemServices::{ACCESS_ALLOWED_ACE_TYPE,FILE_PERSISTENT_ACLS},
++            WindowsProgramming::{FILE_CREATED,FILE_OPENED}}}
++};
++
++type Check<T>=Result<T,End>;
++const NO_FOLLOW:u32=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|
++    FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
++const DIR_ACCESS:u32=FILE_TRAVERSE|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE;
++const SHARE:u32=FILE_SHARE_READ|FILE_SHARE_WRITE;
++pub(crate) const OWNER:&[u8]=b"Abcent-CAV2/private-synthetic-v1\n";
++
++fn yes(ok:i32)->Check<()>{if ok!=0{Ok(())}else{Err(End::Admission)}}
++struct Local(*mut core::ffi::c_void);
++impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
++struct Owned(HANDLE);
++impl Drop for Owned{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
++fn token()->Result<(Owned,Vec<usize>),End>{
++    let mut thread_token=null_mut();
++    if unsafe{OpenThreadToken(GetCurrentThread(),TOKEN_QUERY,1,&mut thread_token)}!=0{
++        drop(Owned(thread_token));return Err(End::Admission)
++    }
++    if unsafe{GetLastError()}!=ERROR_NO_TOKEN{return Err(End::Admission)}
++    let mut t=null_mut();
++    yes(unsafe{OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut t)})?;
++    let t=Owned(t);
++    let mut len=0u32;let mut elevation:TOKEN_ELEVATION=unsafe{zeroed()};
++    yes(unsafe{GetTokenInformation(t.0,TokenElevation,(&mut elevation as *mut TOKEN_ELEVATION).cast(),
++        size_of::<TOKEN_ELEVATION>() as u32,&mut len)})?;
++    if elevation.TokenIsElevated!=0{return Err(End::Admission)}
++    let mut needed=0u32;
++    if unsafe{GetTokenInformation(t.0,TokenUser,null_mut(),0,&mut needed)}!=0
++        || unsafe{GetLastError()}!=ERROR_INSUFFICIENT_BUFFER || needed<size_of::<TOKEN_USER>() as u32 || needed>65536{return Err(End::Admission)}
++    let mut b=vec![0usize;(needed as usize).div_ceil(size_of::<usize>())];
++    yes(unsafe{GetTokenInformation(t.0,TokenUser,b.as_mut_ptr().cast(),needed,&mut needed)})?;
++    Ok((t,b))
++}
++fn owner_only(f:&File,sid:PSID)->Result<(),End>{
++    let mut owner=null_mut();let mut acl=null_mut();let mut sd=null_mut();
++    let rc=unsafe{GetSecurityInfo(f.as_raw_handle(),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
++        &mut owner,null_mut(),&mut acl,null_mut(),&mut sd)};
++    let storage=Local(sd);
++    if rc!=0 || storage.0.is_null() || owner.is_null() || acl.is_null()
++        || unsafe{IsValidAcl(acl)}==0 || unsafe{IsValidSid(owner)}==0
++        || unsafe{EqualSid(owner,sid)}==0{return Err(End::Admission)}
++    let mut flags=0;let mut rev=0;
++    yes(unsafe{GetSecurityDescriptorControl(sd,&mut flags,&mut rev)})?;
++    if flags&SE_DACL_PROTECTED==0 || unsafe{(*acl).AceCount}!=1{return Err(End::Admission)}
++    let mut ace=null_mut();
++    yes(unsafe{GetAce(acl,0,&mut ace)})?;
++    if ace.is_null() || unsafe{(*ace.cast::<ACE_HEADER>()).AceType}!=ACCESS_ALLOWED_ACE_TYPE as u8
++        || unsafe{(*ace.cast::<ACE_HEADER>()).AceFlags}&!((OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE) as u8)!=0
++        || (unsafe{(*ace.cast::<ACE_HEADER>()).AceSize} as usize)<size_of::<ACCESS_ALLOWED_ACE>(){return Err(End::Admission)}
++    let allow=ace.cast::<ACCESS_ALLOWED_ACE>();
++    let who=unsafe{(&raw mut (*allow).SidStart).cast()};
++    let sid_len=unsafe{GetLengthSid(sid)} as usize;
++    if sid_len<8||unsafe{(*allow).Header.AceSize} as usize!=std::mem::offset_of!(ACCESS_ALLOWED_ACE,SidStart)+sid_len||
++       unsafe{IsValidSid(who)}==0 || unsafe{EqualSid(who,sid)}==0 || unsafe{(*allow).Mask}!=FILE_ALL_ACCESS{return Err(End::Admission)}
++    Ok(())
++}
++fn private_descriptor(sid:PSID)->Check<Local>{
++    let mut raw=null_mut();
++    yes(unsafe{ConvertSidToStringSidW(sid,&mut raw)})?;
++    let sid_guard=Local(raw.cast());
++    if sid_guard.0.is_null(){return Err(End::Admission)}
++    let mut len=0;while len<184 && unsafe{*raw.add(len)}!=0{len+=1}
++    if len==184{return Err(End::Admission)}
++    let sid_str=String::from_utf16(unsafe{std::slice::from_raw_parts(raw,len)}).map_err(|_|End::Admission)?;
++    if !sid_str.starts_with("S-") || !sid_str[2..].bytes().all(|b|b.is_ascii_digit()||b==b'-'){return Err(End::Admission)}
++    let s:Vec<u16>=format!("O:{sid_str}D:P(A;;FA;;;{sid_str})").encode_utf16().chain([0]).collect();
++    let mut sd=null_mut();
++    yes(unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(s.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())})?;
++    if sd.is_null(){return Err(End::Admission)}
++    Ok(Local(sd))
++}
++
++fn exact(f:&File,path:&str)->Check<()>{
++    let mut buf=[0u16;300];
++    let len=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle(),buf.as_mut_ptr(),buf.len() as u32,0)} as usize;
++    let want=format!("\\\\?\\{path}");
++    if len==0||len>=buf.len()||!buf[..len].iter().copied().eq(want.encode_utf16()){return Err(End::Admission)}
++    Ok(())
++}
++fn identity(f:&File,dir:bool,volume:u64,sid:Option<PSID>)->Check<ObservedId>{
++    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{zeroed()};
++    yes(unsafe{GetFileInformationByHandle(f.as_raw_handle(),&mut info)})?;
++    let id=win::observe_id(f).map_err(|_|End::Admission)?;
++    let flags=info.dwFileAttributes;
++    if unsafe{GetFileType(f.as_raw_handle())}!=FILE_TYPE_DISK||id.volume!=volume||id.volume==0||
++        flags&NO_FOLLOW!=0||(flags&FILE_ATTRIBUTE_DIRECTORY!=0)!=dir||
++        (!dir&&(info.nNumberOfLinks!=1||flags&FILE_ATTRIBUTE_SPARSE_FILE!=0)){
++        return Err(End::Admission)
++    }
++    if let Some(user)=sid{owner_only(f,user)?;}
++    Ok(id)
++}
++
++#[derive(Debug,Clone,Copy)]
++enum Mode{Parent,Image,Directory,NewOwner,ExistingOwner,Stage,Read}
++
++// All names here are one component. No traversal, Win32 fallback, alternate
++// stream, junction, overwrite disposition, asynchronous or inheritable handle.
++fn relative(dir:&File,name:&str,mode:Mode,sd:Option<&Local>)->Check<Option<File>>{
++    let (access,share,create,is_dir)=match mode{
++        Mode::Parent=>(DIR_ACCESS,SHARE,false,true),
++        Mode::Image=>(FILE_GENERIC_READ,FILE_SHARE_READ,false,false),
++        Mode::Directory=>(DIR_ACCESS,SHARE,true,true),
++        Mode::NewOwner=>(FILE_GENERIC_READ|FILE_GENERIC_WRITE,SHARE,true,false),
++        Mode::ExistingOwner=>(FILE_GENERIC_READ|FILE_GENERIC_WRITE,SHARE,false,false),
++        Mode::Stage=>(FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,true,false),
++        Mode::Read=>(FILE_GENERIC_READ,FILE_SHARE_READ,false,false),
++    };
++    if create!=sd.is_some()||name.is_empty()||name.len()>80||name=="."||name==".."||name.ends_with('.')||
++        !name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-')){return Err(End::Admission)}
++    let mut utf:Vec<u16>=name.encode_utf16().collect();
++    let len=(utf.len()*2) as u16;
++    let object=UNICODE_STRING{Length:len,MaximumLength:len,Buffer:utf.as_mut_ptr()};
++    let oa=OBJECT_ATTRIBUTES{
++        Length:size_of::<OBJECT_ATTRIBUTES>() as u32,RootDirectory:dir.as_raw_handle(),
++        ObjectName:&object,Attributes:OBJ_DONT_REPARSE|OBJ_CASE_INSENSITIVE,
++        SecurityDescriptor:sd.map_or(null(),|s|s.0.cast()),SecurityQualityOfService:null()
++    };
++    let mut io:IO_STATUS_BLOCK=unsafe{zeroed()};
++    let mut handle=null_mut();
++    let disposition=if create{nt::FILE_CREATE}else{nt::FILE_OPEN};
++    let mut options=nt::FILE_OPEN_REPARSE_POINT|nt::FILE_SYNCHRONOUS_IO_NONALERT|
++        if is_dir{nt::FILE_DIRECTORY_FILE}else{nt::FILE_NON_DIRECTORY_FILE};
++    if create&&!is_dir{options|=nt::FILE_WRITE_THROUGH;}
++    let status=unsafe{nt::NtCreateFile(&mut handle,access,&oa,&mut io,null(),FILE_ATTRIBUTE_NORMAL,
++        share,disposition,options,null(),0)};
++    if status==STATUS_OBJECT_NAME_NOT_FOUND && matches!(mode,Mode::Read){return Ok(None)}
++    if status==STATUS_OBJECT_NAME_COLLISION{return Err(End::Collision)}
++    if status!=STATUS_SUCCESS||handle.is_null()||handle==INVALID_HANDLE_VALUE{
++        eprintln!("CAV2 {mode:?} open ntstatus={status:#010x}");
++        return Err(End::Io)
++    }
++    // SAFETY: success transferred this new, synchronous, exclusive Rust ownership.
++    let f=unsafe{File::from_raw_handle(handle)};
++    if io.Information!=(if create{FILE_CREATED}else{FILE_OPENED}) as usize{return Err(End::Admission)}
++    let mut flags=0;yes(unsafe{GetHandleInformation(handle,&mut flags)})?;
++    if flags&HANDLE_FLAG_INHERIT!=0{return Err(End::Admission)}
++    Ok(Some(f))
++}
++
++pub(crate) struct Scope{
++    root:File,root_id:ObservedId,parent:File,parent_id:ObservedId,
++    _drive:File,_exe:File,_token:Owned,token:Vec<usize>,sd:Local,
++}
++impl Scope{
++    pub(crate) fn fresh()->Check<Self>{
++        let exe=std::env::current_exe().map_err(|_|End::Admission)?;
++        let path=exe.to_str().ok_or(End::Admission)?;
++        if !probe::approved_image(path){return Err(End::Admission)}
++        let (token_handle,token)=token()?;
++        let sid=unsafe{(*token.as_ptr().cast::<TOKEN_USER>()).User.Sid};
++        if sid.is_null()||unsafe{IsValidSid(sid)}==0{return Err(End::Admission)}
++        let sd=private_descriptor(sid)?;
++        let drive_name=[68u16,58,92,0]; // D:\, fixed disk only.
++        if unsafe{GetDriveTypeW(drive_name.as_ptr())}!=3{return Err(End::Admission)}
++        let drive=OpenOptions::new().access_mode(DIR_ACCESS).share_mode(SHARE)
++            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
++            .open("D:\\").map_err(|_|End::Admission)?;
++        exact(&drive,"D:\\")?;
++        let mut fs=[0u16;16];let mut flags=0;
++        yes(unsafe{GetVolumeInformationByHandleW(drive.as_raw_handle(),null_mut(),0,null_mut(),
++            null_mut(),&mut flags,fs.as_mut_ptr(),16)})?;
++        if fs[..5]!=[78,84,70,83,0]||flags&FILE_PERSISTENT_ACLS==0{return Err(End::Admission)}
++        let volume=win::observe_id(&drive).map_err(|_|End::Admission)?.volume;
++        identity(&drive,true,volume,None)?;
++        let (absolute_parent,leaf)=path.rsplit_once('\\').ok_or(End::Admission)?;
++        let parent=relative(&drive,&absolute_parent[3..],Mode::Parent,None)?.ok_or(End::Admission)?;
++        exact(&parent,absolute_parent)?;
++        let parent_id=identity(&parent,true,volume,Some(sid))?;
++        let app=relative(&parent,leaf,Mode::Image,None)?.ok_or(End::Admission)?;
++        exact(&app,path)?;
++        identity(&app,false,volume,None)?;
++        // First mutation. Existing named root means STOP rather than reuse.
++        let root=relative(&parent,"abcent-cav2-scratch",Mode::Directory,Some(&sd))?.ok_or(End::Admission)?;
++        let root_id=identity(&root,true,volume,Some(sid))?;
++        if root_id==parent_id{return Err(End::Admission)}
++        Ok(Self{root,root_id,parent,parent_id,_drive:drive,_exe:app,_token:token_handle,token,sd})
++    }
++    fn sid(&self)->PSID{unsafe{(*self.token.as_ptr().cast::<TOKEN_USER>()).User.Sid}}
++    fn audit(&self,f:&File,dir:bool)->Check<ObservedId>{
++        identity(f,dir,self.root_id.volume,Some(self.sid()))
++    }
++    fn check(&self)->Check<()>{
++        if self.audit(&self.root,true)?!=self.root_id||self.audit(&self.parent,true)?!=self.parent_id{
++            return Err(End::Admission)
++        }
++        Ok(())
++    }
++    pub(crate) fn case(&self,case:Case)->Check<Zone<'_>>{
++        self.check()?;
++        let name=match case{Case::Complete=>"complete",Case::Cut=>"cut",Case::Collision=>"collision"};
++        let dir=relative(&self.root,name,Mode::Directory,Some(&self.sd))?.ok_or(End::Admission)?;
++        let id=self.audit(&dir,true)?;
++        if id==self.root_id||id==self.parent_id{return Err(End::Admission)}
++        let mut marker=relative(&dir,".owner",Mode::NewOwner,Some(&self.sd))?.ok_or(End::Admission)?;
++        let marker_id=self.audit(&marker,false)?;
++        marker.write_all(OWNER).map_err(|_|End::Io)?;
++        marker.sync_all().map_err(|_|End::Io)?;
++        if self.audit(&marker,false)?!=marker_id{return Err(End::Admission)}
++        drop(marker);
++        Ok(Zone{scope:self,dir,id,marker:marker_id})
++    }
++}
++pub(crate) struct Zone<'a>{
++    scope:&'a Scope,dir:File,id:ObservedId,pub(crate) marker:ObservedId,
++}
++impl Zone<'_>{
++    pub(crate) fn dir(&self)->Check<&File>{
++        self.scope.check()?;
++        if self.scope.audit(&self.dir,true)?!=self.id{return Err(End::Admission)}
++        Ok(&self.dir)
++    }
++    pub(crate) fn audit(&self,f:&File)->Check<ObservedId>{
++        let id=self.scope.audit(f,false)?;
++        if id==self.marker||id==self.id{return Err(End::Admission)}
++        Ok(id)
++    }
++    pub(crate) fn owner(&self)->Check<File>{
++        let f=relative(self.dir()?,".owner",Mode::ExistingOwner,None)?.ok_or(End::Admission)?;
++        if self.scope.audit(&f,false)?!=self.marker||
++            f.metadata().map_err(|_|End::Io)?.len()!=OWNER.len() as u64{return Err(End::Admission)}
++        Ok(f)
++    }
++    pub(crate) fn stage(&self,name:&str)->Check<File>{
++        if !matches!(name,"segment.stage"|"index.stage"){return Err(End::Admission)}
++        let f=relative(self.dir()?,name,Mode::Stage,Some(&self.scope.sd))?.ok_or(End::Admission)?;
++        self.audit(&f)?;
++        Ok(f)
++    }
++    pub(crate) fn open_read(&self,name:&str)->Check<Option<File>>{
++        if !matches!(name,"segment.cav2"|"index.cav2"|"segment.stage"|"index.stage"){return Err(End::Admission)}
++        let file=relative(self.dir()?,name,Mode::Read,None)?;
++        if let Some(f)=&file{self.audit(f)?;}
++        Ok(file)
++    }
++}
++
++// This one-shot source is qualified for a single ABI only.
++#[cfg(not(all(target_arch="x86_64",target_env="msvc")))]
++compile_error!("private CAV2 diagnostic requires x86_64-pc-windows-msvc");
++const _:()={
++    assert!(size_of::<ObservedId>()==24);
++    assert!(size_of::<OBJECT_ATTRIBUTES>()==48);
++    assert!(size_of::<IO_STATUS_BLOCK>()==16);
++    assert!(size_of::<UNICODE_STRING>()==16);
++    assert!(size_of::<FILE_RENAME_INFO>()==24);
++    assert!(std::mem::offset_of!(FILE_RENAME_INFO,RootDirectory)==8);
++    assert!(std::mem::offset_of!(FILE_RENAME_INFO,FileNameLength)==16);
++    assert!(std::mem::offset_of!(FILE_RENAME_INFO,FileName)==20);
++};
+--- a/src/win.rs
++++ b/src/win.rs
+@@ -130,3 +130,22 @@
+        || observe_id(&f).map_err(LockError::Io)?!=expected {return Err(bad());}
+     FinalLease::try_new(LockFile(f)).map(ScratchLock)
+ }
++
++// Call only after scope verified the held marker. Do not select or reopen
++// any path here: LockFileEx and the marker read operate on the same handle.
++#[cfg(feature="scratch-diagnostic")]
++impl ScratchLock {
++    pub(crate) fn try_held(file:File,expected:ObservedId,content:&[u8])->Result<Self,LockError>{
++        use std::io::Read;
++        let bad=||LockError::Io(io::Error::other("unexpected held marker"));
++        if observe_id(&file).map_err(LockError::Io)?!=expected {return Err(bad());}
++        let held=FinalLease::try_new(LockFile(file)).map(Self)?;
++        let mut bytes=Vec::with_capacity(content.len()+1);
++        (&held.0.owner().0).take(content.len() as u64+1)
++            .read_to_end(&mut bytes).map_err(LockError::Io)?;
++        if bytes!=content{return Err(bad());}
++        Ok(held)
++    }
++}
++#[cfg(feature="scratch-diagnostic")]
++const _:()=assert!(std::mem::size_of::<Overlapped>()==32);
