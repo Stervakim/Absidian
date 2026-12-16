@@ -9,6 +9,16 @@ use std::path::{Path, PathBuf};
 
 const MIB: usize = 1 << 20;
 const MAX_INBOX: usize = 512 * MIB;
+const BULK_BYTES: usize = 4096 * MIB;
+
+fn destination(dir: PathBuf, mode: &str) -> Result<(PathBuf, usize, usize)> {
+    if mode == "all" {
+        return Ok((dir.join("bulk").join("incoming"), usize::MAX, BULK_BYTES));
+    }
+    let limit = mode.parse::<usize>()?;
+    ensure!(limit <= 1024, "expected limit 0..1024 or all");
+    Ok((dir, limit, MAX_INBOX))
+}
 
 fn word(f: &mut impl Read) -> Result<u32> {
     let mut bytes = [0; 4];
@@ -186,9 +196,11 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let dir = PathBuf::from(args.next().context("expected inbox, limit and archive paths")?);
-    let limit: usize = args.next().context("expected new sample limit")?.to_string_lossy().parse()?;
+    let mode = args.next().context("expected new sample limit")?;
+    let (dir, limit, budget) = destination(dir, &mode.to_string_lossy())?;
+    let bulk = limit == usize::MAX;
     let paths: Vec<_> = args.map(PathBuf::from).collect();
-    ensure!(!paths.is_empty() && limit <= 1024, "expected archives and limit 0..1024");
+    ensure!(!paths.is_empty(), "expected archives");
     if limit > 0 {
         fs::create_dir_all(&dir)?;
     }
@@ -197,11 +209,11 @@ fn main() -> Result<()> {
         let entry = entry?;
         if entry.path().extension().is_some_and(|s| s == "bc") {
             ensure!(entry.file_type()?.is_file(), "invalid inbox entry");
-            used += entry.metadata()?.len().min(MAX_INBOX as u64 + 1) as usize;
+            used += entry.metadata()?.len().min(budget as u64 + 1) as usize;
         }
     }
     let mut seen = HashSet::new();
-    let (mut added, mut verified) = (0, 0);
+    let (mut added, mut verified, mut eligible) = (0, 0, 0);
     for path in paths {
         let mut f = std::io::BufReader::new(File::open(&path)?);
         let levels = index(&mut f).with_context(|| path.display().to_string())?;
@@ -209,6 +221,10 @@ fn main() -> Result<()> {
             if limit != 0 && added >= limit {
                 break;
             }
+            if bulk && level.size < 32768 {
+                continue;
+            }
+            eligible += 1;
             f.seek(SeekFrom::Start(level.offset))?;
             let mut input = vec![0; level.packed];
             f.read_exact(&mut input)?;
@@ -223,7 +239,11 @@ fn main() -> Result<()> {
                         && fs::read(&dest)? == bytes, "existing sample differs for {key}");
                 verified += 1;
                 println!("verified {key} {} {}", path.display(), level.offset);
-            } else if limit > 0 && level.size >= 32768 && used + bytes.len() <= MAX_INBOX {
+            } else if limit > 0 && level.size >= 32768 {
+                if used + bytes.len() > budget {
+                    ensure!(!bulk, "bulk inbox size limit reached, collection incomplete");
+                    continue;
+                }
                 publish(&dest, &bytes)?;
                 used += bytes.len();
                 added += 1;
@@ -231,13 +251,23 @@ fn main() -> Result<()> {
             }
         }
     }
-    eprintln!("added={added} verified={verified} unique={} inbox_bytes={used}", seen.len());
+    eprintln!("added={added} verified={verified} eligible={eligible} unique={} inbox_bytes={used}", seen.len());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_never_uses_the_playback_inbox() {
+        let root = PathBuf::from("ntc");
+        let (dir, limit, budget) = destination(root.clone(), "all").unwrap();
+        assert_eq!(dir, root.join("bulk").join("incoming"));
+        assert!(limit > 33211 && budget > MAX_INBOX);
+        assert!(destination(root.clone(), "1025").is_err());
+        assert_eq!(destination(root.clone(), "0").unwrap(), (root, 0, MAX_INBOX));
+    }
 
     #[test]
     fn reject_unknown_layouts_and_offsets() {
