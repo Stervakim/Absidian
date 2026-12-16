@@ -128,7 +128,7 @@ function isPlaying(): boolean {
 
 function playHeading(): [string, string] {
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
-  if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]
+  if (showFirstRun()) return [t('Set up Absidian'), firstRunSubtitle()]
   if (state.process?.active && state.process.kind === 'shaders') {
     return [t('Preparing shaders'), playWhenDone()
       ? t('The game starts when preparation finishes.')
@@ -280,7 +280,7 @@ function renderPlay(): string {
 
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
-          <h2 class="section-title">${tx('Graphics')}</h2>
+          <h2 class="section-title">${icons.settings}${tx('Graphics')}</h2>
           <span id="settings-sync-pill" class="sync-pill" role="status" hidden></span>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>${tx('All settings')}</span>${icons.arrowRight}

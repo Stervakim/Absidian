@@ -75,7 +75,9 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
 const app = document.querySelector<HTMLDivElement>('#app')!
 
 function getPageTitleHtml(): string {
-  return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
+  if (state.tab !== 'Play') return esc(t(state.tab))
+  const [heading] = playHeading()
+  return heading === t('Play') ? '<bdi dir="ltr">Grand Theft Auto <b>VI</b></bdi>' : esc(heading)
 }
 
 function getTopbarSubtitle(): string {
@@ -90,7 +92,7 @@ function getTopbarSubtitle(): string {
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':
-      return t('VODKA backs up your saves before every import or update.')
+      return t('Absidian backs up your saves before every import or update.')
     case 'Logs':
       return ''
   }
@@ -180,13 +182,16 @@ function updateChrome(): void {
   }
 }
 
+let paletteOpenerId = 'palette-trigger'
+
 function setPaletteOpen(next: boolean): void {
+  if (next) paletteOpenerId = document.activeElement?.id === 'rail-palette' ? 'rail-palette' : 'palette-trigger'
   state.paletteOpen = next
   const frame = el('app-frame')
   if (frame) frame.inert = next
   const drawer = el('palette-drawer')
   const backdrop = el('drawer-backdrop')
-  const trigger = el('palette-trigger')
+  const trigger = el(paletteOpenerId)
   if (drawer) {
     drawer.classList.toggle('open', next)
     drawer.setAttribute('aria-hidden', String(!next))
@@ -673,9 +678,8 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
+          <div class="wordmark" data-tauri-drag-region aria-label="Absidian" dir="ltr">
+            <span class="wordmark-name" data-tauri-drag-region>Absidian</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${Object.entries(pages).map(
@@ -692,15 +696,27 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <div class="rail-links">
-              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
-                <span class="rail-link-icon">${icons.fluxer}</span>
-                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-              </button>
-              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
-                <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
-              </button>
+            <button type="button" class="rail-tool" id="rail-palette" data-action="open-palette"
+              aria-haspopup="dialog" aria-controls="palette-drawer" aria-expanded="false" title="${tx('Palette Studio')}">
+              ${icons.palette}<span class="nav-label">${tx('Palette Studio')}</span>
+            </button>
+            <button type="button" class="rail-tool" popovertarget="credits" title="${tx('About Absidian')}">
+              ${icons.info}<span class="nav-label">${tx('About Absidian')}</span>
+            </button>
+            <div id="credits" popover aria-label="${tx('About Absidian')}">
+              <strong>Absidian</strong>
+              <p dir="ltr">Stervakim / Absidian · GPL-3.0-or-later</p>
+              <p dir="ltr">VODKA ${tx('by skuza')} · larp</p>
+              <div class="rail-links">
+                <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
+                  <span class="rail-link-icon">${icons.fluxer}</span>
+                  <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
+                </button>
+                <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
+                  <span class="rail-link-icon">${icons.kofi}</span>
+                  <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+                </button>
+              </div>
             </div>
             ${updateMenu()}
           </div>

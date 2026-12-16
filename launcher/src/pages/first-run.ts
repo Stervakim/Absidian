@@ -37,7 +37,7 @@ export function firstRunReady(): boolean {
 }
 
 export function firstRunSubtitle(): string {
-  return t('VODKA finds most things on its own.')
+  return t('Absidian finds most things on its own.')
 }
 
 export function firstRunPlayHint(): string {
@@ -219,7 +219,7 @@ function pcNote(): string {
 }
 
 export function renderFirstRunSetup(): string {
-  return `<section class="onboarding-card guided-setup" aria-label="${tx('Set up VODKA')}">
+  return `<section class="onboarding-card guided-setup" aria-label="${tx('Set up Absidian')}">
     <ol class="setup-steps">
       ${pathStep('gameDir', true)}
       ${pathStep('larpExe', state.pathStates.gameDir.state === 'ok')}

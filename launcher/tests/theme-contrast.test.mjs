@@ -55,3 +55,15 @@ test('both support links use opaque official brand ink on readable resting and h
     assert.doesNotMatch(rules, /opacity:|color:|text-overflow: ellipsis/)
   }
 })
+
+test('Absidian keeps active navigation, segmented controls and credits legible across presets', () => {
+  for (const { id, tokens } of PALETTE_PRESETS) {
+    const accent = rgb(tokens.accent)
+    const frame = rgb(tokens.bg)
+    const surface = rgb(tokens.surface)
+    const well = mix(frame, surface, 0.8)
+    readable(id + ' active navigation', accent, mix(accent, frame, 0.12))
+    readable(id + ' selected setting', rgb(tokens.fg), mix(accent, well, 0.21))
+    readable(id + ' credit', rgb(tokens['fg-muted']), rgb(tokens['surface-hover']))
+  }
+})
