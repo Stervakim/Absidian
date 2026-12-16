@@ -553,6 +553,7 @@ export default {
   "DLSS upscaling for GeForce RTX.": "Upscaling com DLSS para GeForce RTX.",
   "Damage models": "Modelos de danos",
   "Dark screen edges": "Bordas escuras na tela",
+  "Charcoal and violet": "Carvão e violeta",
   "Dark volcanic charcoal & orange": "Cinza-carvão vulcânico e laranja",
   "Darkens corners when aiming or driving fast.": "Escurece os cantos ao mirar ou dirigir em alta velocidade.",
   "Darkens the corners of the screen.": "Escurece os cantos da tela.",

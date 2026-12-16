@@ -58,6 +58,18 @@ test('System opens the selected component or root by ID and never asks for a dir
   ])
 })
 
+test('a local build exposes no releases or update actions even with stale version data', async () => {
+  const s = fixture()
+  s.boot.platform.updateMode = 'disabled'
+  s.updateInfo = { updateAvailable: true, latestVersion: '0.8.0' }
+  assert.equal(s.updateMenu(), '')
+  await s.checkForUpdates(false)
+  await s.checkForUpdates(true)
+  await s.showPreviousVersions()
+  await s.installUpdate('0.8.0')
+  assert.deepEqual(s.calls, [])
+})
+
 test('manual releases exclude updater calls and Agility even with a stale catalog', async () => {
   const s = fixture()
   assert.match(s.updateMenu(), /vodka-linux-x86_64\.tar\.gz[^]*data-link="releases"/)

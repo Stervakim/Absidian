@@ -35,7 +35,7 @@ fn show_window_error(error: &str) {
         let _ = MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("VODKA Launcher"),
+            w!("Absidian 0.7.6 Local"),
             MB_OK | MB_ICONERROR,
         );
     }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "VODKA",
+  "productName": "Absidian 0.7.6 Local",
   "version": "0.7.6",
-  "identifier": "app.skuza.vodka",
+  "identifier": "app.absidian.local076",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,17 +13,17 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "VODKA",
+      "title": "Absidian 0.7.6 Local",
       "decorations": false,
       "width": 1040,
       "height": 700,
       "minWidth": 820,
       "minHeight": 560,
-      "backgroundColor": "#0c0b0a"
+      "backgroundColor": "#120f19"
     }],
     "security": {
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
-  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+  "bundle": { "active": false, "icon": ["icons/absidian.ico"] }
 }

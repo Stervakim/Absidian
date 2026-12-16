@@ -130,3 +130,22 @@
   --warn: #b8b8b8;
   --danger: #ffffff;
 }
+
+/* Absidian presentation of the existing default preset; other saved themes survive. */
+:root[data-brand="absidian"][data-theme="ember"] {
+  --bg: #100E15;
+  --bg-elevated: #17141F;
+  --surface: #201D2A;
+  --surface-hover: #30283E;
+  --border: #9384A4;
+  --border-strong: #D4B8FF;
+  --fg: #F2EFF8;
+  --fg-muted: #D6CBE3;
+  --fg-subtle: #BDB6CA;
+  --accent: #BEA7F2;
+  --accent-fg: #171220;
+  --ok: #8FE1B5;
+  --warn: #FFD289;
+  --danger: #FFAAA9;
+  --absidian-focus: #D4B8FF;
+}

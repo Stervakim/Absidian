@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { PALETTE_PRESETS } from '../src/palette.ts'
+import {
+  PALETTE_PRESETS, buildThemeForPreset, getPreset, resolveEffectiveTokens,
+  selectAbsidianBrand, visiblePalettePresets,
+} from '../src/palette.ts'
 
 const css = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
 const rgb = hex => hex.match(/[a-f0-9]{2}/gi).map(pair => parseInt(pair, 16) / 255)
@@ -54,4 +57,25 @@ test('both support links use opaque official brand ink on readable resting and h
     const rules = shell.split('\n.rail-link-text ' + tag + ' {')[1].split('}')[0]
     assert.doesNotMatch(rules, /opacity:|color:|text-overflow: ellipsis/)
   }
+})
+
+test('Absidian substitutes the default palette only and keeps saved colors portable', () => {
+  const upstream = getPreset('ember')
+  const theme = buildThemeForPreset('ember')
+  try {
+    selectAbsidianBrand('Absidian 0.7.6 Local')
+    const violet = getPreset('ember')
+    assert.equal(violet.name, 'Absidian')
+    assert.deepEqual(buildThemeForPreset('ember'), theme)
+    assert.deepEqual(visiblePalettePresets().filter(p => p.id !== 'ember'), PALETTE_PRESETS.filter(p => p.id !== 'ember'))
+    const rules = css('theme.css').split('[data-brand="absidian"][data-theme="ember"] {')[1].split('}')[0]
+    for (const [key, value] of Object.entries(violet.tokens)) assert.ok(rules.includes(`--${key}: ${value};`), key)
+    readable('Absidian text', rgb(violet.tokens['fg-muted']), rgb(violet.tokens.surface))
+    readable('Absidian primary', rgb(violet.tokens['accent-fg']), rgb(violet.tokens.accent))
+    assert.equal(resolveEffectiveTokens(theme).accent, '#BEA7F2')
+    assert.equal(resolveEffectiveTokens({ ...theme, colors: { accent: '#654321' } }).accent, '#654321')
+  } finally {
+    selectAbsidianBrand(undefined)
+  }
+  assert.equal(getPreset('ember'), upstream)
 })

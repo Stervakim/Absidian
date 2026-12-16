@@ -543,6 +543,7 @@ export default {
   "Damage models": "损伤模型",
   "Damage models of vehicles and objects.": "车辆和物体的损坏模型。",
   "Dark screen edges": "屏幕边缘暗化",
+  "Charcoal and violet": "炭灰与紫罗兰",
   "Dark volcanic charcoal & orange": "深炭色配橙色",
   "Darkens corners when aiming or driving fast.": "瞄准或高速驾驶时，画面四角会变暗。",
   "Darkens the corners of the screen.": "让画面四角变暗。",

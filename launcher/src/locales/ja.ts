@@ -483,6 +483,7 @@ export default {
   "Damage models": "破損モデル",
   "Damage models of vehicles and objects.": "車両や物体の破損モデル。",
   "Dark screen edges": "画面端を暗くする",
+  "Charcoal and violet": "チャコールとバイオレット",
   "Dark volcanic charcoal & orange": "火山岩のような暗いチャコールとオレンジ",
   "Darkens corners when aiming or driving fast.": "エイム中や高速走行中に画面の四隅を暗くします。",
   "Darkens the corners of the screen.": "画面の四隅を暗くします。",

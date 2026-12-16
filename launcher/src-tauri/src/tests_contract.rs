@@ -186,6 +186,11 @@ fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
                     ..Paths::default()
                 }
             );
+            // The local portable marker takes precedence over inherited writable paths.
+            fs::write(base.join("vodka-portable.txt"), "").unwrap();
+            let portable = Config::load(&base).unwrap();
+            assert_eq!(portable.paths.data_dir, base.join("data"));
+            assert_eq!(portable.paths.cache_dir, base.join("cache"));
             config.paths.data_dir = root.join("saved");
             config.paths.cache_dir = root.join("saved cache");
             config.save(&base).unwrap();
@@ -384,5 +389,31 @@ fn update_progress_payload() {
                 "stage": "download", "message": "Downloading", "bytes": 5_000_000_000_u64, "total": total
             })
         );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn portable_bootstrap_advertises_the_local_engine_and_no_binary_updater() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::write(base.join("vodka-portable.txt"), "").unwrap();
+    let mut config = Config::initial(base);
+    config.paths.larp_exe = base.join("vodka.exe");
+    fs::write(&config.paths.larp_exe, "").unwrap();
+    config.save(base).unwrap();
+    let boot = load_bootstrap(&Launcher::new(base.to_owned())).unwrap();
+    assert!(boot.notice.is_none());
+    assert!(!boot.first_run);
+    let response = serde_json::to_value(boot).unwrap();
+    assert_eq!(response["displayName"], "Absidian 0.7.6 Local");
+    let platform = &response["platform"];
+    assert_eq!(platform["updateMode"], "disabled");
+    let actions = platform["actions"].as_array().unwrap();
+    assert!(actions.iter().any(|a| a == "play"));
+    assert!(actions.iter().any(|a| a == "shaders"));
+    assert!(!actions.iter().any(|a| a == "update"));
+    for (field, child) in [("core", "vodka.exe"), ("dataDir", "data"), ("cacheDir", "cache")] {
+        assert_eq!(platform[field], base.join(child).to_string_lossy().as_ref());
     }
 }

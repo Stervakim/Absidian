@@ -3,6 +3,7 @@ import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
+import { selectAbsidianBrand } from './palette'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
 import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
@@ -96,6 +97,8 @@ import './mods.css'
 import './theme.css'
 import './style.css'
 import './shell.css'
+import './absidian-finish.css'
+import './absidian-nav-glass.css'
 
 function wireEvents(): void {
   app.addEventListener('click', async event => {
@@ -110,7 +113,10 @@ function wireEvents(): void {
     if (!button || (state.updateInstalling && !button.closest('.win-controls'))) return
 
     try {
-      if (button.dataset.runnerAction) {
+      if (button.dataset.absidianLanguage) {
+        await changeLanguage(button.dataset.absidianLanguage, button)
+        return
+      } else if (button.dataset.runnerAction) {
         await runRunnerAction(button.dataset.runnerAction)
       } else if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
@@ -471,6 +477,8 @@ async function main(): Promise<void> {
   // Quick play can already be running or finishing as the UI opens.
   const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
   state.boot = await invoke<Bootstrap>('bootstrap')
+  selectAbsidianBrand(state.boot.displayName)
+  document.title = state.boot.displayName ?? 'VODKA'
   state.config = state.boot.config.linux ? structuredClone(state.boot.config) : state.boot.config
   state.config.rememberWindowState ??= true
   state.firstRunPending = state.boot.firstRun
@@ -522,7 +530,7 @@ async function main(): Promise<void> {
     void refreshRuntimes(false)
   }
   drawUpdateUi()
-  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
+  if ((state.boot.platform?.updateMode ?? 'automatic') === 'automatic') window.setTimeout(() => {
     void checkForUpdates(false)
   }, 1200)
 

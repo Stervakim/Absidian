@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
+ <title>Absidian</title>
+ <rect x="2" y="2" width="60" height="60" rx="14" fill="#17141F" stroke="#847493" stroke-width="2"/>
+ <path d="M6 22 22 6h21l15 18-8 26-21 8-17-12Z" fill="#201C2B"/>
+ <path d="m43 6 15 18-8 26-10 5 9-27Z" fill="#7355AD"/>
+ <path d="M22 6h21l6 22-18-10Z" fill="#2C263B"/>
+ <path d="M24.5 16h10l13 33H38l-2.7-7.5H22.8L20 49h-9.5Zm1 18.5h7.2l-3.6-10Z" fill="#F2EFF8" fill-rule="evenodd"/>
+</svg>

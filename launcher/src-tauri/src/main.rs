@@ -67,6 +67,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
+    display_name: &'static str,
     platform: platform::Capabilities,
     first_run: bool,
     app_version: String,
@@ -110,6 +111,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
+        display_name: "Absidian 0.7.6 Local",
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
@@ -748,7 +750,7 @@ fn main() {
 
 // Preserve existing installations without selecting a developer-specific drive
 // on a new player's PC just because a folder happens to exist there.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn use_legacy_directory(dir: &Path, debug: bool) -> bool {
     dir.join("launcher-config.json").is_file() || (debug && dir.parent().is_some_and(Path::is_dir))
 }

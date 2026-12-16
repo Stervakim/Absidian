@@ -558,6 +558,7 @@ export default {
   "Damage models": "Модели повреждений",
   "Damage models of vehicles and objects.": "Модели повреждений транспорта и объектов.",
   "Dark screen edges": "Тёмные края экрана",
+  "Charcoal and violet": "Графитовый и фиолетовый",
   "Dark volcanic charcoal & orange": "Угольно-чёрный и оранжевый",
   "Darkens corners when aiming or driving fast.": "Затемняет углы экрана при прицеливании или быстрой езде.",
   "Darkens the corners of the screen.": "Затемняет углы экрана.",

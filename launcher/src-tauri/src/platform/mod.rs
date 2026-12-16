@@ -22,10 +22,12 @@ use tauri::{State, async_runtime};
 
 /// The Linux shell owns the guest lifecycle, paths and preparation output.
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
-pub(crate) const UPDATES: bool = cfg!(windows);
+pub(crate) const UPDATES: bool = false;
 pub(crate) fn authorize_update() -> Reply<()> {
     if UPDATES {
         Ok(())
+    } else if cfg!(windows) {
+        Err("This local build is updated manually.".into())
     } else {
         Err("Use the manual Linux release archive".into())
     }
@@ -61,13 +63,13 @@ pub(crate) struct Capabilities {
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
-        update_mode: "automatic",
+        update_mode: "disabled",
         archive: "vodka-win64.zip",
         profile: true,
         agility: true,
         shortcut: true,
         required_checks: vec!["cpu", "gamefiles", "shaders"],
-        actions: vec!["play", "shaders", "profile", "update"],
+        actions: vec!["play", "shaders", "profile"],
         runtime_dir: root.clone(),
         core: c.paths.larp_exe.clone(),
         shader_dir: root.and_then(|r| crate::pcsetup::resolve_shader_replace_dir(c, &r)),
@@ -134,4 +136,15 @@ pub(crate) fn import_launcher_settings(state: State<'_, Launcher>, import: bool)
         return Err("Stop the active operation first".into());
     }
     reply(accept(&state.base, import))
+}
+
+#[cfg(windows)]
+#[test]
+fn local_launcher_never_offers_upstream_binary_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::initial(dir.path());
+    let facts = capabilities(dir.path(), &config);
+    assert_eq!(facts.update_mode, "disabled");
+    assert!(!facts.actions.contains(&"update"));
+    assert!(authorize_update().is_err());
 }

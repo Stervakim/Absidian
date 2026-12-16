@@ -91,7 +91,7 @@ export interface LinuxOptions {
 }
 
 export interface PlatformFacts {
-  updateMode: 'automatic' | 'manual'
+  updateMode: 'automatic' | 'manual' | 'disabled'
   archive: string
   profile: boolean
   agility: boolean
@@ -133,6 +133,7 @@ export interface Definition {
 }
 
 export interface Bootstrap {
+  displayName?: string
   platform: PlatformFacts
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   firstRun: boolean

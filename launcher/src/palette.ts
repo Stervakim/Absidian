@@ -1,5 +1,20 @@
 import type { BackendPresetId, PresetId, Theme, Values } from './types'
 
+export const ABSIDIAN_BUILD_NAME = 'Absidian 0.7.6 Local'
+let absidian = false
+
+export function selectAbsidianBrand(displayName: unknown): void {
+  absidian = displayName === ABSIDIAN_BUILD_NAME
+  if (typeof document !== 'undefined') {
+    if (absidian) document.documentElement.dataset.brand = 'absidian'
+    else delete document.documentElement.dataset.brand
+  }
+}
+
+export function isAbsidianBrand(): boolean {
+  return absidian
+}
+
 export interface ThemeTokenMeta {
   key: string
   label: string
@@ -185,8 +200,25 @@ export function normalizeHex(value: string): string {
   return value.trim().toLowerCase()
 }
 
+// Presentation only: the backend still stores the existing ember preset ID.
+const ABSIDIAN_EMBER: PalettePreset = {
+  id: 'ember', backendPreset: 'ember', name: 'Absidian',
+  tagline: 'Charcoal and violet', scheme: 'dark',
+  tokens: {
+    bg: '#100E15', 'bg-elevated': '#17141F', surface: '#201D2A', 'surface-hover': '#30283E',
+    border: '#9384A4', 'border-strong': '#D4B8FF', fg: '#F2EFF8', 'fg-muted': '#D6CBE3',
+    'fg-subtle': '#BDB6CA', accent: '#BEA7F2', 'accent-fg': '#171220',
+    ok: '#8FE1B5', warn: '#FFD289', danger: '#FFAAA9',
+  },
+}
+
+export function visiblePalettePresets(): PalettePreset[] {
+  return isAbsidianBrand() ? PALETTE_PRESETS.map(preset => preset.id === 'ember' ? ABSIDIAN_EMBER : preset) : PALETTE_PRESETS
+}
+
 export function getPreset(id: PresetId): PalettePreset {
-  return PALETTE_PRESETS.find(preset => preset.id === id) ?? PALETTE_PRESETS[0]
+  const presets = visiblePalettePresets()
+  return presets.find(preset => preset.id === id) ?? presets[0]
 }
 
 const INK_PRESET = getPreset('ink')
@@ -271,5 +303,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* ${isAbsidianBrand() ? 'Absidian' : 'VODKA'} Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }

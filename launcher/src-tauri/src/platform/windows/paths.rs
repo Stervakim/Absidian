@@ -59,14 +59,23 @@ pub fn initial(base: &Path) -> Config {
             PathBuf::new()
         }
     });
-    let data_dir = from_env("LARP_DATA_DIR")
-        .or_else(|| existing_subdir(&game_dir, "data"))
-        .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
-        .unwrap_or_else(|| base.join("data"));
-    // A portable install keeps its cache beside the launcher (#709).
-    let cache_dir = from_env("LARP_CACHE_DIR")
-        .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
-        .unwrap_or_else(|| base.join("cache"));
+    // A portable copy must never inherit the other installation's writable paths.
+    let portable = crate::portable_directory(base);
+    let data_dir = if portable {
+        base.join("data")
+    } else {
+        from_env("LARP_DATA_DIR")
+            .or_else(|| existing_subdir(&game_dir, "data"))
+            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
+            .unwrap_or_else(|| base.join("data"))
+    };
+    let cache_dir = if portable {
+        base.join("cache")
+    } else {
+        from_env("LARP_CACHE_DIR")
+            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
+            .unwrap_or_else(|| base.join("cache"))
+    };
     Config {
         paths: Paths {
             game_dir,
@@ -118,18 +127,24 @@ pub(crate) fn base_dir(
     launcher: &Path,
     fallback: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
-    use crate::{portable_directory, use_legacy_directory};
-    let legacy = Path::new("F:/UserData/larp-launcher");
-    let portable = launcher.parent().map(Path::to_owned)
-        .filter(|dir| portable_directory(dir));
-    let base = if let Some(dir) = portable {
-        dir
-    } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-        legacy.to_owned()
-    } else {
-        fallback()?
-    };
-    Ok(base)
+    match launcher.parent().filter(|dir| crate::portable_directory(dir)) {
+        Some(dir) => Ok(dir.to_owned()),
+        None => fallback(),
+    }
+}
+
+#[test]
+fn portable_profile_is_local_even_on_first_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    let exe = base.join("vodka-launcher.exe");
+    let fallback = || Ok(base.join("fallback"));
+    assert_eq!(base_dir(&exe, fallback).unwrap(), base.join("fallback"));
+    std::fs::write(base.join("vodka-portable.txt"), b"").unwrap();
+    assert_eq!(base_dir(&exe, fallback).unwrap(), base);
+    let paths = initial(base).paths;
+    assert_eq!(paths.data_dir, base.join("data"));
+    assert_eq!(paths.cache_dir, base.join("cache"));
 }
 
 pub(crate) fn shader_dir(root: &Path) -> Option<PathBuf> {

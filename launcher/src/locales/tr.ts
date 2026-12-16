@@ -522,6 +522,7 @@ export default {
   "DLSS upscaling for GeForce RTX.": "GeForce RTX için DLSS görüntü ölçekleme.",
   "Damage models": "Hasar modelleri",
   "Dark screen edges": "Ekran kenarlarını karart",
+  "Charcoal and violet": "Kömür grisi ve mor",
   "Dark volcanic charcoal & orange": "Koyu volkanik antrasit ve turuncu",
   "Darkens corners when aiming or driving fast.": "Nişan alırken veya hızlı araç sürerken köşeleri karartır.",
   "Darkens the corners of the screen.": "Ekranın köşelerini karartır.",

@@ -522,6 +522,7 @@ export default {
   "DLSS upscaling for GeForce RTX.": "رفع الدقة بتقنية DLSS لبطاقات GeForce RTX.",
   "Damage models": "نماذج الضرر",
   "Dark screen edges": "تعتيم حواف الشاشة",
+  "Charcoal and violet": "فحمي وبنفسجي",
   "Dark volcanic charcoal & orange": "فحمي بركاني داكن وبرتقالي",
   "Darkens corners when aiming or driving fast.": "يعتّم الزوايا عند التصويب أو القيادة بسرعة.",
   "Darkens the corners of the screen.": "يعتّم زوايا الشاشة.",

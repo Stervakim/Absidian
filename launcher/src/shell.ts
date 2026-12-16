@@ -6,7 +6,7 @@ import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
-import { setLanguage, t } from './i18n'
+import { getLanguage, setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
@@ -33,7 +33,8 @@ import {
 } from './pages/system'
 import {
   CORE_TOKEN_KEYS,
-  PALETTE_PRESETS,
+  isAbsidianBrand,
+  visiblePalettePresets,
   THEME_TOKENS,
   applyThemeToDocument,
   buildThemeForPreset,
@@ -212,7 +213,7 @@ function drawPaletteDrawer(): void {
   const custom = hasCustomTokenOverrides(state.config.theme)
   const resolved = resolveEffectiveTokens(state.config.theme)
 
-  const presetsHtml = PALETTE_PRESETS.map(preset => {
+  const presetsHtml = visiblePalettePresets().map(preset => {
     const isPressed = preset.id === activePreset && !custom
     return `
       <button type="button" class="preset-card" id="preset-${preset.id}" data-preset="${preset.id}" aria-pressed="${isPressed}">
@@ -665,7 +666,18 @@ async function syncWindowMaxState(): Promise<void> {
   }
 }
 
+function absidianLanguageSwitch(): string {
+  return `<div data-absidian-language-switch role="group" aria-label="${tx('Launcher Language')}">
+    ${([['en', 'English'], ['ru', 'Русский']] as const).map(([code, label]) =>
+      `<button type="button" data-absidian-language="${code}" lang="${code}" aria-pressed="${getLanguage() === code}">${label}</button>`).join('')}
+  </div>`
+}
+
 function mountShell(): void {
+  const title = esc(state.boot?.displayName ?? 'VODKA')
+  const absidian = isAbsidianBrand()
+  const branded = absidian ? ' wordmark-v8' : ''
+  const name = absidian ? (getLanguage() === 'ru' ? 'Абсидиан' : 'Absidian') : title
   state.tab = normalizeTab(state.tab)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -679,10 +691,11 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
+          <div class="wordmark${branded}" data-tauri-drag-region aria-label="${title}">
+            <span class="wordmark-name" data-tauri-drag-region>${name}</span>
+            <span class="wordmark-by" data-tauri-drag-region>${absidian ? title.replace(/^Absidian /, '') : tx('by skuza')}</span>
           </div>
+          ${absidian ? absidianLanguageSwitch() : ''}
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${Object.entries(pages).map(
               ([id, item]) => `
@@ -750,7 +763,7 @@ function mountShell(): void {
     setPlayWhenDone((event.target as HTMLInputElement).checked)
     updateChrome()
   }
-  el('update-menu')!.addEventListener('beforetoggle', drawUpdateUi)
+  el('update-menu')?.addEventListener('beforetoggle', drawUpdateUi)
   for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
     menu.onclick = event => {
       const button = (event.target as Element).closest('button')
@@ -766,7 +779,7 @@ function mountShell(): void {
   }
 }
 
-async function changeLanguage(value: string): Promise<void> {
+async function changeLanguage(value: string, trigger?: HTMLElement): Promise<void> {
   const revision = state.updateRevision
   const scroll = el('canvas')?.scrollTop ?? 0
   const preference = await setLanguage(value, state.boot.systemLanguage)
@@ -781,7 +794,10 @@ async function changeLanguage(value: string): Promise<void> {
   void syncWindowMaxState()
   const canvas = el('canvas')
   if (canvas) canvas.scrollTop = scroll
-  el('launcher-language')?.focus({ preventScroll: true })
+  const focus = trigger?.dataset.absidianLanguage
+    ? app.querySelector<HTMLElement>('[data-absidian-language][aria-pressed="true"]')
+    : el('launcher-language')
+  focus?.focus({ preventScroll: true })
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 

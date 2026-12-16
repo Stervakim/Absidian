@@ -1,0 +1,196 @@
+/* Absidian finish: restrained ornament, never an app/window transparency mode. */
+:root[data-brand="absidian"][data-theme="ember"] .rail {
+  background-image: linear-gradient(155deg, rgb(190 167 242 / 8%), transparent 12rem);
+}
+
+:root[data-brand="absidian"][data-theme="ember"] .titlebar {
+  background-image: linear-gradient(100deg, transparent 6%, rgb(190 167 242 / 6%) 34%, transparent 64%);
+}
+
+/* A light sweep only on engagement; no animation, layout or hit target at rest. */
+:root[data-brand="absidian"][data-theme="ember"] #topbar-launch:not(.is-running):not(:disabled) {
+  position: relative;
+  color: var(--accent-fg);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :root[data-brand="absidian"][data-theme="ember"] #topbar-launch:not(.is-running):not(:disabled)::after {
+    content: "";
+    position: absolute;
+    inset: 2px;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(110deg, transparent 23%, rgb(242 239 248 / 20%) 48%, transparent 72%);
+    opacity: 0;
+    transform: translateX(-8%) scaleX(.82);
+    transition: opacity 130ms ease-out, transform 230ms cubic-bezier(.2,.65,.3,1);
+  }
+
+  :root[data-brand="absidian"][data-theme="ember"] #topbar-launch:not(.is-running):not(:disabled):focus-visible::after {
+    opacity: .8;
+    transform: translateX(8%) scaleX(.84);
+  }
+
+  @media (hover: hover) {
+    :root[data-brand="absidian"][data-theme="ember"] #topbar-launch:not(.is-running):not(:disabled):hover::after {
+      opacity: 1;
+      transform: translateX(8%) scaleX(.84);
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  :root[data-brand="absidian"][data-theme="ember"] :is(.rail, .titlebar) {
+    background-image: none;
+  }
+
+  :root[data-brand="absidian"][data-theme="ember"] .wordmark-v8 .wordmark-name {
+    text-shadow: none;
+  }
+}
+
+/* Use one system family for Latin and Cyrillic. The native WebView controls
+   DPI and hinting. No filters, bitmap scaling or transforms on text. */
+:root[data-brand="absidian"] {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+}
+:root[data-brand="absidian"], :root[data-brand="absidian"] body {
+  -webkit-font-smoothing: auto;
+  text-rendering: auto;
+  font-weight: 400;
+}
+
+:root[data-brand="absidian"] .wordmark-v8 {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 2px 10px;
+  align-items: center;
+  padding: 4px 4px 18px;
+}
+:root[data-brand="absidian"] .wordmark-v8::before {
+  content: "";
+  grid-row: span 2;
+  width: 36px;
+  height: 36px;
+  background: url("./absidian.svg?no-inline") center / contain no-repeat;
+  pointer-events: none;
+}
+:root[data-brand="absidian"] .wordmark-v8 .wordmark-name {
+  font-size: 22px;
+  font-weight: 700;
+  font-style: normal;
+  font-stretch: normal;
+  letter-spacing: -.02em;
+  line-height: 1.32;
+}
+:root[data-brand="absidian"] .wordmark-v8 .wordmark-by {
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  text-transform: none;
+  letter-spacing: .04em;
+  font-size: 12px;
+  font-weight: 600;
+}
+:root[data-brand="absidian"] .nav-item { font-size: 14px; font-weight: 600; }
+:root[data-brand="absidian"] .page-title { font-weight: 700; line-height: 1.32; }
+:root[data-brand="absidian"] :is(.page-meta, .foot-status, .input, .select-native, .callout-text, .btn:not(.sm, .btn-launch)) {
+  font-size: 14px;
+}
+:root[data-brand="absidian"] :is(.setting-label, .step-copy strong) {
+  font-size: 15px;
+  font-weight: 600;
+}
+:root[data-brand="absidian"] :is(.setting-desc, .step-copy small, .quick-hint, .settings-sections button) {
+  font-size: 13px;
+  line-height: 1.45;
+}
+:root[data-brand="absidian"] .settings-sections button {
+  font-weight: 600;
+  padding-block: 7px;
+}
+:root[data-brand="absidian"] .settings-sections b:empty { display: none; }
+
+@media (max-width: 820px) {
+  /* The original 68px icon rail split both language names and clipped Absidian. */
+  :root[data-brand="absidian"] { --rail-width: 124px; }
+  :root[data-brand="absidian"] .wordmark-v8 {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    padding: 0 0 8px;
+  }
+  :root[data-brand="absidian"] .wordmark-v8 .wordmark-name { font-size: 17px; }
+}
+
+/* The glass highlight belongs to the navigation rim, not the reading plane. */
+@media (forced-colors: none) {
+  :root[data-brand="absidian"][data-theme="ember"] {
+    --line: color-mix(in srgb, var(--border) 32%, transparent);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] :is(.input, .select-native) {
+    border-color: var(--border);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] :is(.input, .select-native):enabled:hover {
+    border-color: var(--border-strong);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] :is(.segmented, .switch input:not(:checked) + .switch-track,
+      .btn:not(.primary, .ghost, [aria-pressed="true"]), .theme-chip:not([aria-pressed="true"])) {
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] :is(.btn.primary, .seg-btn[aria-checked="true"]):disabled {
+    background: var(--surface);
+    color: var(--fg-subtle);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .btn.primary.btn-launch:disabled {
+    box-shadow: none;
+    background: var(--bg-elevated);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .seg-btn[aria-checked="true"]:disabled {
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .switch input:disabled:checked + .switch-track::after {
+    background: var(--fg-subtle);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .settings-sections button[aria-selected="true"] {
+    background: var(--raise-hi);
+    box-shadow: inset calc(3px * var(--inline-sign)) 0 var(--accent);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] [data-absidian-language]:not([aria-pressed="true"], [aria-disabled="true"]):hover {
+    color: var(--fg);
+    background-color: var(--raise-hi);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .btn.primary:hover:enabled { box-shadow: none; }
+  :root[data-brand="absidian"][data-theme="ember"] #changed-filter[aria-pressed="true"] {
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+}
+
+/* One short reflected edge when the wordmark is mounted; never move the text. */
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :root[data-brand="absidian"][data-theme="ember"] .wordmark-v8::before {
+    animation: absidian-edge-settle 240ms ease-out both;
+  }
+}
+@keyframes absidian-edge-settle {
+  from { opacity: .16; transform: scaleX(.85); }
+  to { opacity: 1; transform: scaleX(1); }
+}
+
+:root[data-brand="absidian"] :is(button, input, select, summary, [tabindex]):focus-visible,
+:root[data-brand="absidian"] .switch input:focus-visible + .switch-track {
+  outline-color: var(--absidian-focus, var(--accent));
+}
+:root[data-brand="absidian"][data-theme="ember"] :is(button, input, select):disabled {
+  opacity: 1;
+  color: var(--fg-subtle);
+}
+:root[data-brand="absidian"][data-theme="ember"] .switch input:disabled {
+  opacity: 0; /* The existing painted track is the visible switch. */
+}
+:root[data-brand="absidian"][data-theme="ember"] .switch input:disabled + .switch-track {
+  opacity: 1;
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
