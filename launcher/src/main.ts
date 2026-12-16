@@ -4,7 +4,7 @@ import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { selectAbsidianBrand } from './palette'
-import { setLanguage, t } from './i18n'
+import { getLanguage, setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
 import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
 import { editShortcut, setWindowPreference } from './pages/settings-launcher-rows'
@@ -55,7 +55,7 @@ import {
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
 import { el, formatTimestamp } from './render'
-import { beginPreparation, finishPreparation } from './preparation'
+import { ntcPhase, beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
 import {
   app,
@@ -445,9 +445,17 @@ async function refreshSetup(): Promise<void> {
 
 function handleProcessStatus(payload: DiagnosticStatus): void {
   const wasActive = !!state.process?.active
+  const wasPreparingNtc = !!ntcPhase(state.process)
   state.process = payload
+  const preparingNtc = !!ntcPhase(payload)
+  const gameStarted = wasPreparingNtc && !preparingNtc && payload.active && payload.kind === 'play'
+  if (payload.active && payload.kind === 'play' && payload.message === 'NTC: fallback') {
+    setNotice(getLanguage() === 'ru'
+      ? 'NTC недоступен. Игра запустится с исходными текстурами BCn.'
+      : 'NTC is unavailable. The game will use the original BCn textures.')
+  }
   if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
-  if (state.process.active && !wasActive) {
+  if (state.process.active && (!wasActive || gameStarted)) {
     resetLiveMetrics(state.process.kind)
     if (state.process.kind === 'shaders') beginPreparation()
   }
@@ -468,7 +476,7 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
       void refreshBindings()
     }
   }
-  if (state.firstRunPending && wasActive !== state.process.active) firstRunProcessChanged()
+  if (state.firstRunPending && !preparingNtc && (wasActive !== state.process.active || gameStarted)) firstRunProcessChanged()
   updateChrome()
   if (autoPlay) void launchProcess('play')
 }

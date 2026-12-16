@@ -2,7 +2,7 @@
 //! No game process, SDK or GPU is needed. A zero limit only compares existing samples.
 use anyhow::{Context, Result, ensure};
 use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -193,13 +193,168 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+// Index rows are reconstructed from local archives. Never resolve a path from
+// an old index, or trust that an existing sample still matches its filename.
+fn reject_link(meta: &fs::Metadata) -> Result<()> {
+    ensure!(!meta.is_symlink(), "symlink not permitted");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "reparse point not permitted");
+    }
+    Ok(())
+}
+
+fn checked_dir(path: &Path, create: bool) -> Result<PathBuf> {
+    ensure!(!path.as_os_str().is_empty() &&
+            !path.components().any(|c| matches!(c, std::path::Component::ParentDir)),
+            "expected a directory without parent traversal");
+    let path = std::path::absolute(path)?;
+    for dir in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if create && !dir.try_exists()? {
+            fs::create_dir(dir)?;
+        }
+        let meta = dir.symlink_metadata()?;
+        reject_link(&meta)?;
+        ensure!(meta.is_dir(), "expected directory {}", dir.display());
+    }
+    Ok(path)
+}
+
+fn relative_name(game: &Path, path: &Path) -> Result<String> {
+    let relative = path.strip_prefix(game)?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            anyhow::bail!("invalid archive path");
+        };
+        let name = name.to_str().context("non-UTF8 archive path")?;
+        ensure!(!name.chars().any(|c| c.is_control() || r#":\/<>|?*""#.contains(c))
+                && !name.ends_with(['.', ' ']), "unsafe archive name");
+        parts.push(name);
+    }
+    ensure!(parts.len() >= 2 && matches!(parts[0], "data" | "pack"), "archive outside data/pack");
+    Ok(parts.join("/"))
+}
+
+fn discover(game: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![game.join("data"), game.join("pack")];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let meta = dir.symlink_metadata()?;
+        reject_link(&meta)?;
+        ensure!(meta.is_dir(), "invalid archive directory");
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let meta = path.symlink_metadata()?;
+            reject_link(&meta)?;
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("ttpf")) {
+                ensure!(meta.is_file(), "invalid archive");
+                relative_name(game, &path)?;
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    ensure!(!files.is_empty(), "no TTPF archives in data/pack");
+    Ok(files)
+}
+
+fn index_header(game: &Path) -> Result<String> {
+    let exe = game.join("game_scarlett_master.exe");
+    let meta = exe.symlink_metadata()?;
+    reject_link(&meta)?;
+    ensure!(meta.is_file() && meta.len() > 0, "invalid game executable");
+    let mut h = blake3::Hasher::new();
+    h.update_reader(File::open(exe)?)?;
+    Ok(format!("ANTCINDEX1\t{}\t4000\t2.0\t35\n", h.finalize()))
+}
+
+fn install_index(path: &Path, content: &[u8]) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            reject_link(&meta)?;
+            ensure!(meta.is_file(), "invalid index path");
+            if meta.len() == content.len() as u64 && fs::read(path)? == content {
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let temp = path.with_extension(format!("part-{}", std::process::id()));
+    let mut file = File::create_new(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+type Selection = HashMap<blake3::Hash, blake3::Hash>;
+
+fn selection(path: &Path) -> Result<Selection> {
+    let meta = path.symlink_metadata()?;
+    reject_link(&meta)?;
+    ensure!(meta.is_file() && (64..=64 * (1 << 20)).contains(&meta.len()) && meta.len() % 64 == 0,
+            "invalid requested hash pairs");
+    let bytes = fs::read(path)?;
+    ensure!(bytes.len() as u64 == meta.len());
+    let mut keys = Selection::new();
+    for row in bytes.chunks_exact(64) {
+        let key = blake3::Hash::from_bytes(row[..32].try_into()?);
+        let digest = blake3::Hash::from_bytes(row[32..].try_into()?);
+        ensure!(keys.insert(key, digest).is_none(), "duplicate requested key");
+    }
+    Ok(keys)
+}
+
+fn build_index(root: PathBuf, game: PathBuf, client: bool) -> Result<()> {
+    let game = checked_dir(&game, false)?;
+    let paths = discover(&game)?;
+    let header = index_header(&game)?;
+    let root = checked_dir(&root, true)?;
+    let (dir, limit, budget) = destination(root.clone(), "all")?;
+    let dir = checked_dir(&dir, true)?;
+    let mut rows = header.clone();
+    let selected = client.then(|| selection(&root.join("requested-v1.bin"))).transpose()?;
+    collect(dir, limit, budget, &paths, Some((&game, &mut rows)), selected.as_ref())?;
+    ensure!(rows.len() > header.len(), "no supported textures");
+    ensure!(index_header(&game)? == header, "game executable changed during indexing");
+    install_index(&root.join("textures-v1.tsv"), rows.as_bytes())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let dir = PathBuf::from(args.next().context("expected inbox, limit and archive paths")?);
     let mode = args.next().context("expected new sample limit")?;
+    if mode == "index" || mode == "client" {
+        let game = PathBuf::from(args.next().context("expected game directory")?);
+        ensure!(args.next().is_none(), "expected only one game directory");
+        return build_index(dir, game, mode == "client");
+    }
     let (dir, limit, budget) = destination(dir, &mode.to_string_lossy())?;
-    let bulk = limit == usize::MAX;
     let paths: Vec<_> = args.map(PathBuf::from).collect();
+    collect(dir, limit, budget, &paths, None, None)
+}
+
+fn collect(
+    dir: PathBuf,
+    limit: usize,
+    budget: usize,
+    paths: &[PathBuf],
+    mut manifest: Option<(&Path, &mut String)>,
+    selected: Option<&Selection>,
+) -> Result<()> {
+    let bulk = limit == usize::MAX;
     ensure!(!paths.is_empty(), "expected archives");
     if limit > 0 {
         fs::create_dir_all(&dir)?;
@@ -212,10 +367,16 @@ fn main() -> Result<()> {
             used += entry.metadata()?.len().min(budget as u64 + 1) as usize;
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let (mut added, mut verified, mut eligible) = (0, 0, 0);
-    for path in paths {
-        let mut f = std::io::BufReader::new(File::open(&path)?);
+    for (number, path) in paths.iter().enumerate() {
+        let name = if let Some((game, _)) = &manifest {
+            reject_link(&path.symlink_metadata()?)?;
+            relative_name(game, path)?
+        } else {
+            String::new()
+        };
+        let mut f = std::io::BufReader::new(File::open(path)?);
         let levels = index(&mut f).with_context(|| path.display().to_string())?;
         for level in levels {
             if limit != 0 && added >= limit {
@@ -230,15 +391,25 @@ fn main() -> Result<()> {
             f.read_exact(&mut input)?;
             let data = inflate(&input, level.size).with_context(|| format!("offset {}", level.offset))?;
             let (key, bytes) = sample(level, &data)?;
-            if !seen.insert(key) {
+            let digest = manifest.as_ref().map(|_| blake3::hash(&bytes));
+            if let Some(allowed) = selected {
+                if allowed.get(&key).copied() != digest {
+                    continue;
+                }
+            }
+            if let Some(previous) = seen.insert(key, digest) {
+                ensure!(previous == digest, "inconsistent duplicate sample for {key}");
                 continue;
             }
             let dest = dir.join(format!("{key}.bc"));
             if dest.try_exists()? {
+                reject_link(&dest.symlink_metadata()?)?;
                 ensure!(dest.symlink_metadata()?.is_file() && dest.metadata()?.len() == bytes.len() as u64
                         && fs::read(&dest)? == bytes, "existing sample differs for {key}");
                 verified += 1;
-                println!("verified {key} {} {}", path.display(), level.offset);
+                if manifest.is_none() {
+                    println!("verified {key} {} {}", path.display(), level.offset);
+                }
             } else if limit > 0 && level.size >= 32768 {
                 if used + bytes.len() > budget {
                     ensure!(!bulk, "bulk inbox size limit reached, collection incomplete");
@@ -247,8 +418,19 @@ fn main() -> Result<()> {
                 publish(&dest, &bytes)?;
                 used += bytes.len();
                 added += 1;
-                println!("added {key} {} {}", path.display(), level.offset);
+                if manifest.is_none() {
+                    println!("added {key} {} {}", path.display(), level.offset);
+                }
             }
+            if let (Some((_, rows)), Some(digest)) = (&mut manifest, digest) {
+                use std::fmt::Write as _;
+                writeln!(rows, "{key}\t{digest}\t{name}\t{}\t{}", level.offset, level.packed)?;
+            }
+        }
+        if manifest.is_some() {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "INDEX {} {}", number + 1, paths.len())?;
+            out.flush()?;
         }
     }
     eprintln!("added={added} verified={verified} eligible={eligible} unique={} inbox_bytes={used}", seen.len());
@@ -258,6 +440,88 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_portable_archive_paths() {
+        let game = Path::new("game");
+        assert_eq!(relative_name(game, &game.join("data/test/a.ttpf")).unwrap(), "data/test/a.ttpf");
+        for bad in ["../data/a.ttpf", "data/../a.ttpf", "other/a.ttpf", "pack/a\tb.ttpf",
+                    "pack/ads:stream.ttpf", "data/aux./file.ttpf"] {
+            assert!(relative_name(game, &game.join(bad)).is_err());
+        }
+    }
+
+    fn fixture() -> Vec<u8> {
+        // A 256-square BC7 level. The zlib payload expands to 65,536 zeros.
+        let mut archive = vec![0u8; 4096 + 256];
+        for (offset, value) in [
+            (0, u32::from_le_bytes(*b"RDS5")), (4, 3), (8, 17 * 4096),
+            (24, 0x60000010), (28, (256 - 84) << 20), (32, 0x60000011), (36, 4),
+            (256, u32::from_le_bytes(*b"ETPF")), (260, 0x27a), (264, 1),
+            (272, 0x103fc0ff), (276, 0x1200310), (280, 1),
+        ] {
+            archive[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        archive[4096..4112].copy_from_slice(&[120,156,237,193,1,1,0,0,0,128,144,254,175,238,8,10]);
+        archive[4175..4180].copy_from_slice(&[106,0,15,0,1]);
+        archive
+    }
+
+    #[test]
+    fn rebuilds_index_and_missing_samples_without_overwriting_corruption() -> Result<()> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let base = std::env::temp_dir().join(format!("ntc-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&base)?;
+        let game = base.join("game");
+        let root = base.join("ntc");
+        let index = root.join("textures-v1.tsv");
+        let run = || build_index(root.clone(), game.clone(), false);
+        fs::create_dir_all(game.join("data"))?;
+        fs::create_dir_all(game.join("pack/sub"))?;
+        let exe = game.join("game_scarlett_master.exe");
+        fs::write(&exe, b"v1")?;
+        fs::write(game.join("data/a.ttpf"), fixture())?;
+        fs::write(game.join("pack/sub/b.TTPF"), fixture())?;
+        run()?;
+        let text = fs::read_to_string(&index)?;
+        assert!(!text.contains('\r'));
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], format!("ANTCINDEX1\t{}\t4000\t2.0\t35", blake3::hash(b"v1")));
+        let fields: Vec<_> = lines[1].split('\t').collect();
+        assert_eq!(&fields[2..], &["data/a.ttpf", "4096", "84"]);
+        let bc = root.join("bulk/incoming").join(format!("{}.bc", fields[0]));
+        let expected = fs::read(&bc)?;
+        let requested = root.join("requested-v1.bin");
+        fs::write(&requested, [0; 64])?;
+        assert!(build_index(root.clone(), game.clone(), true).is_err());
+        let mut pair = blake3::Hash::from_hex(fields[0])?.as_bytes().to_vec();
+        pair.extend_from_slice(blake3::Hash::from_hex(fields[1])?.as_bytes());
+        fs::write(&requested, &pair)?;
+        build_index(root.clone(), game.clone(), true)?;
+        assert_eq!(fs::read_to_string(&index)?, text);
+        fs::write(&requested, [0; 128])?;
+        assert!(selection(&requested).is_err());
+        assert_eq!(fields[1], blake3::hash(&expected).to_string());
+        fs::remove_file(&bc)?;
+        fs::write(&index, b"invalid")?;
+        run()?;
+        assert_eq!(fs::read(&bc)?, expected);
+        assert_eq!(fs::read_to_string(&index)?, text);
+        fs::write(&exe, b"v2")?;
+        fs::remove_file(game.join("data/a.ttpf"))?;
+        run()?;
+        let rebuilt = fs::read_to_string(&index)?;
+        assert!(rebuilt.starts_with(&index_header(&game)?));
+        assert!(rebuilt.contains("\tpack/sub/b.TTPF\t"));
+        fs::write(&bc, b"damaged")?;
+        assert!(run().is_err());
+        assert_eq!(fs::read(&bc)?, b"damaged");
+        assert_eq!(fs::read_to_string(index)?, rebuilt);
+        fs::remove_dir_all(&base)?;
+        Ok(())
+    }
+
 
     #[test]
     fn bulk_never_uses_the_playback_inbox() {

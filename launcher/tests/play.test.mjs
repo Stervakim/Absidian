@@ -7,7 +7,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
+const names = ['ntcPhase', 'getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -162,6 +162,52 @@ test('footer has no idle status, can cancel with missing data, and estimates rem
   assert.deepEqual([...s.playHeading()], ['The game closed unexpectedly', ''])
   s.process.crash = null
   assert.equal(s.playHeading()[0], 'Play')
+})
+
+test('NTC stages show localized progress, allow cancellation and clear on actual play', async () => {
+  for (const language of ['en', 'ru']) {
+    const s = fixture()
+    s.getLanguage = () => language
+    const e = s.elements
+    for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after',
+      'shader-pct', 'shader-eta', 'shader-track', 'shader-fill']) {
+      e[id] = { classList: { toggle(key, value) { this[key] = value } }, style: {},
+        setAttribute(key, value) { this[key] = value }, removeAttribute(key) { delete this[key] } }
+    }
+    const track = e['shader-track']
+    s.starting = true
+    for (const [phase, en, ru] of [['index', 'Indexing', 'Индексация'], ['prepare', 'Compressing', 'Сжатие'],
+      ['verify', 'Verifying', 'Проверка'], ['waiting', 'Waiting', 'Ожидание']]) {
+      const known = phase !== 'waiting'
+      s.process = { kind: 'play', active: true, message: 'NTC: ' + phase, done: known ? 2 : null, total: known ? 5 : null }
+      s.updateActionbar()
+      assert.equal(s.isPlaying(), false)
+      assert.ok(s.playHeading()[0].startsWith(language === 'ru' ? ru : en))
+      assert.equal(s.statusText(), '')
+      assert.equal(e['shader-progress'].hidden, false)
+      assert.equal(e['play-after-label'].hidden, true)
+      assert.equal(track['aria-label'], s.playHeading()[0])
+      assert.equal(track['aria-valuenow'], known ? '40' : undefined)
+      assert.equal(track.classList.indeterminate, !known)
+      assert.equal(e['shader-pct'].textContent, known ? '40%' : '…')
+      assert.equal(e['shader-eta'].textContent.includes('2 / 5'), known)
+      assert.match(e['topbar-launch'].innerHTML, /Cancel/)
+      assert.equal(e['topbar-launch'].disabled, false)
+    }
+    let stopped = 0
+    s.stopProcess = async () => { stopped++ }
+    await s.runAction('topbar-launch')
+    assert.equal(stopped, 1)
+    s.starting = false
+    s.process.message = 'Game running'
+    s.updateActionbar()
+    assert.equal(e['shader-progress'].hidden, true)
+    assert.equal(s.playHeading()[0], 'Playing')
+    assert.match(e['topbar-launch'].innerHTML, /Stop game/)
+    s.process = { kind: 'shaders', active: true, message: 'NTC: prepare' }
+    s.updateActionbar()
+    assert.equal(track['aria-label'], 'Shader preparation progress')
+  }
 })
 
 test('first run keeps a secondary menu and keyboard preparation focuses the checkbox only once', () => {

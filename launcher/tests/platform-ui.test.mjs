@@ -7,6 +7,7 @@ import { t } from '../src/i18n.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
 
 const names = [
+  'ntcPhase',
   'tx', 'esc', 'larpRootDir', 'openRuntimeFolder', 'updateMenu', 'checkForUpdates', 'showPreviousVersions',
   'installUpdate', 'runRunnerAction', 'runnerBlocked', 'editRunner', 'commitRunner', 'restoreRunnerField',
   'requiredSetupFailure', 'syncRunnerControls', 'firstRunReady', 'launchProcess', 'changedSettings', 'resetOverrides',

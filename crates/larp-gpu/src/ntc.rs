@@ -2,6 +2,8 @@
 //! waits for a decode, opens a file or reads back mapped upload memory.
 //! A pack is local, trusted input produced by tools/ntc/pack.py.
 use anyhow::{Context, Result, ensure};
+
+mod indexed;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -143,6 +145,7 @@ enum Mode {
     Off,
     Collect(Capture),
     On(Option<Capture>),
+    Indexed,
 }
 static MODE: OnceLock<Mode> = OnceLock::new();
 static READY: OnceLock<Table> = OnceLock::new();
@@ -224,6 +227,16 @@ fn start(setting: &str, diagnostic: bool) -> Result<Mode> {
         "collect" => Ok(Mode::Collect(collector(root()?, diagnostic)?)),
         "on" => {
             let base = root()?;
+            if std::env::var("ABSIDIAN_NTC_INDEXED").as_deref() == Ok("1") {
+                thread::Builder::new().name("ntc-index".into()).spawn(move || {
+                    if let Err(e) = indexed::worker(&base) {
+                        FAILED.fetch_add(1, Relaxed);
+                        tracing::warn!(error=%format!("{e:#}"), "NTC: index unavailable, retaining original");
+                        let _ = READY.set(Table::new());
+                    }
+                })?;
+                return Ok(Mode::Indexed);
+            }
             let collect = if !diagnostic && base.join("collect-on.flag").is_file() {
                 match collector(base.clone(), false) {
                     Ok(c) => Some(c),
@@ -237,7 +250,7 @@ fn start(setting: &str, diagnostic: bool) -> Result<Mode> {
             };
             thread::Builder::new().name("ntc-decode".into()).spawn(move || {
                 let started = Instant::now();
-                let table = preload(&base).unwrap_or_else(|e| {
+                let table = sdk(&base).and_then(|cli| preload(&base, &cli, false)).unwrap_or_else(|e| {
                     FAILED.fetch_add(1, Relaxed);
                     tracing::warn!(error=%format!("{e:#}"),"NTC: unavailable, retaining original BCn");
                     Table::new()
@@ -259,7 +272,7 @@ pub fn initialize() {
     });
 }
 pub(crate) fn enabled() -> bool {
-    matches!(MODE.get(), Some(Mode::Collect(_) | Mode::On(_)))
+    matches!(MODE.get(), Some(Mode::Collect(_) | Mode::On(_) | Mode::Indexed))
 }
 fn lookup_or_collect(
     mode: &Mode, table: Option<&Table>, shape: Shape, source: &[u8], layout_id: &[u64],
@@ -271,6 +284,7 @@ fn lookup_or_collect(
     let capture = match mode {
         Mode::Off => return None,
         Mode::Collect(c) => c,
+        Mode::Indexed => return indexed::lookup(table, shape, size, source, layout_id, make_job),
         Mode::On(c) => {
             if let Some(table) = table && table.values().any(|entry| entry.shape == shape) {
                 let key = shape.key(source, layout_id);
@@ -442,8 +456,8 @@ impl Drop for Scratch {
         let _ = fs::remove_dir(&self.0);
     }
 }
-fn decode(cli: &Path, base: &Path, key: Key, meta: &Meta) -> Result<Blocks> {
-    let src = read(&base.join("pack").join(format!("{key}.ntc")), 8 * MIB)?;
+fn decode(cli: &Path, base: &Path, dir: &Path, key: Key, meta: &Meta) -> Result<Blocks> {
+    let src = read(&dir.join(format!("{key}.ntc")), 8 * MIB)?;
     ensure!(blake3::hash(&src) == meta.compressed, "corrupt NTC");
     let dir = base.join(format!("tmp-{}-{key}", std::process::id()));
     fs::create_dir(&dir)?;
@@ -492,7 +506,7 @@ fn decode(cli: &Path, base: &Path, key: Key, meta: &Meta) -> Result<Blocks> {
     tracing::info!(%key,ntc_bytes=src.len(),bcn_bytes=result.len(),decode_ms=t.elapsed().as_millis() as u64,"NTC: validated GPU decode");
     Ok(Arc::from(result))
 }
-fn preload(base: &Path) -> Result<Table> {
+fn preload(base: &Path, cli: &Path, indexed: bool) -> Result<Table> {
     let dir = base.join("pack");
     let mut items = Vec::new();
     for entry in fs::read_dir(&dir)
@@ -508,12 +522,13 @@ fn preload(base: &Path) -> Result<Table> {
             .and_then(|s| s.to_str())
             .and_then(|s| Key::from_hex(s).ok())
         {
-            items.push((path, key));
+            if !indexed || indexed::approved(key) {
+                items.push((path, key));
+            }
         }
     }
-    ensure!(!items.is_empty(), "no NTC entries");
+    ensure!(indexed || !items.is_empty(), "no NTC entries");
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    let cli = sdk(base)?;
     let mut table = Table::new();
     let mut used = 0;
     let start = Instant::now();
@@ -528,7 +543,7 @@ fn preload(base: &Path) -> Result<Table> {
             if used + size > RESIDENT {
                 return Ok(());
             }
-            let blocks = decode(&cli, base, key, &meta)?;
+            let blocks = decode(cli, base, &dir, key, &meta)?;
             table.insert(
                 key,
                 Ready {
@@ -540,6 +555,7 @@ fn preload(base: &Path) -> Result<Table> {
             Ok(())
         })();
         if let Err(e) = result {
+            if indexed { indexed::reject(key); }
             FAILED.fetch_add(1, Relaxed);
             tracing::warn!(%key,error=%format!("{e:#}"),"NTC: rejected entry, retaining original");
         }

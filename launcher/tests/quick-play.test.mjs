@@ -5,7 +5,7 @@ import ts from 'typescript'
 import { selectAbsidianBrand } from '../src/palette.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
-const names = ['main', 'listenForProcessStatus', 'handleProcessStatus', 'showProcessResult', 'refineFailureNotice']
+const names = ['ntcPhase', 'main', 'listenForProcessStatus', 'handleProcessStatus', 'showProcessResult', 'refineFailureNotice']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
 const script = new Script(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')),
@@ -15,7 +15,7 @@ async function open(startupStatus, duringLoad = []) {
   const listeners = new Map(), notices = [], chrome = []
   let mounted = false
   const state = {
-    selectAbsidianBrand, document: {},
+    selectAbsidianBrand, document: {}, getLanguage: () => 'en',
     async listen(name, handler) { listeners.set(name, handler) },
     async invoke(name) {
       assert.equal(name, 'bootstrap')
@@ -55,6 +55,15 @@ test('quick play restores the same recovery actions as a live exit without appen
   const crash = { ...failure, crash: { id: 'crash-1' } }
   const result = await open(crash)
   assert.equal(result.chrome[0].crash, crash.crash)
+})
+
+test('quick play warns about BCn fallback and keeps the notice when the game starts', async () => {
+  const { notices, send } = await open({ ...running, message: 'NTC: prepare' })
+  assert.equal(notices.length, 0)
+  send({ ...running, message: 'NTC: fallback' })
+  send(running)
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].text, /BCn/)
 })
 
 test('an exit during UI startup wins over an active snapshot, with no dropped or duplicate events', async () => {

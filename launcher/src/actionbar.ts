@@ -1,8 +1,8 @@
 import { icons, pathsReady } from './controls'
 import { firstRunPlayHint, firstRunReady } from './pages/first-run'
-import { t } from './i18n'
+import { getLanguage, t } from './i18n'
 import { updateShaderDrawer } from './pages/play'
-import { playWhenDone, shadersReady } from './preparation'
+import { ntcPhase, playWhenDone, shadersReady } from './preparation'
 import { el, formatDuration, isBusyProcess, tx } from './render'
 import { state } from './state'
 import { esc } from './ui'
@@ -42,7 +42,7 @@ function statusText(): string {
   if (state.stopping) return t('Stopping…')
   if (state.process?.active) {
     if (state.process.kind === 'profile') return t('NV Profile…')
-    if (state.process.kind === 'shaders') return ''
+    if (state.process.kind === 'shaders' || ntcPhase(state.process)) return ''
     const start = state.telemetry.startedAt
     return t('Running · {0}', start ? formatDuration(Date.now() - start) : '00:00')
   }
@@ -79,7 +79,8 @@ function updateActionbar(): void {
   const main = el<HTMLButtonElement>('topbar-launch')
   if (!main) return
   const active = !!state.process?.active
-  const playing = active && state.process?.kind === 'play'
+  const phase = ntcPhase(state.process)
+  const playing = active && state.process?.kind === 'play' && !phase
   const preparing = active && state.process?.kind === 'shaders'
   const blocked = state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || !!state.setupBusy
   const label = active
@@ -87,7 +88,7 @@ function updateActionbar(): void {
     : state.starting ? t('Starting…') : t('Play')
   main.innerHTML = `${active ? icons.stop : icons.play}<span>${esc(label)}</span>`
   main.classList.toggle('is-running', active)
-  main.disabled = state.stopping || state.starting || (!active && (blocked || !firstRunReady()))
+  main.disabled = state.stopping || (state.starting && !phase) || (!active && (blocked || !firstRunReady()))
   main.title = !active && !firstRunReady() ? firstRunPlayHint() : ''
 
   const more = el<HTMLButtonElement>('launch-more')!
@@ -98,7 +99,24 @@ function updateActionbar(): void {
   const now = el('launch-now')
   if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
   el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)
-  el('shader-progress')!.hidden = !preparing
+  el('shader-progress')!.hidden = !preparing && !phase
+  if (phase && state.process) {
+    const { done, total } = state.process
+    const pct = done != null && total != null && total > 0
+      ? Math.min(100, Math.floor(Math.max(0, done) * 100 / total)) : null
+    const count = done == null ? '' : total == null || total <= 0 ? done.toLocaleString(getLanguage())
+      : t('{0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
+    el('shader-pct')!.textContent = pct == null ? '…' : pct + '%'
+    el('shader-eta')!.textContent = count ? phase + ' · ' + count : phase
+    const track = el('shader-track')!
+    track.setAttribute('aria-label', phase)
+    if (pct == null) track.removeAttribute('aria-valuenow')
+    else track.setAttribute('aria-valuenow', String(pct))
+    track.classList.toggle('indeterminate', pct == null)
+    el('shader-fill')!.style.width = pct == null ? '34%' : pct + '%'
+  } else if (preparing) {
+    el('shader-track')?.setAttribute('aria-label', t('Shader preparation progress'))
+  }
   el('play-after-label')!.hidden = !preparing
   const after = el<HTMLInputElement>('play-after')!
   after.checked = playWhenDone()

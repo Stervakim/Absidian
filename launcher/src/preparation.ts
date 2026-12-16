@@ -1,4 +1,18 @@
+import { getLanguage } from './i18n'
 import { state } from './state'
+import type { ProcessStatus } from './types'
+
+function ntcPhase(status: ProcessStatus | undefined): string {
+  if (!status?.active || status.kind !== 'play') return ''
+  const ru = getLanguage() === 'ru'
+  switch (status.message) {
+    case 'NTC: index': return ru ? 'Индексация текстур NTC' : 'Indexing NTC textures'
+    case 'NTC: prepare': return ru ? 'Сжатие текстур NTC' : 'Compressing NTC textures'
+    case 'NTC: waiting': return ru ? 'Ожидание подготовки NTC' : 'Waiting for NTC preparation'
+    case 'NTC: verify': return ru ? 'Проверка текстур NTC' : 'Verifying NTC textures'
+    default: return ''
+  }
+}
 
 // The backend validates folders, but does not inspect a cache at startup.
 // Only a completed, non-legacy run for these inputs can establish readiness.
@@ -51,4 +65,4 @@ function finishPreparation(): boolean {
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
 
-export { beginPreparation, finishPreparation, playWhenDone, setPlayWhenDone, shadersReady }
+export { ntcPhase, beginPreparation, finishPreparation, playWhenDone, setPlayWhenDone, shadersReady }

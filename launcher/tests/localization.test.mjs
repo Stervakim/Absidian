@@ -338,7 +338,7 @@ test('the Play page keeps preparation results and cancellation available while t
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {
-  const names = ['resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer']
+  const names = ['isPlaying', 'ntcPhase', 'resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const notice = {}, progress = {}, percent = {}
   const elements = { 'shader-drawer': {}, 'shader-compile-limit': notice, 'shader-msg': progress, 'shader-pct': percent, 'shader-c-translated': {} }
@@ -398,7 +398,11 @@ test('NTC choices round trip in Advanced only when the launcher supplies this op
       assert.equal(config.launch[key], value)
       assert.equal(state.isLaunchModified(key), value !== 'off')
       const row = state.renderLaunchFieldRow(field)
-      assert.ok(row.includes(esc(t(field.description))))
+      if (value === 'on') {
+        assert.match(row, code === 'ru' ? /SSD.*RTX.*часов.*BCn/ : /SSD.*RTX.*hours.*BCn/)
+      } else {
+        assert.ok(row.includes(esc(t(field.description))))
+      }
       assert.ok(row.includes(`<option value="${value}" selected>${esc(t(label))}</option>`), code)
     }
   }

@@ -39,6 +39,8 @@ mod plan;
 use plan::*;
 mod preparation;
 use preparation::*;
+#[cfg(windows)]
+mod ntc;
 mod runner;
 use runner::*;
 mod runtimes;

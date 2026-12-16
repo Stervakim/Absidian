@@ -87,7 +87,7 @@ impl Runner {
         Ok(Operation(self.clone()))
     }
 
-    fn check_cancelled(&self) -> Result<()> {
+    pub(super) fn check_cancelled(&self) -> Result<()> {
         ensure!(!self.active.lock().unwrap().cancelled, Cancelled);
         Ok(())
     }
@@ -288,6 +288,8 @@ impl Runner {
             }
             Kind::Profile => {}
         };
+        #[cfg(windows)]
+        super::ntc::before_play(self, config, root, nvidia, &mut first, output)?;
         let report = self.execute(
             first,
             output,

@@ -2,7 +2,7 @@ import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyGraphicsPreset } from './graphics-presets'
 import { handleFitAction } from './vram-fit'
-import { setPlayWhenDone } from './preparation'
+import { ntcPhase, setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
@@ -88,7 +88,7 @@ function getTopbarSubtitle(): string {
       return ''
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
-      return state.process?.active && state.process.kind === 'play' ? t('Changes here apply the next time you start the game. Press F10 in game to change settings now.') : ''
+      return state.process?.active && state.process.kind === 'play' && !ntcPhase(state.process) ? t('Changes here apply the next time you start the game. Press F10 in game to change settings now.') : ''
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':

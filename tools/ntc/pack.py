@@ -142,23 +142,37 @@ def quality(source: Image.Image, decoded: Image.Image, channels: str) -> dict[st
     return scores
 
 
-def run(cli: Path, work: Path, args: list[str], timeout: int) -> float:
+def run(cli: Path, work: Path, args: list[str], timeout: int, check=None) -> float:
     started = time.monotonic()
     with tempfile.TemporaryFile(dir=work) as log:
-        proc = subprocess.run([str(cli), *args], cwd=work, timeout=timeout, stdin=subprocess.DEVNULL,
+        with subprocess.Popen([str(cli), *args], cwd=work, stdin=subprocess.DEVNULL,
                               stdout=log, stderr=subprocess.STDOUT,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+            try:
+                while proc.poll() is None:
+                    if check:
+                        check()
+                    if time.monotonic() - started > timeout:
+                        raise subprocess.TimeoutExpired(str(cli), timeout)
+                    try:
+                        proc.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
         if proc.returncode:
             log.seek(max(0, log.tell() - 1500))
             raise ValueError(f"ntc-cli returned {proc.returncode}: {log.read().decode('utf-8', 'replace').strip()}")
     return round(time.monotonic() - started, 3)
 
 
-def transcode(cli: Path, work: Path, shape: Surface, ntc: Path) -> tuple[bytes, float]:
+def transcode(cli: Path, work: Path, shape: Surface, ntc: Path, check=None) -> tuple[bytes, float]:
     output = work / "decoded"
     output.mkdir()
     elapsed = run(cli, work, ["--vk", "--no-coopVec", "--no-dithering", "--loadCompressed", str(ntc),
-                              "--bcFormat", FORMATS[shape.dxgi][0], "--saveImages", str(output)], 60)
+                              "--bcFormat", FORMATS[shape.dxgi][0], "--saveImages", str(output)], 60, check=check)
     files = list(output.iterdir())
     if len(files) != 1 or files[0].name != "surface.dds":
         raise ValueError("expected exactly one output DDS")
@@ -170,7 +184,9 @@ def pack_one(path: Path, args: argparse.Namespace) -> dict:
 
 
 def _train(key: str, shape: Surface, bc: bytes, args: argparse.Namespace) -> dict:
-    cli, pack = args.root / "sdk" / "ntc-cli.exe", args.root / "pack"
+    cli = getattr(args, "sdk_root", args.root) / "sdk" / "ntc-cli.exe"
+    pack = args.root / "pack"
+    control = {"check": args.check} if hasattr(args, "check") else {}
     with tempfile.TemporaryDirectory(dir=pack, prefix=".train-") as tmp:
         work = Path(tmp)
         images = work / "images"
@@ -182,11 +198,11 @@ def _train(key: str, shape: Surface, bc: bytes, args: argparse.Namespace) -> dic
         png.save(images / "surface.png")
         candidate = work / "surface.ntc"
         train_s = run(cli, work, ["--loadImages", str(images), "--compress", "--bitsPerPixel", str(args.bpp),
-                                  "--trainingSteps", str(args.steps), "--saveCompressed", str(candidate)], 600)
+                                  "--trainingSteps", str(args.steps), "--saveCompressed", str(candidate)], 600, **control)
         encoded = read_limited(candidate, NTC_MAX)
         if len(encoded) >= len(bc):
             raise ValueError(f"no size reduction: {len(encoded)} NTC bytes vs {len(bc)} BCn bytes")
-        decoded, decode_s = transcode(cli, work, shape, candidate)
+        decoded, decode_s = transcode(cli, work, shape, candidate, **control)
         scores = quality(original, shape.image(decoded), FORMATS[shape.dxgi][3])
         minimum = min(scores.values())
         if minimum < args.min_psnr:

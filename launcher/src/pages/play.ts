@@ -21,7 +21,7 @@ import {
   settingValue,
   tx,
 } from '../render'
-import { playWhenDone, shadersReady } from '../preparation'
+import { ntcPhase, playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
@@ -41,7 +41,7 @@ function resetLiveMetrics(kind: ProcessKind): void {
 
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
-  if (state.process?.active && state.process.kind === 'play') {
+  if (isPlaying()) {
     updateFrameMetrics(state.telemetry, text)
   }
   if (state.process?.active && state.process.kind === 'shaders' && state.shaderStats.ingest(text)) updateShaderDrawer()
@@ -124,10 +124,12 @@ function updateShaderDrawer(): void {
 }
 
 function isPlaying(): boolean {
-  return !!state.process?.active && state.process.kind === 'play'
+  return !!state.process?.active && state.process.kind === 'play' && !ntcPhase(state.process)
 }
 
 function playHeading(): [string, string] {
+  const phase = ntcPhase(state.process)
+  if (phase) return [phase, t('The game starts when preparation finishes.')]
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
   if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]
   if (state.process?.active && state.process.kind === 'shaders') {

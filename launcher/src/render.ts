@@ -520,6 +520,13 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
 
+  if (field.key === 'ntcMode' && val === 'on') {
+    if (getLanguage() === 'ru') {
+      desc = 'Для NTC нужны SSD и видеокарта NVIDIA RTX. Перед первой игрой полная подготовка текстур может занять несколько часов. Если NTC недоступен, игра использует исходные текстуры BCn. Качество после сжатия может снизиться.'
+    } else if (getLanguage() === 'en') {
+      desc = 'NTC requires an SSD and an NVIDIA RTX GPU. Full texture preparation before the first game can take hours. The game uses original BCn textures if NTC is unavailable. Compression may reduce quality.'
+    }
+  }
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
   }
