@@ -344,6 +344,9 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    if cfg!(feature = "abcent-private-playtest") {
+        return Outcome::NotHere("driver profile changes disabled in private Abcent playtest".to_owned());
+    }
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -365,12 +368,18 @@ pub fn ensure() -> Outcome {
 
 #[test]
 fn gpu_tests_leave_the_driver_profile_alone() {
-    assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+    let reason = if cfg!(feature = "abcent-private-playtest") {
+        "driver profile changes disabled in private Abcent playtest"
+    } else {
+        "driver profile changes disabled in GPU tests"
+    };
+    assert!(matches!(ensure(), Outcome::NotHere(why) if why == reason));
 }
 
 /// Before the host device is made: the setting is in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
+#[cfg(not(feature = "abcent-private-playtest"))]
 pub(crate) fn apply() {
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {

@@ -9,13 +9,15 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+#[cfg(not(feature = "diagnostics"))]
+use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
@@ -1503,6 +1505,55 @@ fn stood(since: std::time::Instant) {
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+// This optional estimate must never look like a measured zero after a fault.
+static CLOCK_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+static CLOCK_OBSERVED: AtomicBool = AtomicBool::new(false);
+
+fn clock_unavailable(clock: &CardClock) {
+    let state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !CLOCK_UNAVAILABLE.swap(true, Ordering::AcqRel);
+    drop(state);
+    for waiter in clock.sent.iter().chain(&clock.waits) {
+        waiter.notify_all();
+    }
+    if first {
+        tracing::warn!("card's clock: unavailable; optional fence evidence failed");
+    }
+}
+
+fn clock_idle_proven(target: u64, sent: u64, observed: u64) -> bool {
+    target != 0 && target != u64::MAX && sent == target && observed == target
+}
+
+fn clock_wait_proven(wait_ok: bool, value: u64, raw: u64) -> Option<u64> {
+    (wait_ok && value != u64::MAX).then_some(())?;
+    completed_fence_value(raw).filter(|done| *done >= value)
+}
+
+fn clock_advance(previous: u64, signal: impl FnOnce(u64) -> bool) -> Option<u64> {
+    let value = next_order_fence_value(previous)?;
+    signal(value).then_some(value)
+}
+
+// Each worker exclusively uses its event. Failed/timeout registrations may
+// still be live: keep the failed event open until process exit.
+fn clock_wait(fence: &ID3D12Fence, value: u64, event: HANDLE) -> Option<u64> {
+    if value == u64::MAX {
+        return None;
+    }
+    unsafe {
+        let done = completed_fence_value(fence.GetCompletedValue())?;
+        if done >= value {
+            return Some(done);
+        }
+        fence.SetEventOnCompletion(value, event).ok()?;
+        if WaitForSingleObject(event, 30_000) != WAIT_OBJECT_0 {
+            return None;
+        }
+        clock_wait_proven(true, value, fence.GetCompletedValue())
+    }
+}
+
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
     /// A fence per host queue.
@@ -1550,51 +1601,79 @@ fn clock_both(state: &mut ClockState) {
     }
 }
 
+// UINT64_MAX is device loss, not a position on any D3D12 fence timeline.
+fn completed_fence_value(raw: u64) -> Option<u64> {
+    (raw != u64::MAX).then_some(raw)
+}
+
+pub(crate) fn next_order_fence_value(previous: u64) -> Option<u64> {
+    previous.checked_add(1).and_then(completed_fence_value)
+}
+
 /// The clock's second thread for host queue `queue`: for each wait for the
 /// other queue put on it, in order, notes from when the queue stands at
 /// the wait (what was sent before it has run) until the other queue has
 /// reached the wait's value.
 fn card_clock_held(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        clock_unavailable(clock);
         return;
     };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-    };
+    let reached = |fence: &ID3D12Fence, value: u64| clock_wait(fence, value, event).is_some();
     let other = crate::queues::other(queue);
     loop {
         let (before, value) = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
             loop {
+                if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+                    // No registration is outstanding on this normal exit.
+                    let _ = unsafe { CloseHandle(event) };
+                    return;
+                }
                 if let Some(wait) = state.waits[queue].pop_front() {
                     break wait;
                 }
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        if !reached(&clock.fences[queue], before) {
+            clock_unavailable(clock);
+            return;
+        }
         // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
+        let Some(done) = completed_fence_value(unsafe { clock.host[other].GetCompletedValue() }) else {
+            clock_unavailable(clock);
+            return;
+        };
+        if done >= value {
             continue;
         }
         {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+                let _ = unsafe { CloseHandle(event) };
+                return;
+            }
             state.held[queue] = Some(std::time::Instant::now());
             clock_both(&mut state);
         }
-        reached(&clock.host[other], value);
+        let completed = reached(&clock.host[other], value);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(since) = state.held[queue].take() {
+        if !completed {
+            drop(state);
+            clock_unavailable(clock);
+            return;
+        }
+        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+            let _ = unsafe { CloseHandle(event) };
+            return;
+        }
+        let since = state.held[queue].take();
+        clock_both(&mut state);
+        if let Some(since) = since {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        clock_both(&mut state);
     }
 }
 
@@ -1607,8 +1686,8 @@ unsafe impl Sync for CardClock {}
 /// sent to it and notes when the card got there with nothing newer behind
 /// it.
 fn card_clock_watch(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        clock_unavailable(clock);
         return;
     };
     let other = crate::queues::other(queue);
@@ -1617,22 +1696,35 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
+            while state.sent[queue] == seen && !CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+                let _ = unsafe { CloseHandle(event) };
+                return;
             }
             state.sent[queue]
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
+        let Some(observed) = clock_wait(&clock.fences[queue], target, event) else {
+            clock_unavailable(clock);
+            return;
+        };
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
+        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+            let _ = unsafe { CloseHandle(event) };
+            return;
+        }
+        if observed > state.sent[queue] {
+            drop(state);
+            clock_unavailable(clock);
+            let _ = unsafe { CloseHandle(event) };
+            return;
+        }
+        if clock_idle_proven(target, state.sent[queue], observed) && state.idle[queue].is_none() {
             let now = std::time::Instant::now();
             state.idle[queue] = Some(now);
+            CLOCK_OBSERVED.store(true, Ordering::Release);
             clock_both(&mut state);
             if state.idle[other].is_some() {
                 state.none = Some((now, worked()));
@@ -1722,6 +1814,9 @@ fn presents_ahead_line() {
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    if CLOCK_UNAVAILABLE.load(Ordering::Acquire) || !CLOCK_OBSERVED.load(Ordering::Acquire) {
+        return f64::NAN;
+    }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -2282,6 +2377,7 @@ fn checked_device(
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::enable();
+            #[cfg(not(feature = "abcent-private-playtest"))]
             crate::nvprofile::apply();
         });
     }
@@ -4413,7 +4509,9 @@ impl HeapScatter {
     /// Under the submission lock. Publish only after the scatter lists go
     /// to graphics, so a copy-queue wait cannot hold up those same lists.
     fn signal(&self, host: &Host) {
-        let value = self.sent.load(Ordering::Relaxed) + 1;
+        let Some(value) = next_order_fence_value(self.sent.load(Ordering::Relaxed)) else {
+            fail(format_args!("exhausted heap scatter fence values"));
+        };
         // SAFETY: our graphics queue and the scatter fence.
         if let Err(e) = unsafe { host.queues[crate::queues::GRAPHICS].Signal(&self.fence, value) } {
             fail(format_args!("heap scatter could not be followed by a signal ({e})"));
@@ -4429,8 +4527,10 @@ impl HeapScatter {
             return;
         }
         // SAFETY: the signal is already on graphics before this wait.
-        if unsafe { self.fence.GetCompletedValue() } < value
-            && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
+        let Some(done) = completed_fence_value(unsafe { self.fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering heap scatter"));
+        };
+        if done < value && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
         {
             fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
         }
@@ -5380,6 +5480,49 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HostFenceProof {
+    DeviceRemoved,
+    InvalidTarget,
+    Incomplete,
+}
+
+/// An event wake is not a GPU completion proof. Check the exact native
+/// fence afterwards, and reject D3D12's removed-device sentinel first.
+fn prove_host_fence(completed: u64, target: u64) -> Result<(), HostFenceProof> {
+    if completed == u64::MAX {
+        Err(HostFenceProof::DeviceRemoved)
+    } else if target == u64::MAX {
+        Err(HostFenceProof::InvalidTarget)
+    } else if completed < target {
+        Err(HostFenceProof::Incomplete)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_fence_after_wake(fence: &ID3D12Fence, target: u64) -> windows::core::Result<()> {
+    // SAFETY: the live fence whose event was armed and waited for.
+    match prove_host_fence(unsafe { fence.GetCompletedValue() }, target) {
+        Ok(()) => Ok(()),
+        Err(HostFenceProof::DeviceRemoved) => {
+            Err(windows::core::Error::new(DXGI_ERROR_DEVICE_REMOVED, "fence reports device removal"))
+        }
+        Err(HostFenceProof::InvalidTarget) => Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_INVALIDARG, "reserved completion fence value",
+        )),
+        Err(HostFenceProof::Incomplete) => Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL, "fence event woke before the requested work completed",
+        )),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RelayFenceError {
+    DeviceRemoved,
+    InvalidFlightFence,
+}
+
 /// Of the line's things in order (a flight: its host queue and the value
 /// signalled on that queue's fence behind it; a write or a signal behind a
 /// flight: `None`): how many, from the front, can be landed when the card
@@ -5387,8 +5530,52 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Result<usize, RelayFenceError> {
+    // ID3D12Fence::GetCompletedValue reports device removal as UINT64_MAX;
+    // it does not certify that any work on either queue may be retired.
+    if completed.contains(&u64::MAX) {
+        return Err(RelayFenceError::DeviceRemoved);
+    }
+    for (i, flight) in line.iter().enumerate() {
+        let Some((queue, target)) = *flight else { continue };
+        let Some(done) = completed.get(queue) else {
+            return Err(RelayFenceError::InvalidFlightFence);
+        };
+        if target == u64::MAX {
+            return Err(RelayFenceError::InvalidFlightFence);
+        }
+        if target > *done {
+            return Ok(i);
+        }
+    }
+    Ok(line.len())
+}
+
+#[cfg(test)]
+mod relay_fence_tests {
+    use super::{HostFenceProof, RelayFenceError, landable, prove_host_fence};
+
+    #[test]
+    fn event_wakeup_needs_native_fence_proof() {
+        assert_eq!(prove_host_fence(3, 4), Err(HostFenceProof::Incomplete));
+        assert_eq!(prove_host_fence(u64::MAX, 4), Err(HostFenceProof::DeviceRemoved));
+        assert_eq!(prove_host_fence(4, u64::MAX), Err(HostFenceProof::InvalidTarget));
+        assert_eq!(prove_host_fence(4, 4), Ok(()));
+    }
+
+    #[test]
+    fn relay_keeps_submission_order_across_queues() {
+        let line = [Some((0, 4)), None, Some((1, 7)), None];
+        assert_eq!(landable(&line, [3, 7]), Ok(0));
+        assert_eq!(landable(&line, [4, 6]), Ok(2));
+        assert_eq!(landable(&line, [4, 7]), Ok(4));
+        for removed in [[u64::MAX, 7], [4, u64::MAX]] {
+            assert_eq!(landable(&line, removed), Err(RelayFenceError::DeviceRemoved));
+        }
+        for bad in [(0, u64::MAX), (2, 1)] {
+            assert_eq!(landable(&[Some(bad)], [4, 7]), Err(RelayFenceError::InvalidFlightFence));
+        }
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7447,7 +7634,15 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let n = match landable(&fences, completed) {
+                    Ok(n) => n,
+                    Err(error) => {
+                        // Keep all flights owned by LINE. Fatal diagnostics can
+                        // inspect the line, so release its lock before reporting.
+                        drop(line);
+                        fail(format_args!("the relay cannot certify GPU completion ({error:?})"));
+                    }
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -7474,9 +7669,21 @@ fn relay_worker() {
                         wait_card(event, "the relay");
                     })
                 };
-                if waited.is_err() {
+                if let Err(error) = waited {
+                    // A removed device can refuse event registration. Do not
+                    // retry the wait as if the fence were merely pending.
+                    // SAFETY: plain queries of the same host device and fence.
+                    let removed = unsafe {
+                        host.fences[queue].GetCompletedValue() == u64::MAX
+                            || host.device.GetDeviceRemovedReason().is_err()
+                    };
+                    if removed {
+                        fail(format_args!("host GPU device removed while arming the relay's wait ({error})"));
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                // A wake is not a completion receipt; the next iteration
+                // rereads both fences through landable before draining LINE.
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -8325,6 +8532,9 @@ impl Host {
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -8351,12 +8561,14 @@ impl Host {
         WATCH.call_once(|| {
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
+                if std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)).is_err() {
+                    clock_unavailable(clock);
+                    return;
                 }
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                if std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)).is_err() {
+                    clock_unavailable(clock);
+                    return;
                 }
             }
         });
@@ -8843,7 +9055,9 @@ impl Host {
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            let Some(value) = next_order_fence_value(self.copy_sent.load(Ordering::Acquire)) else {
+            fail(format_args!("exhausted copy queue fence values"));
+        };
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
@@ -8869,17 +9083,23 @@ impl Host {
         if value <= waited[queue] {
             return;
         }
-        waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let Some(done) = completed_fence_value(unsafe { self.copy_fence.GetCompletedValue() }) else {
+            drop(waited);
+            fail(format_args!("device removed while ordering the copy queue"));
+        };
+        if done >= value {
+            waited[queue] = value;
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+            drop(waited);
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
+        waited[queue] = value;
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
@@ -9475,9 +9695,22 @@ impl Host {
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
+        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+            return;
+        }
+        // Serialize Signal and publication on this timeline; no wait under the lock.
+        let Some(value) = clock_advance(state.sent[queue], |value| {
+            unsafe { self.queues[queue].Signal(&clock.fences[queue], value) }.is_ok()
+        }) else {
+            // Disable while the serialization lock is still held, before
+            // another sender can publish against this invalid episode.
+            CLOCK_UNAVAILABLE.store(true, Ordering::Release);
+            drop(state);
+            clock_unavailable(clock);
+            tracing::warn!("card's clock: unavailable; optional queue Signal failed or exhausted");
+            return;
+        };
+        state.sent[queue] = value;
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -10134,8 +10367,12 @@ impl Host {
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
         static OWN: Mutex<Option<Own>> = Mutex::new(None);
+        static OWN_DISABLED: AtomicBool = AtomicBool::new(false);
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        if OWN_DISABLED.load(Ordering::Acquire) {
+            return None;
+        }
         if own.is_none() {
             let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
@@ -10147,8 +10384,9 @@ impl Host {
         }
         let o = own.as_mut()?;
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
-        o.sent += 1;
+        o.sent = o.sent.checked_add(1).filter(|sent| *sent != u64::MAX)?;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
+        let mut issued = false;
         // SAFETY: the list's last run was waited for under this lock; a live
         // texture and buffer, footprints inside the buffer, subresources of
         // the texture; the fence and the event are ours.
@@ -10172,15 +10410,26 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                issued = true;
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
+                check_fence_after_wake(fence, sent)?;
                 Ok(())
             })()
         };
         if let Err(e) = ran {
+            if issued {
+                // A failed Signal or wait will not unsend the list. Hold
+                // the allocator/list, fence/event and both resources for
+                // process teardown; never let another read reset this list.
+                OWN_DISABLED.store(true, Ordering::Release);
+                std::mem::forget((own.take(), buffer, texture.clone()));
+                drop(own);
+                fail(format_args!("a mip level read-back was issued without proven completion ({e})"));
+            }
             tracing::warn!(error = %e, "mips: a level could not be read back from the card");
             return None;
         }
@@ -10291,8 +10540,11 @@ impl Host {
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
         };
-        f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let Some(next) = f.sent.checked_add(1).filter(|sent| *sent != u64::MAX) else {
+            fail(format_args!("the relay fetch fence exhausted its signal values"));
+        };
+        f.sent = next;
+        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, next);
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -10333,6 +10585,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "card copies fetched");
+                check_fence_after_wake(&fence, sent)?;
                 drop(waiting);
                 Ok(after)
             })()
@@ -10764,6 +11017,7 @@ impl Host {
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
+                    check_fence_after_wake(&self.fences[crate::queues::GRAPHICS], value)?;
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -10821,12 +11075,20 @@ impl Host {
         }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] {
+            return false;
+        }
+        let Some(done) = completed_fence_value(unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() }) else {
+            drop(waited);
+            fail(format_args!("device removed while ordering the host queues"));
+        };
+        if done >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
+            drop(waited);
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
@@ -10836,6 +11098,9 @@ impl Host {
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+                return true;
+            }
             let before = state.sent[queue];
             state.waits[queue].push_back((before, value));
             drop(state);
@@ -10858,8 +11123,9 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
-        submitted[queue] += 1;
-        let value = submitted[queue];
+        let value = next_order_fence_value(submitted[queue])
+            .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+        submitted[queue] = value;
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
@@ -10888,8 +11154,9 @@ impl Host {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
             // SAFETY: a plain query.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
-            crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+            if let Some(done) = completed_fence_value(unsafe { self.fences[other].GetCompletedValue() }) {
+                crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+            }
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
@@ -10946,7 +11213,9 @@ impl Host {
             return false;
         }
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let Some(done) = completed_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
+            fail(format_args!("device removed while checking for host flights"));
+        };
         latest > floor.max(done)
     }
 
@@ -10959,7 +11228,9 @@ impl Host {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let Some(done) = completed_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
+            fail(format_args!("device removed while collecting host flights"));
+        };
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -11054,7 +11325,9 @@ impl Host {
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
     /// the submissions.
     pub(crate) fn geometry_tiles_sent(&self) {
-        let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
+        let Some(value) = next_order_fence_value(self.tiles_sent.load(Ordering::Relaxed)) else {
+            fail(format_args!("exhausted tile mappings fence values"));
+        };
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
@@ -11076,9 +11349,12 @@ impl Host {
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
         }
-        self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        let Some(done) = completed_fence_value(unsafe { self.tiles_fence.GetCompletedValue() }) else {
+            fail(format_args!("device removed while ordering tile mappings"));
+        };
+        if done >= value {
+            self.tiles_waited.store(value, Ordering::Relaxed);
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -11086,6 +11362,7 @@ impl Host {
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
+        self.tiles_waited.store(value, Ordering::Relaxed);
         crate::pieces::copies_waited();
     }
 
@@ -11197,15 +11474,24 @@ impl Host {
             let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
             match mark.as_mut() {
                 Some(m) if m.told < m.value => {
-                    m.told = m.value;
-                    Some((m.fence.clone(), m.value))
+                    // SAFETY: a plain query of the retained fence.
+                    match completed_fence_value(unsafe { m.fence.GetCompletedValue() }) {
+                        Some(done) => {
+                            m.told = m.value;
+                            Ok(Some((m.fence.clone(), m.value, done)))
+                        }
+                        None => Err(()),
+                    }
                 }
-                _ => None,
+                _ => Ok(None),
             }
         };
-        let Some((fence, value)) = mark else { return };
-        // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        let (fence, value, done) = match mark {
+            Ok(Some(mark)) => mark,
+            Ok(None) => return,
+            Err(()) => fail(format_args!("device removed while ordering the relay fetch")),
+        };
+        if done >= value {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -11321,6 +11607,9 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        if completed_fence_value(value).is_none() {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
+        }
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
@@ -12024,6 +12313,14 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            // Execute may already have accepted some or all of these
+            // lists even when a following Signal fails. Keep the lists,
+            // prelude and all owners live and do not publish progress until
+            // every group has its fence. The fatal path does not unwind.
+            let (marks, fence) = match signalled {
+                Ok(sent) => sent,
+                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+            };
             cut_executed.fire();
             self.card_sent(queue);
             lists.clear();
@@ -12033,10 +12330,6 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
-                Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
-            };
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
@@ -12126,10 +12419,11 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                    Ok(value)
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(value) => {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
@@ -12161,6 +12455,9 @@ impl Host {
                             }
                             #[cfg(not(feature = "diagnostics"))]
                             WaitForSingleObject(self.event, INFINITE);
+                        }
+                        if let Err(error) = check_fence_after_wake(&self.fences[crate::queues::GRAPHICS], value) {
+                            fail(format_args!("a synchronous submission woke without proven completion ({error})"));
                         }
                         stood(started);
                         working(true);

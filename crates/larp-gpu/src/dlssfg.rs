@@ -1198,6 +1198,81 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+// An all-ones D3D12 fence value means device removal, not completion.
+#[derive(Debug, PartialEq, Eq)]
+enum FgFenceStatus {
+    Ready,
+    Pending,
+    Removed,
+    TimedOut,
+    InvalidTarget,
+}
+
+fn fg_fence_status(completed: u64, target: u64, deadline_reached: bool) -> FgFenceStatus {
+    if completed == u64::MAX {
+        FgFenceStatus::Removed
+    } else if target == u64::MAX {
+        FgFenceStatus::InvalidTarget
+    } else if completed >= target {
+        FgFenceStatus::Ready
+    } else if deadline_reached {
+        FgFenceStatus::TimedOut
+    } else {
+        FgFenceStatus::Pending
+    }
+}
+
+// Slow frames during resize are not device loss. Both presentation paths
+// share one bounded grace period, with removal checked on every poll.
+const FG_RESIZE_LIMIT: Duration = Duration::from_secs(30);
+
+fn resize_status(completed: u64, target: u64, elapsed: Duration) -> FgFenceStatus {
+    fg_fence_status(completed, target, elapsed >= FG_RESIZE_LIMIT)
+}
+
+fn fg_next_fence(sent: u64) -> Option<u64> {
+    sent.checked_add(1).filter(|value| *value != u64::MAX)
+}
+
+#[cfg(test)]
+mod private_fence_tests {
+    use super::{Duration, FgFenceStatus::*, fg_fence_status, fg_next_fence, resize_status};
+
+    #[test]
+    fn slow_resize_keeps_resources_until_proven_ready() {
+        let slow = Duration::from_millis(2100);
+        assert_eq!(resize_status(4, 5, slow), Pending);
+        assert_eq!(resize_status(u64::MAX, 5, slow), Removed);
+        assert_eq!(resize_status(5, 5, slow), Ready);
+        let limit = Duration::from_secs(30);
+        assert_eq!(resize_status(4, 5, limit), TimedOut);
+        assert_eq!(resize_status(5, 5, limit), Ready);
+        assert_eq!(resize_status(u64::MAX, 5, limit), Removed);
+    }
+
+    #[test]
+    fn removed_is_not_ready_even_at_deadline() {
+        assert_eq!(fg_fence_status(u64::MAX, 0, false), Removed);
+        assert_eq!(fg_fence_status(u64::MAX, 7, true), Removed);
+    }
+
+    #[test]
+    fn pending_and_healthy_timeout_never_prove_completion() {
+        assert_eq!(fg_fence_status(6, 7, false), Pending);
+        assert_eq!(fg_fence_status(6, 7, true), TimedOut);
+        assert_eq!(fg_fence_status(7, 7, true), Ready);
+        assert_eq!(fg_fence_status(0, 0, false), Ready);
+    }
+
+    #[test]
+    fn reserved_target_is_never_valid_or_allocated() {
+        assert_eq!(fg_fence_status(u64::MAX - 1, u64::MAX, false), InvalidTarget);
+        assert_eq!(fg_next_fence(u64::MAX - 2), Some(u64::MAX - 1));
+        assert_eq!(fg_next_fence(u64::MAX - 1), None);
+        assert_eq!(fg_next_fence(u64::MAX), None);
+    }
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
@@ -1227,6 +1302,10 @@ impl Presenting {
     fn reap(&mut self) -> u64 {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if matches!(fg_fence_status(finished, self.sent, false), FgFenceStatus::Removed | FgFenceStatus::InvalidTarget) {
+            // Do not retire resources or choose a command allocator on removal.
+            crate::host::fail(format_args!("frame generation: invalid submission fence or device removed"));
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         finished
     }
@@ -1236,6 +1315,9 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(next) = fg_next_fence(self.sent) else {
+            crate::host::fail(format_args!("frame generation: submission fence values exhausted"));
+        };
         let finished = self.reap();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
@@ -1278,11 +1360,11 @@ impl Presenting {
         }
         // The queue may have accepted the list before signaling failed.
         // Its resources cannot be reclaimed without a completion fence.
-        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
+        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
-        self.sent += 1;
-        own.sent = self.sent;
+        self.sent = next;
+        own.sent = next;
         true
     }
 
@@ -1376,13 +1458,26 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
+    /// Waits until every list of ours has run. Never let resize proceed on failure:
+    /// the caller discards resources named by these lists after this returns.
+    fn wait(&self, started: Instant) {
+        loop {
+            // SAFETY: our fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            match resize_status(completed, self.sent, started.elapsed()) {
+                FgFenceStatus::Ready => return,
+                FgFenceStatus::Pending => std::thread::sleep(Duration::from_micros(200)),
+                FgFenceStatus::Removed => crate::host::fail(format_args!(
+                    "frame generation: device removed while waiting for resize"
+                )),
+                FgFenceStatus::InvalidTarget => crate::host::fail(format_args!(
+                    "frame generation: invalid resize fence target"
+                )),
+                FgFenceStatus::TimedOut => crate::host::fail(format_args!(
+                    "frame generation: resize fence timed out (completed {completed}, required {})",
+                    self.sent
+                )),
+            }
         }
     }
 
@@ -2358,15 +2453,19 @@ fn streamline_frame(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
-    if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
+    // Keep the prior view alive until both paths have drained.
+    let _previous = if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
-        *held(&SL_EARLIER) = None;
-    }
+        held(&SL_EARLIER).take()
+    } else {
+        None
+    };
+    let started = Instant::now();
     if let Some(p) = held(&SL_SIDE).as_mut() {
-        p.wait();
+        p.wait(started);
         p.reap();
         p.warp_field = None;
         p.field_refused = false;
@@ -2374,11 +2473,11 @@ pub(crate) fn before_resize() {
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.wait(started);
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anew = true;
     p.earlier = None;
-    p.wait();
 }
 
 /// The thread that shows the pictures that wait, each at its time.

@@ -361,6 +361,9 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => {
+            if cfg!(feature = "abcent-private-playtest") {
+                anyhow::bail!("NVIDIA profile changes are disabled in this build");
+            }
             let status = larp_hle::nvprofile::command();
             larp_core::logging::flush();
             std::process::exit(status)

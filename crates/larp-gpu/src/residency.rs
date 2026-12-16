@@ -2,9 +2,15 @@
 //! Adapted from iPixzl/larp, a0267cf.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::core::Interface;
 
 // Committed read-only textures can be created before paging completes.
@@ -24,6 +30,35 @@ struct Pending {
     fence: ID3D12Fence,
     value: u64,
     waited: Vec<usize>,
+    cpu_waits: Arc<()>,
+}
+
+struct CpuWait {
+    fence: ID3D12Fence,
+    value: u64,
+    _pin: Arc<()>,
+}
+
+impl Pending {
+    fn pin_cpu_wait(&self) -> CpuWait {
+        CpuWait { fence: self.fence.clone(), value: self.value, _pin: self.cpu_waits.clone() }
+    }
+}
+
+struct WaitRegistration {
+    event: OwnedHandle,
+    _fence: ID3D12Fence,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WaitFailed { PagingStopped, DeviceLost, EventCreation, Registration, Timeout, EventWait, IncompleteWake }
+
+type WaitFault = (WaitFailed, Option<WaitRegistration>);
+const PAGING_LIMIT: Duration = Duration::from_secs(10);
+
+fn remaining_paging_ms(elapsed: Duration) -> u32 {
+    // Round up the last fractional millisecond. An expired wait polls only.
+    PAGING_LIMIT.saturating_sub(elapsed).as_nanos().div_ceil(1_000_000) as u32
 }
 
 struct Paging {
@@ -31,6 +66,8 @@ struct Paging {
     /// enqueue in flight: the paging queue need not signal them in order).
     free: Vec<PagingFence>,
     pending: Vec<Pending>,
+    quarantined: Vec<ID3D12Resource>,
+    quarantined_waits: Vec<WaitRegistration>,
 }
 
 // VODKA owns one device for the lifetime of the process.
@@ -38,10 +75,12 @@ static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
 static PAGING: Mutex<Paging> = Mutex::new(Paging {
     free: Vec::new(),
     pending: Vec::new(),
+    quarantined: Vec::new(),
+    quarantined_waits: Vec::new(),
 });
 
 /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
-/// without the lock.
+/// without the lock. MAX represents process-sticky paging failure.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
@@ -50,6 +89,64 @@ static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PagingLost;
+
+fn reached(completed: u64, wanted: u64) -> Result<bool, PagingLost> {
+    if completed == u64::MAX { Err(PagingLost) } else { Ok(completed >= wanted) }
+}
+
+fn can_retire(completed: u64, wanted: u64, pins: &Arc<()>) -> Result<bool, PagingLost> {
+    Ok(reached(completed, wanted)? && Arc::strong_count(pins) == 1)
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::{Arc, Duration, PagingLost, can_retire, remaining_paging_ms};
+
+    #[test]
+    fn fallback_waits_share_one_budget() {
+        assert_eq!(remaining_paging_ms(Duration::ZERO), 10_000);
+        assert_eq!(remaining_paging_ms(Duration::from_secs(7)), 3_000);
+        assert_eq!(remaining_paging_ms(Duration::from_micros(9_999_999)), 1);
+        assert_eq!(remaining_paging_ms(Duration::from_secs(10)), 0);
+        assert_eq!(remaining_paging_ms(Duration::from_secs(14)), 0);
+    }
+
+    #[test]
+    fn completion_and_last_cpu_release_are_both_required() {
+        let pins = Arc::new(());
+        let waiter = pins.clone();
+        assert_eq!(can_retire(8, 8, &pins), Ok(false));
+        assert_eq!(can_retire(u64::MAX, 8, &pins), Err(PagingLost));
+        drop(waiter);
+        assert_eq!(can_retire(7, 8, &pins), Ok(false));
+        assert_eq!(can_retire(8, 8, &pins), Ok(true));
+    }
+}
+
+fn lost_error(err: &windows::core::Error) -> bool {
+    matches!(err.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET)
+}
+
+fn fatal(p: std::sync::MutexGuard<'static, Paging>, retired: &mut Vec<ID3D12Resource>) -> ! {
+    let reason = if PENDING.load(Ordering::Relaxed) == u64::MAX { WaitFailed::PagingStopped } else { WaitFailed::DeviceLost };
+    fail_wait(p, retired, (reason, None))
+}
+
+fn fail_wait(mut p: std::sync::MutexGuard<'static, Paging>, retired: &mut Vec<ID3D12Resource>, fault: WaitFault) -> ! {
+    PENDING.store(u64::MAX, Ordering::Release);
+    p.quarantined.append(retired);
+    let (reason, registration) = fault;
+    if let Some(registration) = registration {
+        // Registration has no cancellation primitive here. The driver may
+        // still signal it after the CPU deadline. Never close or recycle it.
+        p.quarantined_waits.push(registration);
+    }
+    drop(p);
+    crate::host::fail(format_args!("texture residency paging stopped: {reason:?}"))
 }
 
 /// A resource created with CREATE_NOT_RESIDENT must be enqueued before
@@ -85,25 +182,42 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. The caller has yet to publish the texture.
-    let free = paging().free.pop();
+    let free = {
+        let mut p = paging();
+        if PENDING.load(Ordering::Relaxed) == u64::MAX {
+            fatal(p, &mut Vec::new());
+        }
+        p.free.pop()
+    };
     let mut f = match free {
         Some(f) => f,
         // SAFETY: a plain creation.
         None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
             Ok(fence) => PagingFence { fence, value: 0 },
-            Err(_) => {
+            Err(e) => {
+                if lost_error(&e) { fatal(paging(), &mut Vec::new()); }
                 ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         },
     };
-    let value = f.value + 1;
+    let Some(value) = f.value.checked_add(1).filter(|&v| v != u64::MAX) else {
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
     // SAFETY: a live pageable of the device and a fence of ours, used by
     // this enqueue alone; the paging queue signals `value` once it is resident.
     let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
     let mut p = paging();
+    if PENDING.load(Ordering::Relaxed) == u64::MAX || asked.as_ref().is_err_and(lost_error) {
+        // The call was made without PAGING and may have acquired the resource
+        // while another thread latched device loss.
+        p.pending.push(Pending { resource: resource.clone(), fence: f.fence, value, waited: Vec::new(), cpu_waits: Arc::new(()) });
+        fatal(p, &mut Vec::new());
+    }
     if let Err(e) = asked {
         p.free.push(f);
+        drop(p);
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -117,6 +231,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         fence: f.fence,
         value,
         waited: Vec::new(),
+        cpu_waits: Arc::new(()),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -125,22 +240,23 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
-    let mut i = 0;
-    while i < p.pending.len() {
-        // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
-            let done = p.pending.swap_remove(i);
-            retired.push(done.resource);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
-        } else {
-            i += 1;
+fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) -> Result<(), PagingLost> {
+    if PENDING.load(Ordering::Relaxed) == u64::MAX { return Err(PagingLost); }
+    let mut done = Vec::new();
+    for (i, e) in p.pending.iter().enumerate() {
+        // SAFETY: plain fence query.
+        if can_retire(unsafe { e.fence.GetCompletedValue() }, e.value, &e.cpu_waits)? {
+            done.push(i);
         }
     }
+    // No mutation until every sample has excluded the removal sentinel.
+    for i in done.into_iter().rev() {
+        let done = p.pending.swap_remove(i);
+        retired.push(done.resource);
+        p.free.push(PagingFence { fence: done.fence, value: done.value });
+    }
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+    Ok(())
 }
 
 /// Submit a host command list batch behind pending texture paging work.
@@ -161,7 +277,8 @@ fn gate(queue: &ID3D12CommandQueue) {
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
-    prune(&mut p, &mut retired);
+    if prune(&mut p, &mut retired).is_err() { fatal(p, &mut retired); }
+    let mut warning = None;
     let mut fallback = Vec::new();
     for e in &mut p.pending {
         if e.waited.contains(&key) {
@@ -175,18 +292,29 @@ fn gate(queue: &ID3D12CommandQueue) {
             }
             Err(err) => {
                 // Never submit a reference to memory that is still being paged in.
-                fallback.push((e.fence.clone(), e.value));
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
-                }
+                if lost_error(&err) { fatal(p, &mut retired); }
+                fallback.push(e.pin_cpu_wait());
+                if warning.is_none() { warning = Some(err); }
             }
         }
     }
     drop(p);
-    for (fence, value) in fallback {
-        wait_for(&fence, value);
+    if let Some(err) = warning {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+        }
     }
+    if !fallback.is_empty() {
+        // Bound the entire fallback batch, even when many queue waits failed.
+        let started = Instant::now();
+        for wait in &fallback {
+            if let Err(error) = wait_for(wait, started) { fail_wait(paging(), &mut retired, error); }
+        }
+    }
+    // Release the CPU pin only outside PAGING. On a terminal failure the
+    // associated pending entry stays owned by the sticky quarantine.
+    if PENDING.load(Ordering::Acquire) == u64::MAX { fatal(paging(), &mut retired); }
 }
 
 /// Before a view of `resource` is written where a list already sent may
@@ -200,31 +328,61 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     let key = resource.as_raw() as usize;
     let wait = {
         let mut p = paging();
-        prune(&mut p, &mut retired);
+        if prune(&mut p, &mut retired).is_err() { fatal(p, &mut retired); }
         p.pending
             .iter()
             .find(|e| e.resource.as_raw() as usize == key)
-            .map(|e| (e.fence.clone(), e.value))
+            .map(Pending::pin_cpu_wait)
     };
-    if let Some((fence, value)) = wait {
+    if let Some(wait) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
-        wait_for(&fence, value);
+        if let Err(error) = wait_for(&wait, Instant::now()) { fail_wait(paging(), &mut retired, error); }
     }
+    if PENDING.load(Ordering::Acquire) == u64::MAX { fatal(paging(), &mut retired); }
 }
 
-fn wait_for(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a null event waits synchronously. On failure, poll until
-    // completion or device removal (GetCompletedValue returns u64::MAX).
-    unsafe {
-        if fence
-            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-            .is_err()
-        {
-            while fence.GetCompletedValue() < value {
-                std::thread::yield_now();
-            }
+fn sample_wait(wait: &CpuWait) -> Result<bool, WaitFailed> {
+    if PENDING.load(Ordering::Acquire) == u64::MAX {
+        return Err(WaitFailed::PagingStopped);
+    }
+    // SAFETY: a plain query.
+    reached(unsafe { wait.fence.GetCompletedValue() }, wait.value).map_err(|_| WaitFailed::DeviceLost)
+}
+
+fn wait_for(wait: &CpuWait, started: Instant) -> Result<(), WaitFault> {
+    if sample_wait(wait).map_err(|e| (e, None))? { return Ok(()); }
+    if started.elapsed() >= PAGING_LIMIT { return Err((WaitFailed::Timeout, None)); }
+    // SAFETY: unnamed, initially unsignalled, private auto-reset event.
+    let raw = unsafe { CreateEventW(None, false, false, None) }.map_err(|_| (WaitFailed::EventCreation, None))?;
+    // SAFETY: CreateEventW returned a new live handle, owned uniquely here.
+    let event = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    let registration = WaitRegistration { event, _fence: wait.fence.clone() };
+    let handle = HANDLE(registration.event.as_raw_handle());
+    // SAFETY: this live private event and fence are retained on any
+    // unsuccessful path after the registration call was attempted.
+    if let Err(e) = unsafe { wait.fence.SetEventOnCompletion(wait.value, handle) } {
+        let reason = if lost_error(&e) { WaitFailed::DeviceLost } else { WaitFailed::Registration };
+        return Err((reason, Some(registration)));
+    }
+    // SAFETY: the event is live; PAGING was released by both callers.
+    let status = unsafe { WaitForSingleObject(handle, remaining_paging_ms(started.elapsed())) };
+    // Timeout stays a failure even if the fence crosses the value in the
+    // next instant: the one-shot event was not authoritatively consumed.
+    let outcome = if status == WAIT_TIMEOUT {
+        Err(WaitFailed::Timeout)
+    } else if status != WAIT_OBJECT_0 {
+        Err(WaitFailed::EventWait)
+    } else {
+        match sample_wait(wait) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(WaitFailed::IncompleteWake),
+            Err(reason) => Err(reason),
         }
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(reason) => Err((reason, Some(registration))),
     }
 }
 

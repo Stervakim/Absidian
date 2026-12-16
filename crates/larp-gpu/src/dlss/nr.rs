@@ -807,6 +807,9 @@ impl State {
     /// (`Host::run_own_over_picture`), and signals our fence behind it.
     /// False if there was no list or it did not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(next) = crate::host::next_order_fence_value(self.sent) else {
+            crate::host::fail(format_args!("DLSS neural rendering: submission fence values exhausted"));
+        };
         let finished = self.reap();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
@@ -859,13 +862,13 @@ impl State {
         }
         // The queue may have accepted the list before signalling failed:
         // what it names cannot be let go without the fence.
-        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
+        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, next) {
             crate::host::fail(format_args!(
                 "DLSS neural rendering: a submitted list could not be tracked ({error})"
             ));
         }
-        self.sent += 1;
-        own.sent = self.sent;
+        self.sent = next;
+        own.sent = next;
         true
     }
 }

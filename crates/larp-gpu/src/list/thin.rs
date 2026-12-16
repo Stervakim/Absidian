@@ -1138,19 +1138,35 @@ fn wake_workers(wake_count: usize) {
     }
 }
 
-/// Optional per-submission wall times. Worker activity can overlap every
-/// interval. This cannot by itself attribute time to the GPU or driver.
-fn trace_us() -> u64 {
-    static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| {
-        std::env::var("LARP_THIN_TRACE_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1_000)
-    })
+/// A slow submission normally needs only caller-side wall times. Recording
+/// traces allocate per list and sample workers, so require a positive override.
+/// Worker activity can overlap every interval, including time inside the driver.
+#[derive(Clone, Copy)]
+struct SubmissionTiming {
+    threshold_us: u64,
+    detailed: bool,
 }
 
+impl SubmissionTiming {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return Self { threshold_us: 50_000, detailed: false };
+        };
+        let ms = raw.trim().parse::<u64>().unwrap_or(0);
+        Self { threshold_us: ms.saturating_mul(1_000), detailed: ms != 0 }
+    }
+
+    fn slow(self, total_us: u64) -> bool {
+        self.threshold_us != 0 && total_us >= self.threshold_us
+    }
+}
+
+fn submission_timing() -> SubmissionTiming {
+    static TIMING: OnceLock<SubmissionTiming> = OnceLock::new();
+    *TIMING.get_or_init(|| {
+        SubmissionTiming::parse(std::env::var("LARP_THIN_TRACE_MS").ok().as_deref())
+    })
+}
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
 /// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
@@ -1277,7 +1293,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::new(Inner {
-                trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
+                trace: submission_timing().detailed.then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
@@ -1850,7 +1866,8 @@ fn promote_pending(
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
-    let threshold = trace_us();
+    let timing = submission_timing();
+    let measure = timing.threshold_us != 0;
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
@@ -1898,7 +1915,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    let closed_us = if measure { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {
         // Immediately elevate any worker already translating an in-flight
@@ -1909,7 +1926,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = measure.then(std::time::Instant::now);
             rec.run_guarded();
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
@@ -1962,7 +1979,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = measure.then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
@@ -1975,7 +1992,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
+    let last_done = if timing.detailed && timing.slow(thin_t0.elapsed().as_micros() as u64) {
         trace::last_done(&slots, thin_t0)
     } else {
         None
@@ -2000,11 +2017,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if threshold != 0 && total_us >= threshold {
+    if timing.slow(total_us) {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+            frame = crate::frame::current(),
+            detailed = timing.detailed,
             "deferred lists: submission time on the calling thread"
         );
         if let Some(t) = last_done {
@@ -3052,6 +3071,29 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
+
+    #[test]
+    fn default_slow_submission_summary_does_not_trace_recordings() {
+        let timing = SubmissionTiming::parse(None);
+        assert!(!timing.detailed);
+        assert!(!timing.slow(49_999));
+        assert!(timing.slow(50_000));
+    }
+
+    #[test]
+    fn explicit_submission_trace_keeps_opt_out_and_custom_thresholds() {
+        for raw in ["0", " 0 ", "", "invalid", "-1"] {
+            let timing = SubmissionTiming::parse(Some(raw));
+            assert!(!timing.detailed);
+            assert!(!timing.slow(u64::MAX));
+        }
+        let timing = SubmissionTiming::parse(Some(" 30 "));
+        assert!(timing.detailed);
+        assert!(!timing.slow(29_999));
+        assert!(timing.slow(30_000));
+        let huge = SubmissionTiming::parse(Some("18446744073709551615"));
+        assert_eq!(huge.threshold_us, u64::MAX);
+    }
 
     #[test]
     fn normal_unthrottled_changes_only_priority() {

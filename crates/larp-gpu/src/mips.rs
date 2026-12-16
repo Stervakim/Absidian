@@ -244,6 +244,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+#[cfg(any(test, feature = "v8-texture-route-seam"))]
+#[path = "mip_cpu_route.rs"]
+mod mip_cpu_route;
+#[path = "mip_loaded_route.rs"]
+mod mip_loaded_route;
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -2063,7 +2069,12 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        #[cfg(feature = "v8-texture-route-seam")]
+        let filled = mip_cpu_route::OriginalSlice::new(&r, bytes, &detile_parts)
+            .fill(data, mip_cpu_route::Disabled, crate::texture::detile_into);
+        #[cfg(not(feature = "v8-texture-route-seam"))]
+        let filled = crate::texture::detile_into(&r, bytes, data, &detile_parts);
+        if !filled {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -3258,17 +3269,29 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
 }
 
 fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
+    // Drop discarded uploads and retired readbacks after releasing the registry lock.
+    let mut pending = Some(mip_loaded_route::OriginalPublication::new(&job.hosted, &job.landing, upload, readback));
+    let mut retired = (None, None);
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(loading) = r.loaded.as_mut()
-            // Only the job that owns this landing may publish, even if a
-            // released handle's generation has wrapped while it was queued.
-            && loading.landing.as_ref().is_some_and(|landing| Arc::ptr_eq(landing, &job.landing))
-        {
-            loading.readback = readback;
-            loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]));
+        let Ok(r) = record(m, handle) else { return };
+        let Some(loading) = r.loaded.as_mut() else { return };
+        let Some(landing) = loading.landing.as_ref() else { return };
+        let hosted = r.shown.as_ref().map(|(_, _, hosted)| hosted);
+        let Some(original) = pending.as_ref() else { return };
+        // A wrapped generation can refer to a new landing with the same handle.
+        if !original.owns_landing(landing) {
+            return;
         }
+        if !original.owns_hosted(hosted) {
+            if matches!(loading.readback, Readback::Unavailable) {
+                retired.0 = loading.landing.take();
+            }
+            return;
+        }
+        let Some((upload, readback)) = pending.take().and_then(|p| p.take(hosted, landing)) else { return };
+        let previous = std::mem::replace(&mut loading.readback, readback);
+        retired = (loading.landing.take(), Some(previous));
+        queue(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]));
     });
 }
 
@@ -3564,7 +3587,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         Card(Arc<Hosted>, Plan),
         Wait(Arc<Landing>),
     }
-    let look = || with_mips(|m| {
+    let look = |waited: Option<&Arc<Landing>>| with_mips(|m| {
         let r = record(m, handle).map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {level})")))?;
         let texinfo = r.range.texinfo;
         let Some(l) = r.loaded.as_ref() else {
@@ -3579,6 +3602,9 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
             return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")));
         };
         if let Some(landing) = &l.landing {
+            if mip_loaded_route::already_waited(waited, landing) {
+                return Err(unread(NOT_READ, detail, || format!("loaded handle {handle:#x}: finished landing did not publish")));
+            }
             return Ok(Got::Wait(landing.clone()));
         }
         let Some(plan) = plan(&shape, &hosted, level) else {
@@ -3611,13 +3637,15 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
             })),
         }
     });
+    let mut waited = None;
     let (hosted, plan) = loop {
-        match look()? {
+        match look(waited.as_ref())? {
             Got::Image(image) => return Ok(image),
             Got::Card(hosted, plan) => break (hosted, plan),
             Got::Wait(landing) => {
                 let began = std::time::Instant::now();
                 landing.wait();
+                waited = Some(landing);
                 add(LANDING_US, began.elapsed().as_micros() as u64);
             }
         }

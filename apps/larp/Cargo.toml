@@ -31,6 +31,8 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+# Private baseline: disable application-initiated NVIDIA profile changes.
+abcent-private-playtest = ["larp-gpu/abcent-private-playtest"]
 replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

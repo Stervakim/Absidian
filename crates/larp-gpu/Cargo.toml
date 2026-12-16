@@ -36,10 +36,14 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [features]
+# Private baseline: disable application-initiated NVIDIA profile changes.
+abcent-private-playtest = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # Opt-in recording and standalone execution of supported compute workloads.
 replay = []
+# Source-only CPU upload seam. No runtime NTC candidate is available.
+v8-texture-route-seam = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
 
