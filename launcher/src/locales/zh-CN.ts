@@ -1,5 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Texture Cache v2 (experimental)": "纹理缓存 v2（实验性）",
+  "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "将处理后的 BCn 纹理保存在磁盘上，以便无损复用。无论是否启用 NTC 均可使用。",
   "Neural texture compression (NTC, experimental)": "神经网络纹理压缩（NTC，实验性）",
   "Collect textures": "收集纹理",
   "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "收集模式会保存原始纹理，供之后压缩。开启后，游戏会在加载时解码预先生成的 NTC 文件。如果文件缺失或解码失败，则使用原始 BCn 纹理。画质可能下降。",

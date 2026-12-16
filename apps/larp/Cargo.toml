@@ -31,6 +31,7 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+v8-texture-cache-v2-bcn = ["larp-gpu/v8-texture-cache-v2-bcn"]
 ntc-onload = ["larp-gpu/ntc-onload", "abcent-private-playtest"]
 ntc-local-fixture = ["v8-ntc-stable620-engineering", "larp-gpu/ntc-local-fixture"]
 # Private baseline: disable application-initiated NVIDIA profile changes.

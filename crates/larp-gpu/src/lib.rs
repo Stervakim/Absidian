@@ -43,6 +43,8 @@ mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
+#[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+mod mip_cache_v2;
 pub mod mips;
 #[cfg(feature = "ntc-onload")]
 pub mod ntc;

@@ -372,23 +372,54 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
   await setLanguage('en', null)
 })
 
+function textureControls(launch) {
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
+    'handleLaunchInput', 'setLaunchOptionValue']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch }
+  const state = {
+    config, boot: { defaultLaunch: {} }, launchFields, dualsenseFields, hdrSliderFields, renderSwitch,
+    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
+    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    saveConfig: async () => {},
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  return state
+}
+
+test('Texture Cache v2 toggles independently of NTC on supported launchers', async () => {
+  const key = 'textureCacheV2'
+  const field = launchFields.find(f => f.key === key)
+  assert.equal(advancedEngineFields.filter(id => id === key).length, 1)
+  assert.equal(field.control, 'toggle')
+  const state = textureControls({ ntcMode: 'on', [key]: false })
+  state.boot.defaultLaunch = { ntcMode: 'off' }
+  assert.equal(state.renderLaunchFieldRow(field), '')
+  state.boot.defaultLaunch[key] = false
+  for (const code of ['ru', 'en']) {
+    await setLanguage(code, null)
+    for (const checked of [true, false]) {
+      const input = Object.assign(new state.HTMLInputElement(), { type: 'checkbox', checked, reportValidity: () => true })
+      state.handleLaunchInput(input, key)
+      assert.equal(state.config.launch.ntcMode, 'on')
+      assert.equal(state.config.launch[key], checked)
+      assert.equal(state.isLaunchModified(key), checked)
+      const row = state.renderLaunchFieldRow(field)
+      assert.ok(row.includes(renderSwitch('option', key, field.label, checked)))
+      assert.match(row, code === 'ru' ? /Кэш текстур v2/ : /Texture Cache v2/)
+      assert.match(row, code === 'ru' ? /без потери качества.*NTC/ : /without changing their quality.*NTC/)
+    }
+  }
+})
+
 test('NTC choices round trip in Advanced only when the launcher supplies this option', async () => {
   const key = 'ntcMode'
   const field = launchFields.find(f => f.key === key)
   assert.equal(advancedEngineFields.filter(id => id === key).length, 1)
   assert.equal(field.control, 'select')
   assert.deepEqual(field.choices.map(([id]) => id), ['off', 'collect', 'on'])
-  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
-    'handleLaunchInput', 'setLaunchOptionValue']
-  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
-  const config = { launch: { [key]: 'off' } }
-  const state = {
-    config, boot: { defaultLaunch: {} }, launchFields, dualsenseFields, hdrSliderFields,
-    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
-    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
-    saveConfig: async () => {},
-  }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const state = textureControls({ [key]: 'off' })
+  const { config } = state
   assert.equal(state.renderLaunchFieldRow(field), '')
   state.boot.defaultLaunch = { ...config.launch }
   for (const code of ['ru', 'en']) {

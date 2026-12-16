@@ -1,4 +1,6 @@
 export default {
+  "Texture Cache v2 (experimental)": "Pamięć podręczna tekstur v2 (eksperymentalna)",
+  "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Zapisuje przetworzone tekstury BCn na dysku do ponownego użycia bez utraty jakości. Działa zarówno z włączonym, jak i wyłączonym NTC.",
   "Neural texture compression (NTC, experimental)": "Neuronowa kompresja tekstur (NTC, eksperymentalna)",
   "Collect textures": "Zbieraj tekstury",
   "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "Zbieranie zapisuje oryginalne tekstury do późniejszej kompresji. Po włączeniu funkcji gra dekoduje przygotowane pliki NTC podczas ładowania. W razie braku pliku lub błędu dekodowania gra używa oryginalnej tekstury BCn. Jakość może się pogorszyć.",

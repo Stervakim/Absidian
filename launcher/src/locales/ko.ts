@@ -1,6 +1,8 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Texture Cache v2 (experimental)": "텍스처 캐시 v2 (실험적 기능)",
+  "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "처리된 BCn 텍스처를 디스크에 저장해 품질 저하 없이 다시 사용합니다. NTC를 꺼도 작동합니다.",
   "Neural texture compression (NTC, experimental)": "신경망 텍스처 압축(NTC, 실험적 기능)",
   "Collect textures": "텍스처 수집",
   "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "수집 모드에서는 나중에 압축할 원본 텍스처를 저장합니다. 켜면 로딩 중에 준비된 NTC 파일을 디코딩합니다. 파일이 없거나 디코딩에 실패하면 원본 BCn 텍스처를 사용합니다. 화질이 저하될 수 있습니다.",

@@ -1,0 +1,272 @@
+//! CPU-owned originals only. Existing renderer keeps the upload/fence lifetime.
+use super::{Stop, Store, Used, Writer, qualify, render_with, spawn_writer};
+use crate::texture::Part;
+use larp_formats::texture::Layout;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+struct Live {
+    store: Arc<Store>,
+    writer: Writer,
+    recipe: [u8; 32],
+}
+static LIVE: OnceLock<Result<Live, Stop>> = OnceLock::new();
+static HITS: AtomicU64 = AtomicU64::new(0);
+static WRITES: AtomicU64 = AtomicU64::new(0);
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+static REFUSED_REASONS: AtomicU64 = AtomicU64::new(0);
+
+static COLLISIONS: AtomicU64 = AtomicU64::new(0);
+static CORRUPT: AtomicU64 = AtomicU64::new(0);
+static BYPASSED: AtomicU64 = AtomicU64::new(0);
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static LAST_REPORT: AtomicU64 = AtomicU64::new(0);
+static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static HIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn enabled() -> bool {
+    matches!(LIVE.get(), Some(Ok(_)))
+}
+
+pub(crate) fn report() {
+    if !enabled() {
+        return;
+    }
+    let requests = REQUESTS.load(Relaxed);
+    let writes = WRITES.load(Relaxed);
+    let failed = WRITE_FAILURES.load(Relaxed);
+    let progress = requests.wrapping_add(writes).wrapping_add(failed);
+    if LAST_REPORT.swap(progress, Relaxed) == progress {
+        return;
+    }
+    tracing::info!(target:"abcent::texture_cache_v2", requests, hits = HITS.load(Relaxed),
+        queued = QUEUED.load(Relaxed), writes, write_failures = failed,
+        bypassed = BYPASSED.load(Relaxed), hit_bytes = HIT_BYTES.load(Relaxed),
+        occupied = COLLISIONS.load(Relaxed), corrupt = CORRUPT.load(Relaxed),
+        hit_us = HIT_US.load(Relaxed), "Texture cache v2: cumulative CPU detile statistics");
+}
+
+fn report_first(counter: &AtomicU64, event: &'static str) {
+    if counter.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(target:"abcent::texture_cache_v2",event,"Texture cache v2: original BCn upload rows");
+    }
+}
+fn refuse(publisher: bool, why: Stop) {
+    (if publisher {
+        &WRITE_FAILURES
+    } else {
+        &BYPASSED
+    })
+    .fetch_add(1, Relaxed);
+    if why == Stop::Occupied {
+        COLLISIONS.fetch_add(1, Relaxed);
+    }
+    if why == Stop::Corrupt {
+        CORRUPT.fetch_add(1, Relaxed);
+    }
+    let bit = 1u64 << ((if publisher { 16 } else { 0 }) + (why as u32));
+    if REFUSED_REASONS.fetch_or(bit, Relaxed) & bit == 0 {
+        let reason = why.code();
+        let event = if publisher {
+            "write-refused"
+        } else {
+            "cache-bypassed"
+        };
+        tracing::info!(target:"abcent::texture_cache_v2",event,reason,"Texture cache v2: original BCn upload rows");
+    }
+}
+
+pub(crate) fn prepare(title: [u8; 32]) -> &'static str {
+    if title == [0; 32] {
+        return "unsupported-title";
+    }
+    match LIVE.get_or_init(|| {
+        let mut h = blake3::Hasher::new_derive_key("Absidian CAV2 original BCn detile recipe 1");
+        h.update(&title);
+        h.update(blake3::hash(include_bytes!("../../../larp-formats/src/texture.rs")).as_bytes());
+        h.update(blake3::hash(include_bytes!("../texture.rs")).as_bytes());
+        let store = Arc::new(super::local_cache()?);
+        let (writer, worker) = spawn_writer(Arc::clone(&store), |r| match r {
+            Ok(()) => report_first(&WRITES, "written"),
+            Err(why) => refuse(true, why),
+        })?;
+        // Process-owned disposable cache; it never keeps the game's upload leases alive.
+        drop(worker);
+        Ok(Live {
+            store,
+            writer,
+            recipe: *h.finalize().as_bytes(),
+        })
+    }) {
+        Ok(_) => "ready",
+        Err(Stop::Busy) => "locked",
+        Err(Stop::Unsafe) => "unsafe-root",
+        Err(Stop::Pressure) => "disk-pressure",
+        Err(_) => "open-failed",
+    }
+}
+
+struct Rows {
+    start: usize,
+    pitch: usize,
+    count: usize,
+    active: usize,
+}
+
+fn layout_rows(layout: &Layout, format: u32, parts: &[Part], extent: usize) -> Option<Vec<Rows>> {
+    if parts.len() != layout.mips.len() || parts.len() > 16 {
+        return None;
+    }
+    let mut previous_end = 0;
+    let mut rows_out = Vec::with_capacity(parts.len());
+    for (i, (part, m)) in parts.iter().zip(&layout.mips).enumerate() {
+        let f = &part.footprint.Footprint;
+        let active = (m.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+        let pitch = f.RowPitch as usize;
+        let start = usize::try_from(part.footprint.Offset).ok()?;
+        let rows = part.rows as usize;
+        if part.slice != 0
+            || part.mip as usize != i
+            || part.rows != m.height
+            || f.Depth != 1
+            || f.Format.0 != format as i32
+            || f.Width.div_ceil(4) != m.width
+            || f.Height.div_ceil(4) != m.height
+            || active == 0
+            || active > pitch
+            || rows == 0
+            || start < previous_end
+        {
+            return None;
+        }
+        let end = start
+            .checked_add((rows - 1).checked_mul(pitch)?)?
+            .checked_add(active)?;
+        if end > extent {
+            return None;
+        }
+        rows_out.push(Rows {
+            start,
+            pitch,
+            count: rows,
+            active,
+        });
+        previous_end = end;
+    }
+    Some(rows_out)
+}
+
+/// Never runs on the title thread. Only validated active pixels are gathered
+/// or restored; the writer's padded footprint and state are never serialized.
+///
+/// Safety: data names the exclusive upload extent through this call; on a
+/// successful original return, each passed part's active BC rows are initialized.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn fill(
+    layout: &Layout,
+    input: &[u8],
+    format: u32,
+    parts: &[Part],
+    data: *mut u8,
+    extent: usize,
+    original: impl FnOnce() -> bool,
+) -> bool {
+    let Some(Ok(live)) = LIVE.get() else {
+        return original();
+    };
+    // SAFETY: pass the same exclusive ranges and single-use initializer.
+    unsafe { fill_with(live, layout, input, format, parts, data, extent, original) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_with(
+    live: &Live,
+    layout: &Layout,
+    input: &[u8],
+    format: u32,
+    parts: &[Part],
+    data: *mut u8,
+    extent: usize,
+    original: impl FnOnce() -> bool,
+) -> bool {
+    if data.is_null() {
+        return original();
+    }
+    let start = std::time::Instant::now();
+    let Some(plan) = qualify(layout, input, format, live.recipe) else {
+        return original();
+    };
+    let Some(rows) = layout_rows(layout, format, parts, extent) else {
+        return original();
+    };
+    let len = plan.len;
+    if rows.iter().try_fold(0usize, |sum, r| {
+        sum.checked_add(r.active.checked_mul(r.count)?)
+    }) != Some(len)
+    {
+        return original();
+    }
+    REQUESTS.fetch_add(1, Relaxed);
+    let (ok, use_) = render_with(
+        Some(&live.store),
+        || Some(plan),
+        |bytes| {
+            if bytes.len() != len {
+                return false;
+            }
+            let mut src = 0;
+            for r in &rows {
+                for y in 0..r.count {
+                    // SAFETY: bounded checked disjoint GPU upload ranges; borrowed
+                    // cache payload is ordinary separate owned heap memory.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr().add(src),
+                            data.add(r.start + y * r.pitch),
+                            r.active,
+                        )
+                    }
+                    src += r.active;
+                }
+            }
+            true
+        },
+        original,
+        || {
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).ok()?;
+            for r in &rows {
+                for y in 0..r.count {
+                    // SAFETY: reached only after original initialized each
+                    // checked active row. Do not construct a slice over padding.
+                    unsafe {
+                        out.extend_from_slice(std::slice::from_raw_parts(
+                            data.add(r.start + y * r.pitch),
+                            r.active,
+                        ));
+                    }
+                }
+            }
+            Some(out)
+        },
+        |_, plan, out| live.writer.try_submit(plan, out),
+    );
+    match use_ {
+        Used::Original => {}
+        Used::Hit => {
+            HIT_BYTES.fetch_add(len as u64, Relaxed);
+            HIT_US.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+            report_first(&HITS, "hit-used");
+        }
+        Used::Queued => report_first(&QUEUED, "write-queued"),
+        Used::Rejected(why) => refuse(false, why),
+    }
+    ok
+}
+
+#[cfg(test)]
+#[path = "upload_tests.rs"]
+mod upload_tests;

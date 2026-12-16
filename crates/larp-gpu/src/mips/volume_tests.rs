@@ -98,6 +98,7 @@ fn refuse_partial(c: &mut Change) {
         DETILED_BYTES,
         false,
         false,
+        false,
     );
     assert!(d.misplaced && d.done.is_empty() && d.upload.is_none() && d.gpu.is_empty());
     c.done.extend(d.done);

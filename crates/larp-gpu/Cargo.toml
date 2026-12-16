@@ -37,6 +37,13 @@ cc = "1"
 blake3.workspace = true
 
 [features]
+v8-texture-cache-v2-bcn = [
+    "windows-sys/Wdk_Foundation", "windows-sys/Wdk_Storage_FileSystem",
+    "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO",
+    "windows-sys/Win32_System_WindowsProgramming", "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_UI_Shell", "windows-sys/Win32_Security_Authorization",
+    "windows-sys/Win32_System_SystemServices",
+]
 ntc-onload = ["v8-texture-route-seam"]
 ntc-local-fixture = ["v8-ntc-stable620-engineering"]
 # Private baseline: disable application-initiated NVIDIA profile changes.

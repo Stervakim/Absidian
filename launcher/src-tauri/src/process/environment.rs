@@ -161,6 +161,15 @@ pub(super) fn build(
     }
     let mut child = ctx.child(config, root, kind);
     #[cfg(windows)]
+    {
+        const CACHE_REQUEST: &str = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
+        if kind == Kind::Play && config.launch.texture_cache_v2 {
+            child.env(CACHE_REQUEST, "1");
+        } else {
+            child.env_remove(CACHE_REQUEST);
+        }
+    }
+    #[cfg(windows)]
     if kind == Kind::Play {
         child.env("ABSIDIAN_NTC", &config.launch.ntc_mode);
     } else {

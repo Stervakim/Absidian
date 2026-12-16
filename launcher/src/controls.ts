@@ -237,6 +237,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['off', 'Off'], ['collect', 'Collect textures'], ['on', 'On']],
   },
   {
+    key: 'textureCacheV2',
+    label: 'Texture Cache v2 (experimental)',
+    description: 'Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.',
+    control: 'toggle',
+  },
+  {
     key: 'prepareMode',
     label: 'Shader preparation',
     description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
@@ -542,6 +548,7 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'ntcMode',
+  'textureCacheV2',
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',

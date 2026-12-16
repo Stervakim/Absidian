@@ -49,6 +49,18 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
+    #[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+    if execute {
+        let request = std::env::var_os("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1");
+        let reason = match request.as_deref() {
+            None => "disabled",
+            Some(v) if v != "1" => "invalid-request",
+            Some(_) if larp_game::identify(&hash).is_none() => "unsupported-title",
+            Some(_) => larp_gpu::mips::prepare_bcn_cache_v2(*prepared.original_hash.as_bytes()),
+        };
+        tracing::info!(target: "abcent::texture_cache_v2", ready = reason == "ready", reason, "Texture cache v2");
+    }
+
     // Patch only the loader's private copy. The original hash selects the
     // supported image, and both ends of the table must be file-backed.
     if hash.as_str() == gi_ultra::BUILD {

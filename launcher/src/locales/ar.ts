@@ -1,4 +1,6 @@
 export default {
+  "Texture Cache v2 (experimental)": "ذاكرة التخزين المؤقت للأنسجة v2 (تجريبي)",
+  "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "يحفظ أنسجة BCn المعالجة على القرص لإعادة استخدامها دون تغيير جودتها. يعمل مع NTC أو بدونه.",
   "Neural texture compression (NTC, experimental)": "ضغط الأنسجة العصبي (NTC، تجريبي)",
   "Collect textures": "جمع الأنسجة",
   "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "يحفظ وضع الجمع الأنسجة الأصلية لضغطها لاحقًا. عند التفعيل، تفك اللعبة ترميز ملفات NTC المُعدّة مسبقًا أثناء التحميل. إذا كان الملف مفقودًا أو تعذّر فك ترميزه، تستخدم اللعبة نسيج BCn الأصلي. قد تنخفض الجودة.",

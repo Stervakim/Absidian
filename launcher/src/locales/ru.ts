@@ -1,5 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Texture Cache v2 (experimental)": "Кэш текстур v2 (экспериментально)",
+  "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Сохраняет обработанные текстуры BCn на диске для повторной загрузки без потери качества. Работает и с NTC, и без него.",
   "Neural texture compression (NTC, experimental)": "Нейросетевое сжатие текстур (NTC, экспериментально)",
   "Collect textures": "Сбор текстур",
   "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "В режиме сбора игра сохраняет исходные текстуры для последующего сжатия. При включении NTC игра декодирует готовые файлы во время загрузки. Если файла нет или его не удалось прочитать, игра использует оригинал BCn. Возможны потери качества.",

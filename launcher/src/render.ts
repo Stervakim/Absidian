@@ -512,7 +512,7 @@ function launchChoiceLabel(label: string): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
-  if (field.key === 'ntcMode' && !('ntcMode' in state.boot.defaultLaunch)) return ''
+  if ((field.key === 'ntcMode' || field.key === 'textureCacheV2') && !(field.key in state.boot.defaultLaunch)) return ''
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)

@@ -128,6 +128,30 @@ fn default_play_command() {
 }
 
 #[test]
+fn original_texture_cache_is_only_requested_for_opted_in_play() {
+    const REQUEST: &str = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    for mode in ["off", "collect", "on"] {
+        config.launch.ntc_mode = mode.into();
+        for enabled in [false, true] {
+            config.launch.texture_cache_v2 = enabled;
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = action(&config, root, kind, false);
+                let mut vars = child.get_envs();
+                let (_, request) = vars.find(|(key, _)| *key == REQUEST).unwrap();
+                let expected = (enabled && kind == Kind::Play).then_some(std::ffi::OsStr::new("1"));
+                assert_eq!(request, expected);
+                if kind == Kind::Play {
+                    assert!(child.get_envs().any(|(k, v)| k == "ABSIDIAN_NTC" && v == Some(std::ffi::OsStr::new(mode))));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -484,6 +508,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
             }
             child.env("larp_hdr", "mixed case");
             child.env("ABSIDIAN_NTC", "collect");
+            child.env("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1", "1");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
@@ -520,6 +545,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
                 expected.insert("ABSIDIAN_NTC".into(), None);
+                expected.insert("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1".into(), None);
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),

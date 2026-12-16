@@ -1,6 +1,8 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Texture Cache v2 (experimental)": "テクスチャキャッシュ v2（試験機能）",
+  "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "処理済みの BCn テクスチャをディスクに保存し、品質を落とさずに再利用します。NTC がオフでも使えます。",
   "Neural texture compression (NTC, experimental)": "ニューラルテクスチャ圧縮（NTC、試験的機能）",
   "Collect textures": "テクスチャを収集",
   "Collect saves original textures for later compression. On decodes prepared NTC files at load time. If a file is missing or decoding fails, the original BCn texture is used. Quality may decrease.": "収集モードでは後で圧縮できるように元のテクスチャを保存します。オンにすると、準備済みの NTC ファイルを読み込み時にデコードします。ファイルがない場合やデコードに失敗した場合は元の BCn テクスチャを使用します。画質が低下することがあります。",

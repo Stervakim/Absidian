@@ -1396,14 +1396,14 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, hosted, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true, false);
             if d.upload.is_some() || !d.gpu.is_empty() {
                 made_ahead(&hosted);
             }
@@ -2049,6 +2049,7 @@ fn detile(
     count: usize,
     hashes: bool,
     gpu: bool,
+    _cache_worker: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -2184,11 +2185,29 @@ fn detile(
             let (mip, _, _, footprint, rows, _, _) = part;
             detile_parts.push(crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows });
         }
-        #[cfg(feature = "v8-texture-route-seam")]
-        let filled = mip_cpu_route::OriginalSlice::new(&r, bytes, &detile_parts)
-            .fill(data, mip_cpu_route::Disabled, crate::texture::detile_into);
-        #[cfg(not(feature = "v8-texture-route-seam"))]
-        let filled = crate::texture::detile_into(&r, bytes, data, &detile_parts);
+        let original = || {
+            #[cfg(feature = "v8-texture-route-seam")]
+            { mip_cpu_route::OriginalSlice::new(&r, bytes, &detile_parts)
+                .fill(data, mip_cpu_route::Disabled, crate::texture::detile_into) }
+            #[cfg(not(feature = "v8-texture-route-seam"))]
+            { crate::texture::detile_into(&r, bytes, data, &detile_parts) }
+        };
+        // Never consult disk on inline fallback or streamed (including NTC) jobs.
+        #[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+        let filled = if _cache_worker && whole && shift == 0 && !gpu && !cpu && !hashes
+            && shape.levels() == (0, 0) && layout.slices == 1
+            && crate::mip_cache_v2::host_fill::enabled()
+            && let Ok(format) = u32::try_from(hosted.desc().Format.0)
+            && let Ok(extent) = usize::try_from(total)
+            && these.iter().all(|p| p.5 == u64::from(layout.mips[p.0 as usize].width)
+                * u64::from(layout.desc.element_bytes))
+        {
+            // SAFETY: this worker owns the entire allocation through fill. The
+            // original initializes each active row on success. Never copy padding.
+            unsafe { crate::mip_cache_v2::host_fill::fill(&r, bytes, format, &detile_parts, data, extent, original) }
+        } else { original() };
+        #[cfg(not(all(windows, feature = "v8-texture-cache-v2-bcn")))]
+        let filled = original();
         if !filled {
             add(NOT_DETILED, 1);
             continue;
@@ -3366,7 +3385,7 @@ fn hand_out_loaded_impl<const PREFLIGHT: bool>(l: &Loaded) -> u64 {
             job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
         } else {
             add(FALLBACK, 1);
-            (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
+            (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes, false);
         }
     } else {
         premise(PLACE, || {
@@ -3421,7 +3440,7 @@ fn hand_out_loaded_impl<const PREFLIGHT: bool>(l: &Loaded) -> u64 {
                 Ok(()) => add(DEFERRED, 1),
                 Err(job) => {
                     add(FALLBACK, 1);
-                    run_loaded_detile::<PREFLIGHT>(handle, job);
+                    run_loaded_detile::<PREFLIGHT>(handle, job, false);
                 }
             }
         }
@@ -3484,7 +3503,7 @@ fn send_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) -> 
     static OBSERVE: OnceLock<Option<Workers<(u64, LoadedDetile)>>> = OnceLock::new();
     let pool = if PREFLIGHT { &OBSERVE } else { &WORKERS };
     let workers = pool.get_or_init(|| {
-        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job)| run_loaded_detile::<PREFLIGHT>(handle, job))
+        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job)| run_loaded_detile::<PREFLIGHT>(handle, job, true))
     });
     match workers {
         Some(workers) => workers.queue.try_push((handle, job)).map_err(|(_, (_, job))| job),
@@ -3492,12 +3511,12 @@ fn send_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) -> 
     }
 }
 
-fn run_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) {
+fn run_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile, cache_worker: bool) {
     #[cfg(feature = "v8-ntc-source-view")]
     let mut accepted = mip_ntc_admission::Input::Stale;
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
-            let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
+            let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0, cache_worker);
             publish_loaded_detile::<PREFLIGHT>(
                 handle, &job.hosted,
                 &job.landing,
@@ -3584,10 +3603,16 @@ fn publish_loaded_detile<const PREFLIGHT: bool>(
     }
 }
 
-fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
+/// Called only for an executing, recognized title with an explicit request.
+#[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+pub fn prepare_bcn_cache_v2(title: [u8; 32]) -> &'static str {
+    crate::mip_cache_v2::host_fill::prepare(title)
+}
+
+fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8], cache_worker: bool) -> (Option<Op>, Readback<Hosted, Unsent>) {
     let layout = shape.layout();
     let mips = layout.desc.mips;
-    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, cache_worker);
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
     if d.misplaced || missing > 0 {
@@ -4392,6 +4417,8 @@ pub(crate) fn remade(n: u64) {
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "ntc-onload")]
     crate::ntc::report();
+    #[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+    crate::mip_cache_v2::host_fill::report();
     #[cfg(feature = "v8-ntc-source-view")]
     if mip_ntc_preflight::enabled() { mip_source_bridge::line(); }
     #[cfg(feature = "v8-ntc-native-custody")]
