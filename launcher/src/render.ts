@@ -522,9 +522,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   if (field.key === 'ntcMode' && val === 'on') {
     if (getLanguage() === 'ru') {
-      desc = 'Для NTC нужны SSD и видеокарта NVIDIA RTX. Перед первой игрой полная подготовка текстур может занять несколько часов. Если NTC недоступен, игра использует исходные текстуры BCn. Качество после сжатия может снизиться.'
+      desc = 'Для NTC нужны SSD и видеокарта NVIDIA RTX. Перед первой игрой полная подготовка текстур может занять несколько часов. При сбое лаунчер попробует заново подготовить текстуры на этом ПК. Если сбой произошёл во время игры, восстановление начнётся после выхода. Если восстановить текстуры не удастся, игра использует исходные BCn. Качество после сжатия может снизиться.'
     } else if (getLanguage() === 'en') {
-      desc = 'NTC requires an SSD and an NVIDIA RTX GPU. Full texture preparation before the first game can take hours. The game uses original BCn textures if NTC is unavailable. Compression may reduce quality.'
+      desc = 'NTC requires an SSD and an NVIDIA RTX GPU. Full texture preparation before the first game can take hours. If NTC fails, the launcher tries to prepare textures again on this PC. For failures during play, repair starts after you exit the game. If repair fails, the game uses the original BCn textures. Compression may reduce quality.'
     }
   }
   if (field.key === 'dsInput' && val === 'native') {

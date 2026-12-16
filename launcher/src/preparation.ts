@@ -8,6 +8,7 @@ function ntcPhase(status: ProcessStatus | undefined): string {
   switch (status.message) {
     case 'NTC: index': return ru ? 'Индексация текстур NTC' : 'Indexing NTC textures'
     case 'NTC: prepare': return ru ? 'Сжатие текстур NTC' : 'Compressing NTC textures'
+    case 'NTC: repair': return ru ? 'Восстановление текстур NTC' : 'Repairing NTC textures'
     case 'NTC: waiting': return ru ? 'Ожидание подготовки NTC' : 'Waiting for NTC preparation'
     case 'NTC: verify': return ru ? 'Проверка текстур NTC' : 'Verifying NTC textures'
     default: return ''

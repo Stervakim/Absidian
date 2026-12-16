@@ -399,7 +399,9 @@ test('NTC choices round trip in Advanced only when the launcher supplies this op
       assert.equal(state.isLaunchModified(key), value !== 'off')
       const row = state.renderLaunchFieldRow(field)
       if (value === 'on') {
-        assert.match(row, code === 'ru' ? /SSD.*RTX.*часов.*BCn/ : /SSD.*RTX.*hours.*BCn/)
+        assert.match(row, code === 'ru'
+          ? /SSD.*RTX.*часов.*заново.*на этом ПК.*после выхода.*BCn/
+          : /SSD.*RTX.*hours.*again on this PC.*after you exit.*BCn/)
       } else {
         assert.ok(row.includes(esc(t(field.description))))
       }

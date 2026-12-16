@@ -9,6 +9,7 @@ fn progress(line: &str) -> Option<(&'static str, u64, u64)> {
         "VERIFY" => "NTC: verify",
         "PREPARE" => "NTC: prepare",
         "WAITING" => "NTC: waiting",
+        "REPAIR" => "NTC: repair",
         _ => return None,
     };
     let done = fields.next()?.parse().ok()?;
@@ -36,14 +37,14 @@ pub(super) fn before_play(
     nvidia: bool,
     first: &mut Command,
     output: &mut Output,
-) -> Result<()> {
+) -> Result<bool> {
     first.env_remove("ABSIDIAN_NTC_INDEXED");
     if !requested(output.status.kind, &config.launch.ntc_mode) {
-        return Ok(());
+        return Ok(false);
     }
     output.message("NTC: verify");
     let result = if nvidia && std::env::var_os("LARP_WARP").is_none_or(|v| v != "1") {
-        prepare(runner, root, &config.paths.game_dir, output)
+        prepare(runner, root, &config.paths.game_dir, output, false)
     } else {
         Err(anyhow::anyhow!("unsupported adapter"))
     };
@@ -62,10 +63,39 @@ pub(super) fn before_play(
         }
     };
     apply(first, ready);
-    Ok(())
+    Ok(ready)
 }
 
-fn prepare(runner: &Runner, root: &Path, game: &Path, output: &mut Output) -> Result<bool> {
+fn pending(root: &Path) -> bool {
+    fs::read_dir(root.join("ntc/repair-pending")).is_ok_and(|mut entries| {
+        entries.any(|item| item.is_ok_and(|e| {
+            let name = e.file_name();
+            name.to_str().and_then(|n| n.strip_suffix(".retry")).is_some_and(|key| {
+                key.len() == 64 && key.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+            }) && e.file_type().is_ok_and(|kind| kind.is_file())
+        }))
+    })
+}
+
+// The game has already exited. Never let a repair failure mask its exit code.
+pub(super) fn after_play(runner: &Runner, config: &Config, root: &Path, output: &mut Output) {
+    if runner.check_cancelled().is_err() || !pending(root) {
+        return;
+    }
+    if config.launch.auto_minimize && let Some(window) = output.app.get_webview_window("main") {
+        let _ = window.unminimize();
+    }
+    output.message("NTC: repair");
+    if let Err(e) = prepare(runner, root, &config.paths.game_dir, output, true) {
+        output.note(format!("NTC repair deferred: {e:#}"));
+    }
+    output.status.done = None;
+    output.status.total = None;
+}
+
+fn prepare(
+    runner: &Runner, root: &Path, game: &Path, output: &mut Output, repair_only: bool,
+) -> Result<bool> {
     let ntc = root.join("ntc");
     let python = ntc.join("runtime/python.exe");
     let script = ntc.join("preplay.py");
@@ -77,6 +107,9 @@ fn prepare(runner: &Runner, root: &Path, game: &Path, output: &mut Output) -> Re
         .args(["-I", "-B", "-u", "-X", "utf8"])
         .arg(&script).arg("--game").arg(game).arg("--cancel").arg(&cancel)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if repair_only {
+        cmd.arg("--repairs-only");
+    }
     runner.check_cancelled()?;
     let mut child = output.installation.spawn(cmd).context("Starting NTC preparation")?;
     let stdout = child.stdout.take().unwrap();
@@ -144,11 +177,25 @@ mod tests {
 
     #[test]
     fn progress_accepts_only_bounded_counts() {
+        assert_eq!(progress("REPAIR 1 4"), Some(("NTC: repair", 1, 4)));
         assert_eq!(progress("INDEX 12 57"), Some(("NTC: index", 12, 57)));
         assert_eq!(progress("WAITING 0 0"), Some(("NTC: waiting", 0, 0)));
         for bad in ["PREPARE 2 1", "VERIFY 1 4 x", "UNKNOWN 0 1", "INDEX 0 999999999"] {
             assert_eq!(progress(bad), None);
         }
+    }
+
+    #[test]
+    fn repair_only_for_real_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pending_dir = tmp.path().join("ntc/repair-pending");
+        fs::create_dir_all(&pending_dir).unwrap();
+        for name in ["unrelated.retry", &format!("{}.retry", "A".repeat(64))] {
+            fs::write(pending_dir.join(name), b"").unwrap();
+        }
+        assert!(!pending(tmp.path()));
+        fs::write(pending_dir.join(format!("{}.retry", "ab".repeat(32))), b"").unwrap();
+        assert!(pending(tmp.path()));
     }
 
     #[test]

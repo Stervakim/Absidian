@@ -12,9 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 
 import bulk
+import ntc_repair as repair
 import pack
 
 ENCODER = "RTXNTC-0.10.1-beta"
@@ -184,11 +184,19 @@ def gpu_supported(cuda, vk):
 
 def probe(root):
     pack.verify_sdk(root)
+
     def run(*args):
         return subprocess.check_output([str(root / "sdk/ntc-cli.exe"), *args], cwd=root,
                                        stderr=subprocess.STDOUT, timeout=25,
                                        creationflags=subprocess.CREATE_NO_WINDOW).decode("utf8", "replace")
-    return gpu_supported(run("--listCudaDevices"), run("--listAdapters", "--vk"))
+    cuda, vk = run("--listCudaDevices"), run("--listAdapters", "--vk")
+    if not gpu_supported(cuda, vk):
+        return False
+    # Use the hardware description and driver build, never a serial number.
+    driver = Path(os.environ["SystemRoot"]) / "System32" / "nvcuda.dll"
+    stat = driver.stat()
+    names = re.sub(r"\d+ MB VRAM", "VRAM", cuda + vk)
+    return pack.blake3(f"{names}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
 
 
 def profiles(root):
@@ -205,9 +213,11 @@ def profiles(root):
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if (isinstance(row, dict) and row.get("status") == "packed"
-                        and row.get("profile", [4000, row.get("bpp", 2.0), 35]) == PROFILE
                         and isinstance(row.get("key"), str)):
-                    accepted.add(row["key"])
+                    if row.get("profile", [4000, row.get("bpp", 2.0), 35]) == PROFILE:
+                        accepted.add(row["key"])
+                    else:
+                        accepted.discard(row["key"])
     return accepted
 
 
@@ -264,10 +274,10 @@ def export(root, game_hash):
     print(f"Reference export: {len(rows)} approved records", flush=True)
 
 
-def cache_identity(root, local, target):
+def cache_identity(root, local, target, context):
     """Reuse a completed pass only for an unchanged index, packs and decision logs."""
     h = pack.blake3()
-    h.update(json.dumps(header("local"), sort_keys=True).encode())
+    h.update(context.encode())
     for key in sorted(local):
         h.update((key + local[key]).encode())
     if target is not None:
@@ -282,14 +292,16 @@ def cache_identity(root, local, target):
                     info = f.stat(follow_symlinks=False)
                     entries.append((f.name, info.st_size, info.st_mtime_ns, info.st_file_attributes))
         h.update(json.dumps(sorted(entries)).encode())
-    for path in (root / READY, root / PORTABLE, root / "bulk/prepare.jsonl", root / "prepare.jsonl"):
+    for path in (root / repair.LEDGER, root / READY, root / PORTABLE, root / "bulk/prepare.jsonl", root / "prepare.jsonl"):
         h.update(digest(path).encode() if path.is_file() else b"-")
     return h.hexdigest().encode()
 
 
-def provision(root, game, check):
-    emit("VERIFY")
-    if not probe(root):
+def provision(root, game, check, repairs_only=False):
+    check()
+    emit("REPAIR" if repairs_only else "VERIFY")
+    device = probe(root)
+    if not device:
         raise ValueError("CUDA and Vulkan device 0 do not support this profile")
     game_hash = digest(game / "game_scarlett_master.exe")
     reference = (root / "reference.flag").is_file()
@@ -307,81 +319,97 @@ def provision(root, game, check):
         (folder / "pack").mkdir(exist_ok=True)
         (root / "pack").mkdir(exist_ok=True)
         receipt = root / "prepared-v1.txt"
-        if (receipt.is_file() and (root / READY).is_file()
-                and receipt.read_bytes() == cache_identity(root, candidates, target)):
+        ready_file = root / READY
+        context = pack.blake3(json.dumps([header(game_hash), device, repair.POLICY],
+                                          sort_keys=True).encode()).hexdigest()
+        pending = repair.pending(root) & candidates.keys()
+        if repairs_only and not pending:
+            return False
+        if (not pending and receipt.is_file() and ready_file.is_file()
+                and receipt.read_bytes() == cache_identity(root, candidates, target, context)):
             check()
             print("NTC verified local cache reused", flush=True)
-            return True
+            return ready_file.stat().st_size != 0
         known = profiles(root)
         journal = folder / "prepare.jsonl"
         rejected = pack.rejections(journal, PROFILE)
-        options = SimpleNamespace(root=folder, sdk_root=root, steps=PROFILE[0],
-                                  bpp=PROFILE[1], min_psnr=PROFILE[2], check=check)
+        states = repair.load(root, context)
         approved = {}
+        selected = candidates
+        if repairs_only:
+            selected = {k: candidates[k] for k in sorted(pending)}
+            if ready_file.is_file():
+                for key in ready_file.read_text("ascii").splitlines():
+                    if key in candidates and key not in pending:
+                        approved[key] = candidates[key]
         skipped = 0
-        total = len(candidates)
-        emit("PREPARE", 0, total)
-        with journal.open("a+b") as log:
-            if log.tell():
-                log.seek(-1, 2)
-                if log.read(1) != b"\n":
-                    log.write(b"\n")
-            for n, (key, stamp) in enumerate(candidates.items(), 1):
+        transient = False
+        total = len(selected)
+        phase = "REPAIR" if repairs_only else "PREPARE"
+        emit(phase, 0, total)
+        processed = []
+        with journal.open("a+b") as log, (root / repair.LEDGER).open("a+b") as ledger:
+            for stream in (log, ledger):
+                if stream.tell():
+                    stream.seek(-1, 2)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
+            for n, (key, stamp) in enumerate(selected.items(), 1):
                 check()
                 if n % 64 == 0:
-                    emit("PREPARE", n - 1, total)
+                    emit(phase, n - 1, total)
                 path = folder / "incoming" / (key + ".bc")
                 try:
                     if digest(path) != stamp:
                         skipped += 1
                         continue
                     surface, data = pack.capture(path)
-                    if key in known and valid_pair(root, key, surface):
-                        approved[key] = stamp
-                        continue
-                    if any((d / (key + suffix)).exists()
-                           for d in (root / "pack", folder / "pack") for suffix in (".ntc", ".meta")):
-                        skipped += 1
-                        continue
                 except (OSError, ValueError):
                     skipped += 1
                     continue
-                source = pack.blake3(data).hexdigest()
-                if rejected.get(key) == source:
+                # A reference candidate that never qualified for the index
+                # isn't a broken client pack. Avoid retraining bulk rejects.
+                if (reference and key not in known and key not in pending and key not in states
+                        and rejected.get(key) == pack.blake3(data).hexdigest()):
                     continue
-                if shutil.disk_usage(folder).free < bulk.MIN_FREE:
-                    raise OSError("less than 8 GiB available")
-                if bulk.playing():
-                    raise ValueError("game opened during preparation")
-                emit("PREPARE", n - 1, total)
                 try:
-                    result = pack._train(key, surface, data, options)
-                except ValueError as exc:
-                    if not bulk.quality_failure(exc):
+                    success, _ = repair.recover(
+                        root, context, check, emit, key, stamp, surface, data, PROFILE,
+                        known, states.get(key), key in pending, log, ledger, n - 1, total)
+                except OSError as exc:
+                    if shutil.disk_usage(folder).free < bulk.MIN_FREE:
                         raise
-                    result = dict(status="rejected", key=key, reason=str(exc))
-                result.update(profile=PROFILE, source=source)
-                log.write((json.dumps(result) + "\n").encode())
-                log.flush()
-                if result["status"] == "packed" and valid_pair(root, key, surface):
+                    transient = True
+                    skipped += 1
+                    print(f"NTC deferred {key}: {str(exc)[:180]}", flush=True)
+                    continue
+                if success:
                     approved[key] = stamp
-                    bulk.promote(root, key)
+                if key in pending:
+                    # The ledger is flushed. A cancelled batch must not mistake
+                    # this request for a second runtime failure on the next Play.
+                    (root / "repair-pending" / (key + ".retry")).unlink(missing_ok=True)
+                    processed.append(key)
         check()
-        emit("PREPARE", total, total)
-        print(f"NTC eligible={total} ready={len(approved)} invalid={skipped} reference={reference}", flush=True)
-        if not approved:
-            return False
-        if reference:
-            atomic(root / PORTABLE, encode(game_hash, approved))
-        atomic(root / READY, "".join(k + "\n" for k in sorted(approved)).encode("ascii"))
-        atomic(receipt, cache_identity(root, candidates, target))
-        return True
+        emit(phase, total, total)
+        print(f"NTC eligible={len(candidates)} ready={len(approved)} invalid={skipped} "
+              f"recovery_requests={len(processed)} reference={reference}", flush=True)
+        if reference and not repairs_only:
+            # Never include machine-only repair profiles in a portable file.
+            portable = {k: approved[k] for k in profiles(root) & approved.keys()}
+            if portable:
+                atomic(root / PORTABLE, encode(game_hash, portable))
+        atomic(ready_file, "".join(k + "\n" for k in sorted(approved)).encode("ascii"))
+        if not repairs_only and not transient:
+            atomic(receipt, cache_identity(root, candidates, target, context))
+        return bool(approved)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--game", type=Path, required=True)
     parser.add_argument("--cancel", type=Path)
+    parser.add_argument("--repairs-only", action="store_true")
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args()
@@ -411,7 +439,7 @@ def main():
                     time.sleep(30)
             export(root, game_hash)
             return 0
-        return 0 if provision(root, args.game, check) else 2
+        return 0 if provision(root, args.game, check, args.repairs_only) else 2
     except Cancelled:
         return 3
     except (ValueError, OSError, subprocess.SubprocessError) as exc:

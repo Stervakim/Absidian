@@ -197,8 +197,11 @@ def _train(key: str, shape: Surface, bc: bytes, args: argparse.Namespace) -> dic
             png = original.convert("RGB")
         png.save(images / "surface.png")
         candidate = work / "surface.ntc"
-        train_s = run(cli, work, ["--loadImages", str(images), "--compress", "--bitsPerPixel", str(args.bpp),
-                                  "--trainingSteps", str(args.steps), "--saveCompressed", str(candidate)], 600, **control)
+        params = ["--loadImages", str(images), "--compress", "--bitsPerPixel", str(args.bpp),
+                  "--trainingSteps", str(args.steps), "--saveCompressed", str(candidate)]
+        if getattr(args, "compatible", False):
+            params += ["--kPixelsPerBatch", "32", "--stableTraining", "--randomSeed", "7"]
+        train_s = run(cli, work, params, 600, **control)
         encoded = read_limited(candidate, NTC_MAX)
         if len(encoded) >= len(bc):
             raise ValueError(f"no size reduction: {len(encoded)} NTC bytes vs {len(bc)} BCn bytes")

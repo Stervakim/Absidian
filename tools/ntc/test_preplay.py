@@ -42,10 +42,11 @@ class IndexTests(unittest.TestCase):
         return pre.provision(self.root, self.game, lambda: None)
 
     def fake_train(self, key, surface, blocks, opts):
-        self.assertEqual([opts.steps, opts.bpp, opts.min_psnr], pre.PROFILE)
+        self.assertEqual([opts.steps, opts.min_psnr], [4000, 35])
+        self.assertEqual(opts.bpp, 1.0 if opts.compatible else 2.0)
         self.assertEqual(opts.sdk_root, self.root)
         out = opts.root / "pack"
-        payload = b"local-gpu-output"
+        payload = b"local-repair" if opts.compatible else b"local-gpu-output"
         digest = pack.blake3(payload).hexdigest()
         (out / (key + ".ntc")).write_bytes(payload)
         (out / (key + ".meta")).write_text(f"ANTC1 80 256 256 {digest} {digest} 38\n")
@@ -70,10 +71,93 @@ class IndexTests(unittest.TestCase):
         with patch.object(pack, "_train", side_effect=self.fake_train) as train:
             self.assertTrue(self.provision())
             self.assertTrue(self.provision())
-            train.assert_called_once()
+            self.assertEqual(train.call_count, 1)
             self.assertEqual((self.root / pre.READY).read_text().splitlines(), [self.key])
             (self.root / "pack" / (self.key + ".ntc")).write_bytes(b"changed")
+            self.assertTrue(self.provision())
+            self.assertTrue(self.provision())
+            self.assertEqual(train.call_count, 2)
+            live = self.root / "pack" / (self.key + ".ntc")
+            self.assertEqual(live.read_bytes(), b"local-repair")
+            self.assertTrue(live.samefile(self.root / "bulk/pack" / live.name))
+            self.assertEqual(next((self.root / "repair-backup").glob("*.ntc")).read_bytes(), b"changed")
+            self.assertNotIn(self.key, pre.profiles(self.root))
+
+    def marker(self):
+        path = self.root / "repair-pending" / (self.key + ".retry")
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+        return path
+
+    def test_after_play_isolates_key_and_stops_repeated_failure(self):
+        other = "cd" * 32
+        (self.src.parent / (other + ".bc")).write_bytes(self.src.read_bytes())
+        self.data[other] = self.data[self.key]
+        self.reference.write_bytes(pre.encode(self.version, self.data))
+        with patch.object(pack, "_train", side_effect=self.fake_train) as train:
+            self.assertTrue(self.provision())
+            marker = self.marker()
+            self.assertTrue(pre.provision(self.root, self.game, lambda: None, repairs_only=True))
+            self.assertFalse(marker.exists())
+            self.assertEqual(train.call_count, 3)
+            self.assertEqual(train.call_args.args[0], self.key)
+            self.assertTrue(train.call_args.args[-1].compatible)
+            self.assertEqual((self.root / pre.READY).read_text().splitlines(), sorted(self.data))
+            self.marker()
+            self.assertTrue(self.provision())
+            self.assertTrue(self.provision())
+            self.assertEqual((self.root / pre.READY).read_text().splitlines(), [other])
+            self.assertEqual(train.call_count, 3)
+
+    def test_bad_decode_on_changed_gpu_recovers_locally(self):
+        with patch.object(pack, "_train", side_effect=self.fake_train) as train:
+            self.assertTrue(self.provision())
+            with patch.object(pre, "probe", return_value="another GPU"), patch.object(
+                    pre.repair, "verify_gpu", side_effect=ValueError("GPU decode mismatch")) as verify:
+                self.assertTrue(self.provision())
+                self.assertTrue(self.provision())
+                self.assertEqual(verify.call_count, 1)
+                self.assertEqual(train.call_count, 2)
+                self.assertTrue(train.call_args.args[-1].compatible)
+
+    def test_cancel_then_failed_recovery_keeps_original_pair(self):
+        with patch.object(pack, "_train", side_effect=self.fake_train):
+            self.assertTrue(self.provision())
+        marker = self.marker()
+        with patch.object(pack, "_train", side_effect=pre.Cancelled()), self.assertRaises(pre.Cancelled):
+            self.provision()
+        self.assertTrue(marker.exists())
+        with patch.object(pack, "_train", side_effect=ValueError("bad output")) as train:
             self.assertFalse(self.provision())
+            self.assertFalse(self.provision())
+            self.assertEqual(train.call_count, 1)
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.root / "pack" / (self.key + ".ntc")).read_bytes(), b"local-gpu-output")
+
+    def test_rollback_on_partial_publish(self):
+        with patch.object(pack, "_train", side_effect=self.fake_train):
+            self.assertTrue(self.provision())
+            self.marker()
+            replace = Path.replace
+
+            def denied(path, dest):
+                if path.name == "publish.meta" and dest.parent == self.root / "bulk/pack":
+                    raise PermissionError("locked")
+                return replace(path, dest)
+
+            with patch.object(Path, "replace", denied):
+                self.assertFalse(self.provision())
+            for folder in ("pack", "bulk/pack"):
+                self.assertEqual(bulk.manifest(self.root / folder, self.key), 32768)
+                self.assertEqual((self.root / folder / (self.key + ".ntc")).read_bytes(), b"local-gpu-output")
+            self.assertTrue(self.provision())
+
+    def test_unverified_source_is_never_retrained_from_marker(self):
+        self.marker()
+        self.src.unlink()
+        with patch.object(pack, "_train") as train:
+            self.assertFalse(self.provision())
+            self.assertEqual(train.call_count, 0)
 
     def test_reference_mode_exports_only_accepted_results(self):
         (self.root / "reference.flag").touch()
@@ -98,8 +182,11 @@ class IndexTests(unittest.TestCase):
         with patch.object(pack, "_train", side_effect=ValueError("PSNR 21 below target")) as train:
             self.assertFalse(self.provision())
             self.assertFalse(self.provision())
-            train.assert_called_once()
-            self.assertFalse((self.root / pre.READY).exists())
+            self.assertEqual([c.args[-1].compatible for c in train.call_args_list], [False, True])
+            self.assertEqual((self.root / pre.READY).read_bytes(), b"")
+            with patch.object(pre, "probe", return_value="new driver"):
+                self.assertFalse(self.provision())
+            self.assertEqual(train.call_count, 4)
 
     def test_reject_unsupported_adapter_and_cancel(self):
         cuda = "Device 0: NVIDIA GeForce RTX 4070 Ti SUPER (compute capability 8.9, 16375 MB VRAM)"

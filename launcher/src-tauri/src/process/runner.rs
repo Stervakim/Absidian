@@ -289,12 +289,16 @@ impl Runner {
             Kind::Profile => {}
         };
         #[cfg(windows)]
-        super::ntc::before_play(self, config, root, nvidia, &mut first, output)?;
+        let indexed_play = super::ntc::before_play(self, config, root, nvidia, &mut first, output)?;
         let report = self.execute(
             first,
             output,
             kind == Kind::Play && config.launch.auto_minimize,
         )?;
+        #[cfg(windows)]
+        if indexed_play {
+            super::ntc::after_play(self, config, root, output);
+        }
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled

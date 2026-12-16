@@ -250,7 +250,7 @@ fn start(setting: &str, diagnostic: bool) -> Result<Mode> {
             };
             thread::Builder::new().name("ntc-decode".into()).spawn(move || {
                 let started = Instant::now();
-                let table = sdk(&base).and_then(|cli| preload(&base, &cli, false)).unwrap_or_else(|e| {
+                let table = sdk(&base).and_then(|cli| preload(&base, &cli, None)).unwrap_or_else(|e| {
                     FAILED.fetch_add(1, Relaxed);
                     tracing::warn!(error=%format!("{e:#}"),"NTC: unavailable, retaining original BCn");
                     Table::new()
@@ -506,7 +506,7 @@ fn decode(cli: &Path, base: &Path, dir: &Path, key: Key, meta: &Meta) -> Result<
     tracing::info!(%key,ntc_bytes=src.len(),bcn_bytes=result.len(),decode_ms=t.elapsed().as_millis() as u64,"NTC: validated GPU decode");
     Ok(Arc::from(result))
 }
-fn preload(base: &Path, cli: &Path, indexed: bool) -> Result<Table> {
+fn preload(base: &Path, cli: &Path, indexed: Option<&indexed::Demand>) -> Result<Table> {
     let dir = base.join("pack");
     let mut items = Vec::new();
     for entry in fs::read_dir(&dir)
@@ -522,12 +522,12 @@ fn preload(base: &Path, cli: &Path, indexed: bool) -> Result<Table> {
             .and_then(|s| s.to_str())
             .and_then(|s| Key::from_hex(s).ok())
         {
-            if !indexed || indexed::approved(key) {
+            if indexed.is_none_or(|d| d.allows(key)) {
                 items.push((path, key));
             }
         }
     }
-    ensure!(indexed || !items.is_empty(), "no NTC entries");
+    ensure!(indexed.is_some() || !items.is_empty(), "no NTC entries");
     items.sort_by(|a, b| a.0.cmp(&b.0));
     let mut table = Table::new();
     let mut used = 0;
@@ -555,7 +555,7 @@ fn preload(base: &Path, cli: &Path, indexed: bool) -> Result<Table> {
             Ok(())
         })();
         if let Err(e) = result {
-            if indexed { indexed::reject(key); }
+            if let Some(d) = indexed { d.repair(base, key); }
             FAILED.fetch_add(1, Relaxed);
             tracing::warn!(%key,error=%format!("{e:#}"),"NTC: rejected entry, retaining original");
         }

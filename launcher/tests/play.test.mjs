@@ -177,12 +177,18 @@ test('NTC stages show localized progress, allow cancellation and clear on actual
     const track = e['shader-track']
     s.starting = true
     for (const [phase, en, ru] of [['index', 'Indexing', 'Индексация'], ['prepare', 'Compressing', 'Сжатие'],
-      ['verify', 'Verifying', 'Проверка'], ['waiting', 'Waiting', 'Ожидание']]) {
+      ['verify', 'Verifying', 'Проверка'], ['waiting', 'Waiting', 'Ожидание'],
+      ['repair', 'Repairing NTC textures', 'Восстановление текстур NTC']]) {
       const known = phase !== 'waiting'
       s.process = { kind: 'play', active: true, message: 'NTC: ' + phase, done: known ? 2 : null, total: known ? 5 : null }
       s.updateActionbar()
       assert.equal(s.isPlaying(), false)
       assert.ok(s.playHeading()[0].startsWith(language === 'ru' ? ru : en))
+      if (phase === 'repair') {
+        assert.match(s.playHeading()[1], language === 'ru' ? /на этом ПК.*отменить/ : /on this PC.*cancel/)
+      } else {
+        assert.equal(s.playHeading()[1], 'The game starts when preparation finishes.')
+      }
       assert.equal(s.statusText(), '')
       assert.equal(e['shader-progress'].hidden, false)
       assert.equal(e['play-after-label'].hidden, true)

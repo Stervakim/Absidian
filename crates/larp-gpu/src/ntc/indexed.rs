@@ -72,7 +72,7 @@ impl Cache {
 
 type Job = (Key, Shape);
 
-struct Demand {
+pub(super) struct Demand {
     approved: Index,
     cache: Mutex<Cache>,
     tx: mpsc::SyncSender<Job>,
@@ -114,21 +114,46 @@ impl Demand {
                 return Ok(());
             }
         }
-        let dir = pair_dir(base, key).context("missing indexed pair")?;
-        let meta = parse(std::str::from_utf8(&read(&dir.join(format!("{key}.meta")), 512)?)?)?;
-        ensure!(meta.shape == shape, "indexed surface mismatch");
-        let blocks = decode(cli, base, &dir, key, &meta)?;
+        let blocks = (|| -> Result<Blocks> {
+            let dir = pair_dir(base, key).context("missing indexed pair")?;
+            let meta = parse(std::str::from_utf8(&read(&dir.join(format!("{key}.meta")), 512)?)?)?;
+            ensure!(meta.shape == shape, "indexed surface mismatch");
+            decode(cli, base, &dir, key, &meta)
+        })().inspect_err(|_| self.repair(base, key))?;
         let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("cache poisoned"))?;
         cache.finish(key, Ready { shape, blocks });
         tracing::info!(%key, resident=cache.entries.len(), bytes=cache.bytes, "NTC: indexed mip ready");
         Ok(())
     }
 
-    fn reject(&self, key: Key) {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.pending.remove(&key);
-            cache.rejected.insert(key);
+    fn reject(&self, key: Key) -> bool {
+        let Ok(mut cache) = self.cache.lock() else { return false };
+        cache.pending.remove(&key);
+        cache.rejected.insert(key)
+    }
+
+    pub(super) fn allows(&self, key: Key) -> bool {
+        self.approved.allows(key)
+    }
+
+    // Only the decoder worker calls this, after a pair-specific failure.
+    // Drop the cache lock before disk access. Existing markers belong to
+    // the repair tool and must survive repeated failures unchanged.
+    pub(super) fn repair(&self, base: &Path, key: Key) {
+        if !self.allows(key) || !self.reject(key) { return; }
+        if let Err(e) = mark_retry(base, key) {
+            tracing::warn!(%key, %e, "NTC: could not persist repair request");
         }
+    }
+}
+
+fn mark_retry(base: &Path, key: Key) -> std::io::Result<()> {
+    let dir = base.join("repair-pending");
+    fs::create_dir_all(&dir)?;
+    match File::create_new(dir.join(format!("{key}.retry"))) {
+        Ok(file) => file.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -153,14 +178,6 @@ pub(super) fn lookup(
     None
 }
 
-pub(super) fn approved(key: Key) -> bool {
-    DEMAND.get().is_some_and(|d| d.approved.allows(key))
-}
-
-pub(super) fn reject(key: Key) {
-    if let Some(d) = DEMAND.get() { d.reject(key); }
-}
-
 pub(super) fn worker(base: &Path) -> Result<()> {
     let bytes = read(&base.join("ready-v1.txt"), MAX_KEYS * 66)?;
     let approved = Index::parse(std::str::from_utf8(&bytes)?)?;
@@ -177,7 +194,7 @@ pub(super) fn worker(base: &Path) -> Result<()> {
     tracing::info!(approved=approved.0.len(), "NTC: indexed playback");
     let demand = DEMAND.get_or_init(|| Demand { approved, cache: Mutex::default(), tx, collect });
     let started = Instant::now();
-    let table = preload(base, &cli, true).unwrap_or_else(|e| {
+    let table = preload(base, &cli, Some(demand)).unwrap_or_else(|e| {
         tracing::warn!(%e, "NTC: active pack unavailable, continuing on demand");
         Table::new()
     });
@@ -186,7 +203,6 @@ pub(super) fn worker(base: &Path) -> Result<()> {
     let _ = READY.set(table);
     for (key, shape) in rx {
         if let Err(e) = demand.load(&cli, base, key, shape) {
-            demand.reject(key);
             FAILED.fetch_add(1, Relaxed);
             tracing::warn!(%key, error=%format!("{e:#}"), "NTC: rejected indexed mip, retaining original");
         }
@@ -283,5 +299,65 @@ mod tests {
         d.cache.lock().unwrap().evicted.insert(key(0), Instant::now() - REFILL_DELAY);
         assert!(d.request(key(0), SHAPE, size, None).is_none());
         assert_eq!(rx.try_recv().unwrap().0, key(0));
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "ntc-retry-{name}-{}-{}", std::process::id(), nonce.as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn only_indexed_approved_preload_errors_write_retry_files() {
+        let base = test_dir("preload");
+        let (d, _rx) = setup();
+        let pack = base.join("pack");
+        fs::create_dir(&pack).unwrap();
+        let approved = pack.join(format!("{}.meta", key(2)));
+        let unknown = pack.join(format!("{}.meta", key(101)));
+        fs::write(&approved, b"broken").unwrap();
+        fs::write(&unknown, b"broken").unwrap();
+        let dir = base.join("repair-pending");
+        let cli = base.join("unused.exe");
+        assert!(preload(&base, &cli, None).unwrap().is_empty());
+        assert!(!dir.exists());
+        assert!(preload(&base, &cli, Some(&d)).unwrap().is_empty());
+        let marker = dir.join(format!("{}.retry", key(2)));
+        assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(&marker).unwrap();
+        d.repair(&base, key(2));
+        d.repair(&base, key(101));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_file(approved).unwrap();
+        fs::remove_file(unknown).unwrap();
+        fs::remove_dir(pack).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn background_pair_failure_preserves_existing_retry_and_skips_memory_pressure() {
+        let base = test_dir("demand");
+        let (d, _rx) = setup();
+        let cli = base.join("unused.exe");
+        let dir = base.join("repair-pending");
+        d.cache.lock().unwrap().bytes = RESIDENT;
+        assert!(d.load(&cli, &base, key(3), SHAPE).is_ok());
+        assert!(!dir.exists());
+        d.cache.lock().unwrap().bytes = 0;
+        assert!(d.load(&cli, &base, key(3), SHAPE).is_err());
+        let marker = dir.join(format!("{}.retry", key(3)));
+        assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+        fs::write(&marker, b"reserved").unwrap();
+        let (other, _rx) = setup();
+        assert!(other.load(&cli, &base, key(3), SHAPE).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"reserved");
+        fs::remove_file(marker).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }

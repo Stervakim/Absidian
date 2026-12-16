@@ -129,6 +129,11 @@ function isPlaying(): boolean {
 
 function playHeading(): [string, string] {
   const phase = ntcPhase(state.process)
+  if (phase && state.process?.message === 'NTC: repair') {
+    return [phase, getLanguage() === 'ru'
+      ? 'Лаунчер заново готовит текстуры на этом ПК. Восстановление можно отменить.'
+      : 'The launcher is preparing textures again on this PC. You can cancel the repair.']
+  }
   if (phase) return [phase, t('The game starts when preparation finishes.')]
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
   if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]

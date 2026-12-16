@@ -95,6 +95,17 @@ class PackTests(unittest.TestCase):
         (work / "surface.ntc").write_bytes(b"fixture")
         return 0.25
 
+    def test_repair_uses_stable_sdk_settings_and_validates_quality(self):
+        self.args.compatible = True
+        bad = bytes([255]) * self.s.size
+        with patch.object(pack, "run", side_effect=self.train) as run, \
+             patch.object(pack, "transcode", return_value=(bad, 0.1)), \
+             self.assertRaisesRegex(ValueError, "PSNR"):
+            pack.pack_one(self.path, self.args)
+        self.assertEqual(run.call_args.args[2][-5:],
+                         ["--kPixelsPerBatch", "32", "--stableTraining", "--randomSeed", "7"])
+        self.assertFalse(list(self.pack.iterdir()))
+
     def test_nonshrinking_texture_never_published(self):
         def oversized(cli, work, args, timeout):
             (work / "surface.ntc").write_bytes(bytes(len(self.blocks)))
