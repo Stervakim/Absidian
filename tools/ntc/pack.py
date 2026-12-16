@@ -30,6 +30,7 @@ SDK = {
     "dstorage.dll": "ffd0cb79c13e9e945e02419abc64890b5607f22e41aa36b53e5150bdad1bc790",
     "dstoragecore.dll": "b1a2ad9079e43f1ca140a38b646b9228449d6fcb93e65976e20f49f4e7519231",
 }
+BC_MIN = 32 << 10
 BC_MAX = 4 << 20
 NTC_MAX = 8 << 20
 HEADER = re.compile(rb"ABCN1 (\d{2}) (\d{3,4}) (\d{3,4}) ([0-9a-f]{64})\n")
@@ -165,8 +166,10 @@ def transcode(cli: Path, work: Path, shape: Surface, ntc: Path) -> tuple[bytes, 
 
 
 def pack_one(path: Path, args: argparse.Namespace) -> dict:
-    key = path.stem
-    shape, bc = capture(path)
+    return _train(path.stem, *capture(path), args)
+
+
+def _train(key: str, shape: Surface, bc: bytes, args: argparse.Namespace) -> dict:
     cli, pack = args.root / "sdk" / "ntc-cli.exe", args.root / "pack"
     with tempfile.TemporaryDirectory(dir=pack, prefix=".train-") as tmp:
         work = Path(tmp)
@@ -191,13 +194,92 @@ def pack_one(path: Path, args: argparse.Namespace) -> dict:
         marker = work / "surface.meta"
         marker.write_bytes((f"ANTC1 {shape.dxgi} {shape.width} {shape.height} "
                             f"{blake3(encoded).hexdigest()} {blake3(decoded).hexdigest()} {minimum:.4f}\n").encode())
-        # Publish last by atomic rename on the same volume. A reader racing
-        # a replacement verifies both digests before using a new payload.
-        candidate.replace(pack / f"{key}.ntc")
-        marker.replace(pack / f"{key}.meta")
+        # The marker is always published last. Outside an explicit --replace,
+        # publish without clobbering files another batch has just finished.
+        for src, dst in ((candidate, pack / f"{key}.ntc"), (marker, pack / f"{key}.meta")):
+            if getattr(args, "replace", False):
+                src.replace(dst)
+            else:
+                dst.hardlink_to(src)
         return {"status": "packed", "key": key, "dxgi": shape.dxgi, "width": shape.width, "height": shape.height,
                 "bc_bytes": len(bc), "ntc_bytes": len(encoded), "training_s": train_s, "transcode_s": decode_s,
                 "psnr_db": {k: round(v, 4) for k, v in scores.items()}}
+
+
+def rejections(path: Path, profile: list) -> dict:
+    rejected = {}
+    if not path.is_file():
+        return rejected
+    # The original prepare.py used these fixed options and logged only keys.
+    legacy_profile = [4000, 2.0, 35.]
+    with path.open("rb") as history:
+        for line in history:
+            try:
+                entry = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue  # interrupted write
+            if (isinstance(entry, dict) and entry.get("status") == "rejected"
+                    and isinstance(entry.get("key"), str) and KEY.fullmatch(entry["key"])
+                    and entry.get("profile", legacy_profile) == profile):
+                rejected[entry["key"]] = entry.get("source")
+    return rejected
+
+
+def batch(args: argparse.Namespace):
+    """Emit one record per attempt, then a summary including the next batch."""
+    incoming, pack = args.root / "incoming", args.root / "pack"
+    journal = args.root / "prepare.jsonl"
+    profile = [args.steps, args.bpp, args.min_psnr]
+    rejected = {} if args.retry_rejected else rejections(journal, profile)
+    counts = dict(packed=0, rejected=0, skipped=0, previous=0, small=0, remaining=0, invalid=0)
+    with journal.open("a+b") as log:
+        if log.tell():
+            log.seek(-1, 2)
+            if log.read(1) != b"\n":
+                log.write(b"\n")
+
+        def record(item):
+            log.write((json.dumps(item) + "\n").encode())
+            log.flush()
+
+        for path in sorted(incoming.glob("*.bc")):
+            key = path.stem
+            meta, ntc = pack / f"{key}.meta", pack / f"{key}.ntc"
+            if not args.replace and meta.is_file() and ntc.is_file():
+                counts["skipped"] += 1
+                continue
+            try:
+                if not args.replace and (meta.exists() or ntc.exists()):
+                    raise ValueError("incomplete existing pack; inspect before retrying")
+                shape, bc = capture(path)
+            except (ValueError, OSError) as exc:
+                counts["invalid"] += 1
+                item = dict(status="invalid", key=key, reason=str(exc))
+                record(item)
+                yield item
+                continue
+            if len(bc) < BC_MIN:
+                counts["small"] += 1
+                continue
+            # The key includes format, geometry, layout and original tiled bytes.
+            # Also fingerprint the local export to notice a corrected .bc file.
+            source = blake3(bc).hexdigest()
+            if key in rejected and rejected[key] in (None, source):
+                counts["previous"] += 1
+                continue
+            if counts["packed"] + counts["rejected"] >= args.limit:
+                counts["remaining"] += 1
+                continue
+            try:
+                result = _train(key, shape, bc, args)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                result = dict(status="rejected", key=key, reason=str(exc))
+            counts[result["status"]] += 1
+            result.update(profile=profile, source=source)
+            record(result)
+            yield result
+        record(counts)
+        yield counts
 
 
 def main() -> int:
@@ -208,6 +290,7 @@ def main() -> int:
     parser.add_argument("--bpp", type=float, default=3.5)
     parser.add_argument("--min-psnr", type=float, default=35., help="minimum per-channel dB, 35 or higher")
     parser.add_argument("--replace", action="store_true", help="retrain previously packed captures")
+    parser.add_argument("--retry-rejected", action="store_true", help="retry previously rejected captures")
     args = parser.parse_args()
     args.root = args.root.resolve()
     if not (1 <= args.limit <= 256 and 1 <= args.steps <= 100000
@@ -221,22 +304,9 @@ def main() -> int:
     if not incoming.is_dir():
         parser.error("missing incoming/ directory; collect textures first")
     pack.mkdir(exist_ok=True)
-    successes = failures = skipped = 0
-    for path in sorted(incoming.glob("*.bc")):
-        if successes + failures >= args.limit:
-            break
-        if not args.replace and (pack / f"{path.stem}.meta").is_file() and (pack / f"{path.stem}.ntc").is_file():
-            skipped += 1
-            continue
-        try:
-            result = pack_one(path, args)
-            successes += 1
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            result = {"status": "rejected", "key": path.stem, "reason": str(exc)}
-            failures += 1
-        print(json.dumps(result), flush=True)
-    print(json.dumps({"packed": successes, "rejected": failures, "skipped": skipped}))
-    return 1 if failures else 0
+    for item in batch(args):
+        print(json.dumps(item), flush=True)
+    return 1 if item["rejected"] or item["invalid"] else 0
 
 
 if __name__ == "__main__":

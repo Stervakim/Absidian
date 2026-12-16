@@ -8,6 +8,7 @@ use larp_formats::texture::{Dimension, Layout};
 use windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+#[derive(Clone, Copy)]
 struct Rows {
     row_bytes: usize,
     pitch: usize,
@@ -152,8 +153,9 @@ pub(super) fn request(
         u64::from(m.rows),
         u64::from(m.depth_pitch),
     ];
-    let blocks = crate::ntc::request(f.Format.0, f.Width, f.Height, source, &layout_id, |dst| {
-        rows.capture(layout, mip, source, dst)
+    let blocks = crate::ntc::request(f.Format.0, f.Width, f.Height, source, &layout_id, || {
+        let local = layout.clone();
+        move |bytes: &[u8], dst: &mut [u8]| rows.capture(&local, mip, bytes, dst)
     })?;
     rows.ready(blocks)
 }

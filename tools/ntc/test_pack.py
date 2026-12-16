@@ -1,5 +1,6 @@
 """Run with python -B -m unittest discover -s tools/ntc."""
 from argparse import Namespace
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -124,6 +125,82 @@ class PackTests(unittest.TestCase):
         self.assertEqual(ntc.read_bytes(), b"fixture")
         self.assertEqual(self.path.read_bytes(), self.capture)
         self.assertEqual(set(self.pack.iterdir()), {ntc, meta})
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.incoming = self.root / "incoming"
+        self.pack = self.root / "pack"
+        self.journal = self.root / "prepare.jsonl"
+        self.incoming.mkdir()
+        self.pack.mkdir()
+        self.args = Namespace(root=self.root, steps=4000, bpp=2.0, min_psnr=35., limit=64,
+                              replace=False, retry_rejected=False)
+
+    def sample(self, number, width=256, fill=0):
+        payload = bytes([fill]) * pack.Surface(80, width, width).size
+        header = f"ABCN1 80 {width} {width} {blake3(payload).hexdigest()}\n"
+        path = self.incoming / f"{number:064x}.bc"
+        path.write_bytes(header.encode() + payload)
+        return path
+
+    def test_limit_counts_new_attempts_only_and_resumes_after_all_rejected(self):
+        paths = [self.sample(i) for i in range(66)]
+        with patch.object(pack, "_train", side_effect=ValueError("PSNR too low")) as train:
+            first = list(pack.batch(self.args))
+            self.assertEqual((first[-1]["rejected"], first[-1]["remaining"]), (64, 2))
+            second = list(pack.batch(self.args))
+            self.assertEqual([x["key"] for x in second[:-1]], [p.stem for p in paths[64:]])
+            self.assertEqual((second[-1]["previous"], second[-1]["remaining"]), (64, 0))
+            self.assertEqual(list(pack.batch(self.args))[-1]["previous"], 66)
+            self.assertEqual(train.call_count, 66)
+
+    def test_legacy_rejections_completed_packs_small_inputs_and_broken_last_line(self):
+        small, old, done, fresh = (self.sample(0, 128), self.sample(1), self.sample(2), self.sample(3))
+        self.journal.write_bytes((json.dumps(dict(status="rejected", key=old.stem)) +
+                                  "\n" + json.dumps(dict(status="rejected", key=done.stem)) +
+                                  '\n{"broken":').encode())
+        for ext in (".meta", ".ntc"):
+            (self.pack / (done.stem + ext)).write_bytes(b"keep")
+        with patch.object(pack, "_train", side_effect=ValueError("alpha")) as train:
+            batch = list(pack.batch(self.args))
+        self.assertEqual(train.call_count, 1)
+        self.assertEqual(batch[0]["key"], fresh.stem)
+        self.assertEqual([batch[-1][k] for k in ("skipped", "small", "previous")], [1, 1, 1])
+        self.assertEqual(json.loads(self.journal.read_bytes().splitlines()[-2])["key"], fresh.stem)
+        self.assertTrue(small.exists())
+        self.assertTrue(all(f.read_bytes() == b"keep" for f in self.pack.iterdir()))
+
+    def test_corrected_capture_new_profile_and_explicit_retry(self):
+        self.sample(1)
+        with patch.object(pack, "_train", side_effect=ValueError("too big")) as train:
+            list(pack.batch(self.args))
+            self.sample(1, fill=1)
+            list(pack.batch(self.args))
+            self.args.bpp = 1.
+            list(pack.batch(self.args))
+            self.assertEqual(list(pack.batch(self.args))[-1]["previous"], 1)
+            self.args.retry_rejected = True
+            list(pack.batch(self.args))
+            self.assertEqual(train.call_count, 4)
+
+    def test_partial_pack_and_damaged_capture_cannot_block_a_later_attempt(self):
+        partial = self.sample(1)
+        marker = self.pack / (partial.stem + ".meta")
+        marker.write_bytes(b"keep")
+        self.sample(2).write_bytes(b"damaged")
+        fresh = self.sample(3)
+        self.args.limit = 1
+        with patch.object(pack, "run", PackTests.train), \
+             patch.object(pack, "transcode", return_value=(bytes(32768), 0.1)):
+            batch = list(pack.batch(self.args))
+        self.assertEqual(batch[-1]["invalid"], 2)
+        self.assertEqual(batch[-1]["packed"], 1)
+        self.assertEqual(marker.read_bytes(), b"keep")
+        self.assertEqual((self.pack / (fresh.stem + ".ntc")).read_bytes(), b"fixture")
 
 
 if __name__ == "__main__":

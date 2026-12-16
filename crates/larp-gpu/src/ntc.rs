@@ -18,7 +18,13 @@ use std::{
 };
 
 const MIB: usize = 1 << 20;
-const LIMIT: usize = 64;
+// Capture and playback have separate budgets. Never launch thousands of
+// decoders during Play, even if the user collected a large reference set.
+const PRELOAD_LIMIT: usize = 64;
+const SESSION_LIMIT: usize = 1024;
+const MIN_CAPTURE: usize = 32 * 1024;
+const INBOX_BYTES: usize = 512 * MIB;
+const INDEX_LIMIT: usize = 16_384;
 const RESIDENT: usize = 64 * MIB;
 type Key = blake3::Hash;
 type Blocks = Arc<[u8]>;
@@ -69,9 +75,64 @@ struct Sample {
     shape: Shape,
     data: Vec<u8>,
 }
+struct CaptureBudget {
+    known: HashSet<Key>,
+    added: usize,
+    bytes: usize,
+}
+impl CaptureBudget {
+    fn from_dir(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let mut budget = Self { known: HashSet::new(), added: 0, bytes: 0 };
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("bc") {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            budget.bytes = budget.bytes.saturating_add(entry.metadata()?.len() as usize);
+            if let Some(key) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| Key::from_hex(s).ok()) {
+                budget.known.insert(key);
+            }
+            if budget.bytes >= INBOX_BYTES || budget.known.len() >= INDEX_LIMIT {
+                budget.bytes = INBOX_BYTES;
+                break;
+            }
+        }
+        Ok(budget)
+    }
+    fn room(&self, len: usize) -> bool {
+        len >= MIN_CAPTURE && self.added < SESSION_LIMIT
+            && self.bytes.saturating_add(len).saturating_add(128) <= INBOX_BYTES
+    }
+}
+type PendingSample = Box<dyn FnOnce() -> Option<Sample> + Send>;
 struct Capture {
-    tx: mpsc::SyncSender<Sample>,
-    seen: Mutex<HashSet<Key>>,
+    tx: mpsc::SyncSender<PendingSample>,
+    budget: Mutex<CaptureBudget>,
+}
+impl Capture {
+    fn enqueue(&self, shape: Shape, len: usize, source: &[u8], layout_id: &[u64],
+        lookup_key: Option<Key>, job: impl FnOnce(Key) -> PendingSample) {
+        if len < MIN_CAPTURE { return; }
+        let Ok(mut budget) = self.budget.try_lock() else { return };
+        if !budget.room(len) { return; }
+        let key = lookup_key.unwrap_or_else(|| shape.key(source, layout_id));
+        if budget.known.contains(&key) { return; }
+        // Never block a streaming worker on disk, detiling, or a full queue.
+        // Reserve only accepted work. A busy queue can retry on another read.
+        if self.tx.try_send(job(key)).is_ok() {
+            budget.known.insert(key);
+            budget.added += 1;
+            budget.bytes += len + 128;
+            if budget.added == SESSION_LIMIT || !budget.room(MIN_CAPTURE) {
+                tracing::info!(queued=budget.added, reserved=budget.bytes, "NTC: collection limit reached");
+            }
+        }
+    }
 }
 struct Ready {
     shape: Shape,
@@ -81,7 +142,7 @@ type Table = HashMap<Key, Ready>;
 enum Mode {
     Off,
     Collect(Capture),
-    On,
+    On(Option<Capture>),
 }
 static MODE: OnceLock<Mode> = OnceLock::new();
 static READY: OnceLock<Table> = OnceLock::new();
@@ -133,112 +194,118 @@ fn save_sample(base: &Path, s: Sample) -> Result<bool> {
     fs::rename(temp, dest)?;
     Ok(true)
 }
-fn start(setting: &str) -> Result<Mode> {
-    match setting {
-        "collect" => {
-            let base = root()?;
-            let (tx, rx) = mpsc::sync_channel::<Sample>(4);
-            thread::Builder::new()
-                .name("ntc-collect".into())
-                .spawn(move || {
-                    for sample in rx {
-                        match save_sample(&base, sample) {
-                            Ok(true) => {
-                                WRITTEN.fetch_add(1, Relaxed);
-                            }
-                            Ok(false) => {
-                                EXISTING.fetch_add(1, Relaxed);
-                            }
-                            Err(e) => {
-                                FAILED.fetch_add(1, Relaxed);
-                                tracing::warn!(%e,"NTC sample write failed");
-                            }
-                        }
-                    }
-                })?;
-            tracing::info!("NTC: local sample collection only, original textures retained");
-            Ok(Mode::Collect(Capture {
-                tx,
-                seen: Mutex::new(HashSet::new()),
-            }))
+fn collector(base: PathBuf, diagnostic: bool) -> Result<Capture> {
+    let budget = if diagnostic {
+        // The check intentionally re-reads an existing fixture to compare it.
+        CaptureBudget { known: HashSet::new(), added: 0, bytes: 0 }
+    } else {
+        CaptureBudget::from_dir(&base.join("incoming"))?
+    };
+    let (tx, rx) = mpsc::sync_channel::<PendingSample>(4);
+    thread::Builder::new().name("ntc-collect".into()).spawn(move || {
+        for job in rx {
+            let result = job().context("invalid tiled capture").and_then(|s| save_sample(&base, s));
+            match result {
+                Ok(true) => { WRITTEN.fetch_add(1, Relaxed); }
+                Ok(false) => { EXISTING.fetch_add(1, Relaxed); }
+                Err(e) => {
+                    FAILED.fetch_add(1, Relaxed);
+                    tracing::warn!(%e,"NTC sample write failed");
+                }
+            }
         }
+    })?;
+    tracing::info!(known=budget.known.len(), incoming_bytes=budget.bytes,
+        max_new=SESSION_LIMIT, min_bytes=MIN_CAPTURE, "NTC: background collection enabled");
+    Ok(Capture { tx, budget: Mutex::new(budget) })
+}
+fn start(setting: &str, diagnostic: bool) -> Result<Mode> {
+    match setting {
+        "collect" => Ok(Mode::Collect(collector(root()?, diagnostic)?)),
         "on" => {
             let base = root()?;
-            thread::Builder::new().name("ntc-decode".into()).spawn(move||{
-                let started=Instant::now();
-                let table=preload(&base).unwrap_or_else(|e|{
-                    FAILED.fetch_add(1,Relaxed);
+            let collect = if !diagnostic && base.join("collect-on.flag").is_file() {
+                match collector(base.clone(), false) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        tracing::warn!(%e, "NTC: collection unavailable, continuing playback");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            thread::Builder::new().name("ntc-decode".into()).spawn(move || {
+                let started = Instant::now();
+                let table = preload(&base).unwrap_or_else(|e| {
+                    FAILED.fetch_add(1, Relaxed);
                     tracing::warn!(error=%format!("{e:#}"),"NTC: unavailable, retaining original BCn");
                     Table::new()
                 });
-                tracing::info!(ready=table.len(),elapsed_ms=started.elapsed().as_millis() as u64,"NTC: preload complete");
-                let _=READY.set(table);
+                tracing::info!(ready=table.len(), elapsed_ms=started.elapsed().as_millis() as u64, "NTC: preload complete");
+                let _ = READY.set(table);
             })?;
-            Ok(Mode::On)
+            Ok(Mode::On(collect))
         }
         _ => Ok(Mode::Off),
     }
 }
 pub fn initialize() {
     MODE.get_or_init(|| {
-        start(&std::env::var("ABSIDIAN_NTC").unwrap_or_default()).unwrap_or_else(|e| {
+        start(&std::env::var("ABSIDIAN_NTC").unwrap_or_default(), false).unwrap_or_else(|e| {
             tracing::warn!(%e,"NTC disabled");
             Mode::Off
         })
     });
 }
 pub(crate) fn enabled() -> bool {
-    matches!(MODE.get(), Some(Mode::Collect(_) | Mode::On))
+    matches!(MODE.get(), Some(Mode::Collect(_) | Mode::On(_)))
 }
-pub(crate) fn request(
-    format: i32,
-    width: u32,
-    height: u32,
-    source: &[u8],
-    layout_id: &[u64],
-    detile: impl FnOnce(&mut [u8]) -> bool,
+fn lookup_or_collect(
+    mode: &Mode, table: Option<&Table>, shape: Shape, source: &[u8], layout_id: &[u64],
+    make_job: impl FnOnce(Key, usize) -> PendingSample,
 ) -> Option<Blocks> {
-    let shape = Shape {
-        format,
-        width,
-        height,
-    };
     let size = shape.len()?;
-    if source.len() < size || source.len() > 8 * MIB {
-        return None;
-    }
-    match MODE.get()? {
-        Mode::Off => None,
-        Mode::Collect(c) => {
-            REQUESTS.fetch_add(1, Relaxed);
-            let mut seen = c.seen.try_lock().ok()?;
-            if seen.len() >= LIMIT {
-                return None;
+    if source.len() < size || source.len() > 8 * MIB { return None; }
+    let mut lookup_key = None;
+    let capture = match mode {
+        Mode::Off => return None,
+        Mode::Collect(c) => c,
+        Mode::On(c) => {
+            if let Some(table) = table && table.values().any(|entry| entry.shape == shape) {
+                let key = shape.key(source, layout_id);
+                if let Some(entry) = table.get(&key)
+                    && entry.shape == shape && entry.blocks.len() == size
+                {
+                    return Some(entry.blocks.clone());
+                }
+                lookup_key = Some(key);
             }
-            let key = shape.key(source, layout_id);
-            if seen.contains(&key) {
-                return None;
-            }
-            let mut data = vec![0; size];
-            if detile(&mut data) && c.tx.try_send(Sample { key, shape, data }).is_ok() {
-                seen.insert(key);
-            }
-            None
+            c.as_ref()?
         }
-        Mode::On => {
-            REQUESTS.fetch_add(1, Relaxed);
-            let table = READY.get()?;
-            if !table.values().any(|entry| entry.shape == shape) {
-                return None;
-            }
-            let entry = table.get(&shape.key(source, layout_id))?;
-            if entry.shape != shape || entry.blocks.len() != size {
-                return None;
-            }
-            MATCHES.fetch_add(1, Relaxed);
-            Some(entry.blocks.clone())
-        }
-    }
+    };
+    capture.enqueue(shape, size, source, layout_id, lookup_key, |key| make_job(key, size));
+    None
+}
+
+pub(crate) fn request<D>(
+    format: i32, width: u32, height: u32, source: &[u8], layout_id: &[u64],
+    prepare: impl FnOnce() -> D,
+) -> Option<Blocks>
+where D: FnOnce(&[u8], &mut [u8]) -> bool + Send + 'static {
+    let shape = Shape { format, width, height };
+    REQUESTS.fetch_add(1, Relaxed);
+    let result = lookup_or_collect(MODE.get()?, READY.get(), shape, source, layout_id, |key, len| {
+        let detile = prepare();
+        let owned = source.to_vec();
+        Box::new(move || {
+            let mut data = vec![0; len];
+            if !detile(&owned, &mut data) { return None; }
+            Some(Sample {key, shape, data})
+        })
+    });
+    if result.is_some() { MATCHES.fetch_add(1, Relaxed); }
+    result
 }
 pub(crate) fn published(bytes: usize) {
     PUBLISHED.fetch_add(1, Relaxed);
@@ -450,7 +517,7 @@ fn preload(base: &Path) -> Result<Table> {
     let mut table = Table::new();
     let mut used = 0;
     let start = Instant::now();
-    for (path, key) in items.into_iter().take(LIMIT) {
+    for (path, key) in items.into_iter().take(PRELOAD_LIMIT) {
         if start.elapsed() > Duration::from_secs(60) {
             tracing::warn!("NTC: preload time limit");
             break;
@@ -482,7 +549,7 @@ fn preload(base: &Path) -> Result<Table> {
 
 /// A diagnostic run gets a fresh process just like a real play session.
 pub fn exercise(collect: bool) -> Result<()> {
-    let mode = start(if collect { "collect" } else { "on" })?;
+    let mode = start(if collect { "collect" } else { "on" }, true)?;
     MODE.set(mode)
         .map_err(|_| anyhow::anyhow!("NTC already initialized"))?;
     let t = Instant::now();
@@ -590,5 +657,54 @@ mod tests {
             b[at] ^= 4;
         }
         assert!(dds(&m, &b[..147]).is_err());
+    }
+
+    fn capture_limits() -> (Mode, mpsc::Receiver<PendingSample>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let budget = CaptureBudget { known: HashSet::new(), added: 0, bytes: 0 };
+        (Mode::On(Some(Capture { tx, budget: Mutex::new(budget) })), rx)
+    }
+
+    #[test]
+    fn simultaneous_playback_and_collection_respect_duplicates_size_and_limits() {
+        let (mode, rx) = capture_limits();
+        let shape = Shape { format: 80, width: 256, height: 256 };
+        let source = vec![1; MIN_CAPTURE];
+        let key = shape.key(&source, &[0]);
+        let blocks = Arc::<[u8]>::from(vec![2; MIN_CAPTURE]);
+        let table = Table::from([(key, Ready { shape, blocks: blocks.clone() })]);
+        let found = lookup_or_collect(&mode, Some(&table), shape, &source, &[0], |_,_| panic!("hit re-collected"));
+        assert!(Arc::ptr_eq(&found.unwrap(), &blocks));
+        let tiny = Shape { width: 128, ..shape };
+        assert!(lookup_or_collect(&mode, None, tiny, &source, &[], |_,_| panic!("small sample")).is_none());
+        for i in 1..=SESSION_LIMIT as u64 {
+            let miss = lookup_or_collect(&mode, Some(&table), shape, &source, &[i], |_,_| Box::new(|| None));
+            assert!(miss.is_none());
+            assert!(rx.try_recv().is_ok());
+            lookup_or_collect(&mode, None, shape, &source, &[i], |_,_| panic!("duplicate"));
+        }
+        lookup_or_collect(&mode, None, shape, &source, &[99999], |_,_| panic!("over limit"));
+        let Mode::On(Some(c)) = &mode else { unreachable!() };
+        assert_eq!(c.budget.lock().unwrap().added, 1024);
+        assert!(lookup_or_collect(&mode, Some(&table), shape, &source, &[0], |_,_| panic!()).is_some());
+    }
+
+    #[test]
+    fn saturation_does_not_consume_quota_and_disk_cap_stops_new_work() {
+        let (mode, rx) = capture_limits();
+        let Mode::On(Some(c)) = &mode else { unreachable!() };
+        let shape = Shape { format: 83, width: 256, height: 128 };
+        let source = vec![7; MIN_CAPTURE];
+        let push = |n| c.enqueue(shape, MIN_CAPTURE, &source, &[n], None, |_| Box::new(|| None));
+        push(1);
+        push(2);
+        assert_eq!(c.budget.lock().unwrap().added, 1);
+        assert!(rx.try_recv().is_ok());
+        push(2);
+        assert_eq!(c.budget.lock().unwrap().added, 2);
+        assert!(rx.try_recv().is_ok());
+        c.budget.lock().unwrap().bytes = INBOX_BYTES - MIN_CAPTURE;
+        push(3);
+        assert!(rx.try_recv().is_err());
     }
 }
