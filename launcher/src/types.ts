@@ -52,6 +52,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   ntcMode?: 'off' | 'collect' | 'on'
+  ntcHud?: boolean
   textureCacheV2?: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean

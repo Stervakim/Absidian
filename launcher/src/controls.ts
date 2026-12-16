@@ -237,6 +237,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['off', 'Off'], ['collect', 'Collect textures'], ['on', 'On']],
   },
   {
+    key: 'ntcHud',
+    label: 'NTC collection counter',
+    description: 'Shows texture coverage and the number left in game when NTC or collection is enabled.',
+    control: 'toggle',
+  },
+  {
     key: 'textureCacheV2',
     label: 'Texture Cache v2 (experimental)',
     description: 'Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.',
@@ -548,6 +554,7 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'ntcMode',
+  'ntcHud',
   'textureCacheV2',
   'prepareMode',
   'lazyPipelines',

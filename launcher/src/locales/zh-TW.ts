@@ -1,6 +1,8 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "NTC collection counter": "NTC 收集計數器",
+  "Shows texture coverage and the number left in game when NTC or collection is enabled.": "啟用 NTC 或收集模式後，在遊戲中顯示已收集和剩餘的材質數量。",
   "Texture Cache v2 (experimental)": "材質快取 v2（實驗性）",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "將處理後的 BCn 材質儲存到磁碟，方便重複使用且不影響品質。無論是否啟用 NTC 皆可使用。",
   "Neural texture compression (NTC, experimental)": "神經網路材質壓縮（NTC，實驗性）",

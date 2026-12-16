@@ -78,7 +78,14 @@ pub fn run(
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    let dstorage = cfg.cache_subdir("dstorage")?;
+    larp_hle::modules::dstorage::use_cache(dstorage.clone());
+    #[cfg(feature = "ntc-onload")]
+    if execute && larp_game::identify(&hash).is_some()
+        && let Some(game) = exe.parent()
+    {
+        larp_gpu::ntc::coverage::start(game.to_owned(), dstorage, hash.to_string());
+    }
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").

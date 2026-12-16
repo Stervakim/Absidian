@@ -9,6 +9,7 @@ mod first_run;
 mod hardware;
 mod instance;
 mod mods;
+mod ntc_coverage;
 mod pcsetup;
 mod platform;
 mod process;
@@ -702,6 +703,7 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            ntc_coverage::ntc_coverage,
             check_path,
             first_run::inspect_game_dir,
             save_config,

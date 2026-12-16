@@ -1,5 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "NTC collection counter": "Счётчик сбора текстур NTC",
+  "Shows texture coverage and the number left in game when NTC or collection is enabled.": "Показывает в игре, сколько текстур уже собрано и сколько осталось. Работает при включённом NTC или в режиме сбора.",
   "Texture Cache v2 (experimental)": "Кэш текстур v2 (экспериментально)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Сохраняет обработанные текстуры BCn на диске для повторной загрузки без потери качества. Работает и с NTC, и без него.",
   "Neural texture compression (NTC, experimental)": "Нейросетевое сжатие текстур (NTC, экспериментально)",

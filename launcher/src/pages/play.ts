@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core'
 import { backendText } from '../backend-text'
 import { icons, segmentedTitleControls } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
@@ -259,8 +260,66 @@ function updateQuickGraphics(): void {
   views.updateChrome()
 }
 
+interface NtcCoverage {
+  version: 1
+  covered: number
+  total: number
+  complete: number
+  archives: number
+}
+
+function renderNtcCoverage(data: NtcCoverage | null): string {
+  const language = getLanguage()
+  const ru = language === 'ru'
+  const title = ru ? 'Сбор текстур NTC' : 'NTC texture collection'
+  if (!data) {
+    return `<strong>${title}</strong><span class="ntc-note">${ru ? 'Ожидание данных об архивах игры…' : 'Waiting for game archive data…'}</span>`
+  }
+
+  const { covered, total, complete } = data
+  const fmt = new Intl.NumberFormat(language)
+  const pct = Math.floor(10000 * covered / total) / 100
+  const share = pct.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const note = ru
+    ? 'Учитывается хотя бы один блок текстуры. Сжатие в NTC считается отдельно.'
+    : 'A texture counts once at least one block is collected. Compression is tracked separately.'
+  return `
+    <div class="ntc-summary">
+      <strong>${title}</strong><span>${fmt.format(covered)} / ${fmt.format(total)}</span>
+      <b>${share}%</b>
+    </div>
+    <div class="ntc-track" role="progressbar" aria-label="${title}" aria-valuenow="${covered}" aria-valuemin="0" aria-valuemax="${total}">
+      <div style="width:${pct}%"></div>
+    </div>
+    <div class="ntc-summary">
+      <span>${ru ? 'Осталось' : 'Remaining'} <strong>${fmt.format(total - covered)}</strong></span>
+      <span>${ru ? 'Собраны все блоки' : 'All blocks collected'} <strong>${fmt.format(complete)}</strong></span>
+    </div>
+    <span class="ntc-note">${note}</span>`
+}
+
+async function refreshNtcCoverage(): Promise<void> {
+  const card = el('ntc-coverage')
+  if (!card || card.dataset.busy) return
+  const larpExe = state.config.paths.larpExe
+  card.dataset.busy = '1'
+  try {
+    const data = await invoke<NtcCoverage | null>('ntc_coverage', { larpExe }).catch(() => null)
+    if (card !== el('ntc-coverage') || larpExe !== state.config.paths.larpExe) return
+    const id = [getLanguage(), data?.covered, data?.total, data?.complete].join('/')
+    if (id !== card.dataset.snapshot) {
+      card.innerHTML = renderNtcCoverage(data)
+      card.dataset.snapshot = id
+    }
+  } finally {
+    delete card.dataset.busy
+  }
+}
+
 function renderPlay(): string {
   const setup = showFirstRun()
+  const ntc = state.config.launch.ntcMode
+  const coverage = !setup && (ntc === 'collect' || ntc === 'on') && 'ntcHud' in state.boot.defaultLaunch
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
@@ -286,6 +345,7 @@ function renderPlay(): string {
         </dl>
       </div>
 
+      ${coverage ? `<section id="ntc-coverage" class="ntc-coverage">${renderNtcCoverage(null)}</section>` : ''}
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Graphics')}</h2>
@@ -301,6 +361,7 @@ function renderPlay(): string {
 
 const playPage: Page = {
   render: renderPlay, restoreFocus: true,
+  mounted() { void refreshNtcCoverage() },
   update() {
     if (showFirstRun()) updateFirstRunActions()
     updateFactsBar()
@@ -313,6 +374,7 @@ const playPage: Page = {
 export {
   ingestLogMetrics,
   playPage,
+  refreshNtcCoverage,
   resetLiveMetrics,
   updateFactsBar,
   playHeading,

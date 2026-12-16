@@ -3,6 +3,8 @@
 //! A pack is local, trusted input produced by tools/ntc/pack.py.
 use anyhow::{Context, Result, ensure};
 
+mod archive_table;
+pub mod coverage;
 mod indexed;
 use std::{
     collections::{HashMap, HashSet},

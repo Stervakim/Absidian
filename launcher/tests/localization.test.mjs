@@ -310,6 +310,8 @@ test('the Play page keeps preparation results and cancellation available while t
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
+    config: { launch: { ntcMode: 'off' } }, boot: { defaultLaunch: { ntcHud: true } },
+    renderNtcCoverage: () => 'COVERAGE',
     showFirstRun: () => !state.ready || state.firstRunPending,
     renderQuickGraphicsInner: () => 'QUICK',
   }
@@ -323,6 +325,12 @@ test('the Play page keeps preparation results and cancellation available while t
     const html = state.renderPlay()
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
+    assert.equal(html.includes('COVERAGE'), false)
+    for (const mode of ['on', 'collect']) {
+      state.config.launch.ntcMode = mode
+      assert.equal(state.renderPlay().includes('COVERAGE'), state.ready)
+    }
+    state.config.launch.ntcMode = 'off'
     const footer = state.actionbar()
     assert.equal(footer.split('data-action="topbar-launch"').length, 2)
     for (const id of ['shader-progress', 'shader-pct', 'shader-track', 'shader-eta', 'play-after']) {
@@ -386,6 +394,69 @@ function textureControls(launch) {
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   return state
 }
+
+test('NTC HUD is supported only with a launcher toggle and does not change collection mode', async () => {
+  const key = 'ntcHud'
+  const field = launchFields.find(f => f.key === key)
+  assert.equal(advancedEngineFields.filter(id => id === key).length, 1)
+  assert.equal(field.control, 'toggle')
+  const s = textureControls({ ntcMode: 'collect', ntcHud: true })
+  assert.equal(s.renderLaunchFieldRow(field), '')
+  s.boot.defaultLaunch = { ntcMode: 'off', ntcHud: true }
+  for (const code of ['ru', 'en']) {
+    await setLanguage(code, null)
+    for (const checked of [false, true]) {
+      const input = Object.assign(new s.HTMLInputElement(), { type: 'checkbox', checked, reportValidity: () => true })
+      s.handleLaunchInput(input, key)
+      assert.equal(s.config.launch.ntcMode, 'collect')
+      assert.equal(s.config.launch[key], checked)
+      assert.equal(s.isLaunchModified(key), !checked)
+      assert.match(s.renderLaunchFieldRow(field), code === 'ru' ? /Счётчик сбора текстур NTC/ : /NTC collection counter/)
+    }
+  }
+})
+
+test('NTC coverage polls one card, distinguishes partial data and ignores stale snapshots', async () => {
+  const names = ['renderNtcCoverage', 'refreshNtcCoverage']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { paths: { larpExe: 'core.exe' } }
+  let card = { dataset: {} }
+  let snapshot = null
+  let calls = 0
+  const s = {
+    config, getLanguage, el: id => id === 'ntc-coverage' && card,
+    invoke: async (cmd, { larpExe }) => {
+      assert.equal(cmd, 'ntc_coverage')
+      assert.equal(larpExe, config.paths.larpExe)
+      calls++
+      return snapshot
+    },
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), s)
+  await setLanguage('ru', null)
+  await s.refreshNtcCoverage()
+  assert.match(card.innerHTML, /Ожидание/)
+  assert.doesNotMatch(card.innerHTML, /0%/)
+  snapshot = { version: 1, total: 70, covered: 28, complete: 3, archives: 4 }
+  await Promise.all([s.refreshNtcCoverage(), s.refreshNtcCoverage()])
+  assert.equal(calls, 2)
+  assert.match(card.innerHTML, /28 \/ 70/)
+  assert.match(card.innerHTML, /40,00%/)
+  assert.match(card.innerHTML, /Осталось <strong>42/)
+  assert.match(card.innerHTML, /Собраны все блоки <strong>3/)
+  await setLanguage('en', null)
+  snapshot.covered = 70
+  await s.refreshNtcCoverage()
+  assert.match(card.innerHTML, /100\.00%/)
+  assert.match(card.innerHTML, /Remaining <strong>0/)
+  const late = s.refreshNtcCoverage()
+  card = { dataset: {} }
+  await late
+  assert.equal(card.innerHTML, undefined)
+  s.invoke = async () => { throw Error('missing snapshot') }
+  await s.refreshNtcCoverage()
+  assert.match(card.innerHTML, /Waiting for game archive data/)
+})
 
 test('Texture Cache v2 toggles independently of NTC on supported launchers', async () => {
   const key = 'textureCacheV2'

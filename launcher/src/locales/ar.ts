@@ -1,4 +1,6 @@
 export default {
+  "NTC collection counter": "عداد جمع خامات NTC",
+  "Shows texture coverage and the number left in game when NTC or collection is enabled.": "يعرض داخل اللعبة عدد الخامات التي تم جمعها والمتبقية عند تشغيل NTC أو وضع الجمع.",
   "Texture Cache v2 (experimental)": "ذاكرة التخزين المؤقت للأنسجة v2 (تجريبي)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "يحفظ أنسجة BCn المعالجة على القرص لإعادة استخدامها دون تغيير جودتها. يعمل مع NTC أو بدونه.",
   "Neural texture compression (NTC, experimental)": "ضغط الأنسجة العصبي (NTC، تجريبي)",

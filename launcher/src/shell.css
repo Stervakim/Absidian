@@ -996,6 +996,29 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   font-weight: 750;
 }
 
+.ntc-coverage {
+  display: grid;
+  gap: 8px;
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  background: var(--raise);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ntc-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+}
+
+.ntc-summary > strong { margin-inline-end: auto; font-size: 14px; }
+.ntc-summary > b { color: var(--accent); }
+.ntc-track { overflow: hidden; height: 5px; background: var(--well); border-radius: 4px; }
+.ntc-track > div { height: 100%; background: var(--accent); }
+.ntc-note { font-size: 12px; color: var(--fg-muted); line-height: 1.4; }
+
 /* shader prep */
 .shader-drawer {
   border: 0;

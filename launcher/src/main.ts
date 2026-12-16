@@ -21,6 +21,7 @@ import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pag
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
+  refreshNtcCoverage,
   resetLiveMetrics,
   updateFactsBar,
   updateQuickGraphics,
@@ -413,10 +414,12 @@ function wireEvents(): void {
 
   window.addEventListener('focus', () => {
     if (state.tab === 'Mods') void refreshMods()
+    if (state.tab === 'Play') void refreshNtcCoverage()
     void refreshSettings()
   })
 
   window.setInterval(() => {
+    if (state.tab === 'Play' && (!document.hidden || state.process?.active)) void refreshNtcCoverage()
     if (!document.hidden && (state.tab === 'Settings' || state.tab === 'Play')) {
       void refreshSettings()
     }

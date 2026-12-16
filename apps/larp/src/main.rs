@@ -92,6 +92,9 @@ enum Command {
     /// Check the local NTC pack with a synthetic BC4 texture, without a game.
     #[cfg(feature = "ntc-onload")]
     NtcCheck { #[arg(long)] collect: bool },
+    /// Refresh the local texture coverage snapshot without starting the game.
+    #[cfg(feature = "ntc-onload")]
+    NtcCoverage { #[arg(long)] game: PathBuf, #[arg(long)] dstorage: PathBuf },
     /// Isolated Stable 620 engineering evidence, never the game or normal Play.
     #[cfg(feature = "v8-ntc-stable620-engineering")]
     AbcentStable620Engineering {
@@ -339,6 +342,8 @@ fn main() -> Result<()> {
     match cli.command {
         #[cfg(feature = "ntc-onload")]
         Command::NtcCheck { collect } => larp_gpu::ntc::exercise(collect),
+        #[cfg(feature = "ntc-onload")]
+        Command::NtcCoverage { game, dstorage } => larp_gpu::ntc::coverage::refresh(&game, &dstorage),
         #[cfg(feature = "v8-ntc-stable620-engineering")]
         Command::AbcentStable620Engineering { .. } => unreachable!("lab already returned"),
         #[cfg(feature = "v8-ntc-lf1024-engineering")]

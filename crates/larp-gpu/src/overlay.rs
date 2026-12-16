@@ -17,6 +17,10 @@
 //! uploaded by its own worker, so a present only records the copy.
 
 pub mod advisor;
+#[cfg(all(windows, feature = "ntc-onload"))]
+mod coverage;
+#[cfg(all(windows, feature = "ntc-onload"))]
+pub use coverage::{hide_ntc_coverage, show_ntc_coverage};
 mod font;
 pub mod perf;
 
@@ -106,9 +110,16 @@ enum Place {
     /// In the middle of the top too, below the panel at [`Place::Top`]
     /// while that one shows (the startup progress bar is never covered).
     Alert = 3,
+    /// Optional texture progress, on the right, clear of the previous panels.
+    #[cfg(all(windows, feature = "ntc-onload"))]
+    Coverage = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Alert];
+const PLACES: [Place; 4 + cfg!(all(windows, feature = "ntc-onload")) as usize] = [
+    Place::Middle, Place::Corner, Place::Top, Place::Alert,
+    #[cfg(all(windows, feature = "ntc-onload"))]
+    Place::Coverage,
+];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -117,7 +128,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -866,6 +877,8 @@ mod copy {
         corner_right: u32,
         corner_bottom: u32,
         top_bottom: u32,
+        #[cfg(all(windows, feature = "ntc-onload"))]
+        alert_bottom: u32,
     }
 
     /// Both drawing paths key their uploads by the same snapshot. A size or
@@ -915,7 +928,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1039,6 +1052,33 @@ mod copy {
         SPOTS.into_iter().find_map(|spot| place_alert(width, height, room, spot, w, h, pad).map(|(x, y)| (spot, x, y)))
     }
 
+    #[cfg(all(windows, feature = "ntc-onload"))]
+    fn coverage_at(width: u32, height: u32, room: Room, w: u32, h: u32, pad: u32) -> Option<(u32, u32)> {
+        let x = width.checked_sub(w + pad)?;
+        let mut y = room.top_bottom.max(room.alert_bottom) + pad;
+        if x < room.corner_right + pad {
+            y = y.max(room.corner_bottom + pad);
+        }
+        (x >= pad && y + h + pad <= height).then_some((x, y))
+    }
+
+    #[cfg(all(windows, feature = "ntc-onload"))]
+    fn fit_coverage(panel: &Panel, output: Output, room: Room) -> Option<Look> {
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
+        let mut look = Look::corner(scale_for(dpi, client_height, output.height, 100));
+        let (w, h) = size(panel, &look);
+        loop {
+            let pad = look.px(CORNER_INSET);
+            if coverage_at(output.width, output.height, room, look.px(w), look.px(h), pad).is_some() {
+                return Some(look);
+            }
+            if look.scale <= 0.5 {
+                return None;
+            }
+            look.scale = (look.scale - 1.0 / 16.0).max(0.5);
+        }
+    }
+
     fn prepare(
         host: &crate::host::Host,
         picture: &Picture,
@@ -1099,6 +1139,8 @@ mod copy {
             let visible = match place {
                 Place::Middle => menu,
                 Place::Alert => room.reserve_alert,
+                #[cfg(all(windows, feature = "ntc-onload"))]
+                Place::Coverage => !menu && shown(place),
                 _ => shown(place),
             };
             if !visible {
@@ -1111,7 +1153,13 @@ mod copy {
             match place {
                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
-                Place::Middle | Place::Alert => {}
+                Place::Alert => {
+                    #[cfg(all(windows, feature = "ntc-onload"))]
+                    { room.alert_bottom = y + h; }
+                }
+                #[cfg(all(windows, feature = "ntc-onload"))]
+                Place::Coverage => {}
+                Place::Middle => {}
             }
             buffers.push(buffer);
         }
@@ -1156,7 +1204,12 @@ mod copy {
         room: Room,
         changed: impl FnOnce(u64) -> Option<(u64, Panel)>,
     ) -> Option<&mut Drawn> {
-        let room = if place == Place::Alert { room } else { Room::default() };
+        let room = match place {
+            Place::Alert => room,
+            #[cfg(all(windows, feature = "ntc-onload"))]
+            Place::Coverage => room,
+            _ => Room::default(),
+        };
         let number = drawn.as_ref().map_or(0, |d| d.number);
         if let Some((number, source)) = changed(number) {
             // Even an unrenderable replacement invalidates the old upload.
@@ -1171,6 +1224,8 @@ mod copy {
                 (s > 0).then(|| Look::menu(s))
             }
             Place::Corner | Place::Top => corner_look(&d.source, output),
+            #[cfg(all(windows, feature = "ntc-onload"))]
+            Place::Coverage => fit_coverage(&d.source, output, room),
             Place::Alert => {
                 let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
                 fit_alert(&d.source, output, room, dpi, client_height)
@@ -1207,6 +1262,8 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
             Place::Top => ((width - f.Width) / 2, inset),
+            #[cfg(all(windows, feature = "ntc-onload"))]
+            Place::Coverage => coverage_at(width, height, room, f.Width, f.Height, inset)?,
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1233,6 +1290,17 @@ mod copy {
         use super::super::{Band, Row, Span, Tone, ask_panel_scale, panel_scale};
         use super::*;
 
+        #[cfg(all(windows, feature = "ntc-onload"))]
+        #[test]
+        fn coverage_avoids_existing_panels_or_stays_hidden() {
+            let room = Room { corner_right: 600, corner_bottom: 420, top_bottom: 64, alert_bottom: 125, ..Room::default() };
+            assert_eq!(coverage_at(1280, 720, Room::default(), 220, 60, 12), Some((1048, 12)));
+            assert_eq!(coverage_at(1280, 720, room, 220, 60, 12), Some((1048, 137)));
+            assert_eq!(coverage_at(800, 600, room, 220, 60, 12), Some((568, 432)));
+            assert_eq!(coverage_at(800, 480, room, 220, 60, 12), None);
+            assert_eq!(coverage_at(120, 80, room, 220, 60, 12), None);
+        }
+
         #[test]
         fn panel_scale_preserves_default_rounding_and_accounts_for_desktop_scale() {
             for (percent, expected) in [(75, 0.5625), (100, 0.75), (125, 0.9375), (150, 1.125), (200, 1.5)] {
@@ -1252,7 +1320,10 @@ mod copy {
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner, alert] = PLACES.map(output);
+                let updated = PLACES.map(output);
+                let [menu, corner, banner, alert, ..] = updated;
+                #[cfg(all(windows, feature = "ntc-onload"))]
+                assert_eq!(updated[Place::Coverage as usize], original[Place::Coverage as usize]);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);

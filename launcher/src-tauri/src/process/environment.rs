@@ -162,6 +162,12 @@ pub(super) fn build(
     let mut child = ctx.child(config, root, kind);
     #[cfg(windows)]
     {
+        // Preserve the HUD choice even when preparation falls back to original BCn.
+        if kind == Kind::Play && matches!(config.launch.ntc_mode.as_str(), "collect" | "on") {
+            child.env("ABSIDIAN_NTC_HUD", if config.launch.ntc_hud { "1" } else { "0" });
+        } else {
+            child.env_remove("ABSIDIAN_NTC_HUD");
+        }
         const CACHE_REQUEST: &str = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
         if kind == Kind::Play && config.launch.texture_cache_v2 {
             child.env(CACHE_REQUEST, "1");

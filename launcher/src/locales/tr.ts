@@ -1,4 +1,6 @@
 export default {
+  "NTC collection counter": "NTC toplama sayacı",
+  "Shows texture coverage and the number left in game when NTC or collection is enabled.": "NTC veya toplama açıkken toplanan ve kalan doku sayısını oyunda gösterir.",
   "Texture Cache v2 (experimental)": "Doku önbelleği v2 (deneysel)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "İşlenen BCn dokularını kalite kaybı olmadan yeniden kullanmak üzere diske kaydeder. NTC açıkken de kapalıyken de çalışır.",
   "Neural texture compression (NTC, experimental)": "Sinir ağıyla doku sıkıştırma (NTC, deneysel)",

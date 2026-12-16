@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "NTC collection counter": "Compteur de collecte NTC",
+  "Shows texture coverage and the number left in game when NTC or collection is enabled.": "Affiche en jeu le nombre de textures collectées et restantes quand NTC ou la collecte est activé.",
   "Texture Cache v2 (experimental)": "Cache de textures v2 (expérimental)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Enregistre les textures BCn traitées sur le disque pour les réutiliser sans perte de qualité. Fonctionne avec ou sans NTC.",
   "Neural texture compression (NTC, experimental)": "Compression neuronale des textures (NTC, expérimental)",

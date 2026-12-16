@@ -128,6 +128,26 @@ fn default_play_command() {
 }
 
 #[test]
+fn ntc_hud_is_only_passed_for_collection_or_ntc_play() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    for mode in ["off", "collect", "on"] {
+        config.launch.ntc_mode = mode.into();
+        for hud in [true, false] {
+            config.launch.ntc_hud = hud;
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = action(&config, root, kind, false);
+                let (_, value) = child.get_envs().find(|(k, _)| *k == "ABSIDIAN_NTC_HUD").unwrap();
+                let expected = (kind == Kind::Play && mode != "off")
+                    .then_some(std::ffi::OsStr::new(if hud { "1" } else { "0" }));
+                assert_eq!(value, expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn original_texture_cache_is_only_requested_for_opted_in_play() {
     const REQUEST: &str = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
     let temp = tempfile::tempdir().unwrap();
@@ -244,6 +264,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("ABSIDIAN_NTC", "collect"),
+        ("ABSIDIAN_NTC_HUD", "1"),
         ("LARP_ASYNC_COMPUTE", "0"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
@@ -508,6 +529,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
             }
             child.env("larp_hdr", "mixed case");
             child.env("ABSIDIAN_NTC", "collect");
+            child.env("ABSIDIAN_NTC_HUD", "1");
             child.env("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1", "1");
             for key in [
                 "PIPELINE_WORKERS",
@@ -545,6 +567,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
                 expected.insert("ABSIDIAN_NTC".into(), None);
+                expected.insert("ABSIDIAN_NTC_HUD".into(), None);
                 expected.insert("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1".into(), None);
                 expected.extend(
                     set.into_iter()

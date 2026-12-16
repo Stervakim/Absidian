@@ -1,4 +1,6 @@
 export default {
+  "NTC collection counter": "Contatore raccolta NTC",
+  "Shows texture coverage and the number left in game when NTC or collection is enabled.": "Mostra in gioco le texture raccolte e quelle mancanti quando NTC o la raccolta sono attivi.",
   "Texture Cache v2 (experimental)": "Cache delle texture v2 (sperimentale)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Salva su disco le texture BCn elaborate per riutilizzarle senza perdita di qualità. Funziona con o senza NTC.",
   "Neural texture compression (NTC, experimental)": "Compressione neurale delle texture (NTC, sperimentale)",

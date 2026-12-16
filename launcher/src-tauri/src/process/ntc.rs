@@ -201,9 +201,11 @@ mod tests {
     #[test]
     fn fallback_does_not_inherit_the_previous_index() {
         let mut cmd = Command::new("unused");
+        cmd.env("ABSIDIAN_NTC_HUD", "1");
         apply(&mut cmd, true);
         assert!(cmd.get_envs().any(|(k, v)| k == "ABSIDIAN_NTC_INDEXED" && v.unwrap() == "1"));
         apply(&mut cmd, false);
+        assert!(cmd.get_envs().any(|(k, v)| k == "ABSIDIAN_NTC_HUD" && v.unwrap() == "1"));
         assert!(cmd.get_envs().any(|(k, v)| k == "ABSIDIAN_NTC" && v.unwrap() == "off"));
         assert!(!cmd.get_envs().any(|(k, v)| k == "ABSIDIAN_NTC_INDEXED" && v.is_some()));
     }

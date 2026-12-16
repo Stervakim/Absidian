@@ -97,6 +97,8 @@ pub struct LaunchOptions {
     #[cfg(windows)]
     pub ntc_mode: String,
     #[cfg(windows)]
+    pub ntc_hud: bool,
+    #[cfg(windows)]
     pub texture_cache_v2: bool,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -142,6 +144,8 @@ impl Default for LaunchOptions {
             prepare_mode: "full".into(),
             #[cfg(windows)]
             ntc_mode: "off".into(),
+            #[cfg(windows)]
+            ntc_hud: true,
             #[cfg(windows)]
             texture_cache_v2: false,
             perf_overlay: false,
@@ -595,10 +599,13 @@ mod tests {
     #[test]
     fn original_texture_cache_is_opt_in_and_independent_of_ntc() {
         let mut config: Config = serde_json::from_str(r#"{"launch":{"ntcMode":"on"}}"#).unwrap();
+        assert!(config.launch.ntc_hud);
+        config.launch.ntc_hud = false;
         assert!(!config.launch.texture_cache_v2);
         config.launch.texture_cache_v2 = true;
         config.validate().unwrap();
         let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["ntcHud"], false);
         assert_eq!(saved["launch"]["textureCacheV2"], true);
         assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
         assert!(serde_json::from_str::<Config>(r#"{"launch":{"textureCacheV2":"true"}}"#).is_err());
