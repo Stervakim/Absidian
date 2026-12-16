@@ -1,0 +1,720 @@
+diff --git a/crates/larp-gpu/src/mip_source_view.rs b/crates/larp-gpu/src/mip_source_view.rs
+new file mode 100644
+index 0000000..671584e
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_source_view.rs
+@@ -0,0 +1,337 @@
++//! Loaded BCn content + actual SRV request, tied to ONE Hosted allocation.
++//! This is an input for matching private provider assets, not a sampler,
++//! descriptor selection, usage permission, cache key or lifetime certificate.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use larp_formats::texture::{Dimension, Layout};
++use std::sync::{OnceLock, atomic::{AtomicU8, Ordering::{Acquire, AcqRel}}};
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Source {
++    resource: u32,
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    extent: [u32; 2],
++    mips: u32,
++    active_bytes: u64,
++    digest: [u8; 32],
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Miss { Layout, Short, Scratch }
++
++fn family(f: u32) -> Option<(u32, u32)> {
++    match f {
++        70..=84 => Some((70 + (f - 70) / 3 * 3, if matches!(f, 70..=72 | 79..=81) { 8 } else { 16 })),
++        94..=99 => Some((94 + (f - 94) / 3 * 3, 16)),
++        _ => None,
++    }
++}
++
++/// Read the original CPU input, never uninitialized pitch padding, original
++/// GPU mappings, compressed upload heaps, a supplied digest, or retired pages.
++/// Read in canonical order, including all shared-tail mips. One scratch row
++/// (at most 64 KiB); callbacks cannot keep a borrowed row past this iteration.
++fn walk(layout: &Layout, bytes: &[u8], mut visit: impl FnMut(u32, &[u8])) -> Result<(), Miss> {
++    let d = layout.desc;
++    if d.dimension != Dimension::Tex2d || d.depth != 1 || d.samples != 1
++        || layout.slices != 1 || layout.thick || d.block != 4
++        || !matches!(d.element_bytes, 8 | 16) || !(1..=16_384).contains(&d.width)
++        || !(1..=16_384).contains(&d.height) || layout.mips.len() != d.mips as usize
++        || !(1..=32 - d.width.max(d.height).leading_zeros()).contains(&d.mips)
++    { return Err(Miss::Layout); }
++    if (bytes.len() as u64) < layout.size { return Err(Miss::Short); }
++    let block = d.element_bytes as usize;
++    let capacity = d.width.div_ceil(4) as usize * block;
++    let mut row = Vec::new();
++    row.try_reserve_exact(capacity).map_err(|_| Miss::Scratch)?;
++    row.resize(capacity, 0);
++    for (level, m) in layout.mips.iter().enumerate() {
++        let level = level as u32;
++        if m.depth != 1 || m.width != (d.width >> level).max(1).div_ceil(4)
++            || m.height != (d.height >> level).max(1).div_ceil(4)
++        { return Err(Miss::Layout); }
++        let active = &mut row[..m.width as usize * block];
++        for y in 0..m.height {
++            for (x, dst) in active.chunks_exact_mut(block).enumerate() {
++                let offset = layout.offset(level, x as u32, y, 0).map_err(|_| Miss::Layout)?;
++                let begin = usize::try_from(offset).map_err(|_| Miss::Short)?;
++                let end = begin.checked_add(block).ok_or(Miss::Short)?;
++                if end as u64 > layout.size { return Err(Miss::Short); }
++                dst.copy_from_slice(bytes.get(begin..end).ok_or(Miss::Short)?);
++            }
++            visit(level, active);
++        }
++    }
++    Ok(())
++}
++
++pub(crate) fn capture(layout: &Layout, bytes: &[u8], resource: u32) -> Result<Source, Miss> {
++    let d = layout.desc;
++    if family(resource).is_none_or(|(_, b)| b != d.element_bytes) { return Err(Miss::Layout); }
++    let mut h = blake3::Hasher::new_derive_key("Abcent BCn original source rows v1");
++    for n in [resource, d.width, d.height, d.mips, d.element_bytes] { h.update(&n.to_le_bytes()); }
++    let mut active_bytes = 0;
++    walk(layout, bytes, |level, row| {
++        h.update(&level.to_le_bytes());
++        h.update(&(row.len() as u32).to_le_bytes());
++        h.update(row);
++        active_bytes += row.len() as u64;
++    })?;
++    Ok(Source { resource, mips: d.mips, active_bytes, digest: *h.finalize().as_bytes(),
++        #[cfg(feature = "v8-ntc-stable-int8")]
++        extent: [d.width, d.height],
++    })
++}
++
++// Only initialized, meaningful fields of a post-fit Texture2D or one-slice
++// Texture2DArray SRV. Never retain padding, resource pointers or slot numbers.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct View([u32; 6]);
++
++impl View {
++    fn new(asked: u32, w: [u32; 10]) -> Option<Self> {
++        let (typeless, _) = family(w[0])?;
++        if asked != w[0] || w[0] == typeless || w[5] == 0 { return None; }
++        let clamp = match w[1] {
++            4 if w[6] == 0 => w[7],
++            5 if w[6] == 0 && w[7] == 1 && w[8] == 0 => w[9],
++            _ => return None,
++        };
++        let lod = f32::from_bits(clamp);
++        if !lod.is_finite() || lod < 0.0 { return None; }
++        Some(Self([w[0], w[1], w[2], w[4], w[5], clamp]))
++    }
++
++    fn matches(self, src: Source) -> bool {
++        let [fmt, _, _, first, count, _] = self.0;
++        family(fmt).is_some_and(|(base, _)| src.resource == base || src.resource == fmt)
++            && first < src.mips && (count == u32::MAX || count <= src.mips - first)
++    }
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Finding { Waiting, Repeated, Joined, Conflict }
++
++const SOURCE: u8 = 1;
++const VIEW: u8 = 2;
++const CONFLICT: u8 = 4;
++const BOTH: u8 = SOURCE | VIEW;
++
++#[cfg(feature = "v8-ntc-native-custody")]
++mod native {
++    pub(super) const JOIN: u8 = 1;
++    pub(super) const EXECUTE: u8 = 2;
++    pub(super) const ESCAPE: u8 = 4;
++    pub(super) const REPORTED: u8 = 8;
++    pub(super) const OBSERVED: u8 = JOIN | EXECUTE;
++}
++
++/// The two events may race: reservation of one cell does not publish the
++/// other. The second release/acquire update sees both completed cells and
++/// joins once. A divergent SRV or source is permanently ambiguous. No global
++/// table: a new Hosted (including compaction) starts with no proof.
++#[derive(Default)]
++pub(crate) struct Link {
++    source: OnceLock<Source>,
++    view: OnceLock<View>,
++    state: AtomicU8,
++    // Actual queue handoff, independently witnessed source/SRV, and any
++    // direct title-resource escape. Off by default; no alternate resource.
++    #[cfg(feature = "v8-ntc-native-custody")]
++    native: AtomicU8,
++}
++
++/// Reporting-only snapshot: never provides a content key or lifetime authority.
++#[cfg(feature = "v8-ntc-native-custody")]
++pub(super) struct LifetimeFacts {
++    pub(super) source: bool,
++    pub(super) typed_bc4: bool,
++    pub(super) one_mip_slot: bool,
++    pub(super) executed: bool,
++    pub(super) conflict: bool,
++    pub(super) escaped: bool,
++}
++
++/// Original upload/SRV facts. Does not certify semantic role, completion or GPU sampling.
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct NativeRoughness {
++    pub(crate) source: [u8; 32],
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) mips: u32,
++}
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++/// Independently captured original encoded BC4 blocks, never NTC output.
++pub(crate) struct Bc4Control {
++    source: [u8;32],
++    mip: u32,
++    extent: [u32;2],
++    encoded: Box<[u8]>,
++}
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[allow(dead_code, reason = "The gated evidence path has no title startup caller.")]
++impl Bc4Control {
++    pub(crate) fn matches(&self, source:[u8;32],mip:u32,extent:[u32;2]) -> bool {
++        (self.source,self.mip,self.extent)==(source,mip,extent)
++    }
++    pub(crate) fn encoded(&self) -> &[u8] { &self.encoded }
++}
++
++impl Link {
++    pub(crate) fn source(&self, source: Source) -> Finding {
++        self.put(&self.source, source, SOURCE)
++    }
++
++    pub(crate) fn view(&self, asked: u32, words: [u32; 10]) -> Finding {
++        let Some(view) = View::new(asked, words) else { return self.conflict() };
++        self.put(&self.view, view, VIEW)
++    }
++
++    pub(crate) fn conflict(&self) -> Finding {
++        if self.state.fetch_or(CONFLICT, AcqRel) & CONFLICT == 0 {
++            Finding::Conflict
++        } else {
++            Finding::Repeated
++        }
++    }
++
++    fn put<T: Copy + Eq>(&self, cell: &OnceLock<T>, value: T, bit: u8) -> Finding {
++        if cell.set(value).is_err() {
++            return if cell.get() == Some(&value) { Finding::Repeated } else { self.conflict() };
++        }
++        let before = self.state.fetch_or(bit, AcqRel);
++        if before & CONFLICT != 0 { return Finding::Repeated; }
++        if before | bit != BOTH { return Finding::Waiting; }
++        if self.identity().is_some() {
++            #[cfg(feature = "v8-ntc-native-custody")]
++            self.native.fetch_or(native::JOIN, AcqRel);
++            Finding::Joined
++        } else {
++            self.conflict()
++        }
++    }
++
++    #[cfg(feature = "v8-ntc-native-custody")]
++    pub(super) fn native_executed(&self) -> bool {
++        self.native.fetch_or(native::EXECUTE, AcqRel) & native::EXECUTE == 0
++    }
++
++    #[cfg(feature = "v8-ntc-native-custody")]
++    pub(super) fn native_escape(&self) -> bool {
++        self.native.fetch_or(native::ESCAPE, AcqRel) & native::ESCAPE == 0
++    }
++
++    /// Just a snapshot of exact original input. Never says that the
++    /// queue completed, that a resource is still owned by the renderer,
++    /// that a shader sampled it, or that a provider may attach an output.
++    #[cfg(feature = "v8-ntc-native-custody")]
++    pub(super) fn native_input_observed(&self) -> bool {
++        self.native.load(Acquire) & !native::REPORTED == native::OBSERVED
++            && self.state.load(Acquire) == BOTH
++    }
++
++    /// Count the observation at most once in any ordering. No digest,
++    /// driver/API call, wait or allocation under the registry lock.
++    #[cfg(feature = "v8-ntc-native-custody")]
++    pub(super) fn claim_native_input(&self) -> bool {
++        self.native_input_observed() && self.native.compare_exchange(
++            native::OBSERVED, native::OBSERVED | native::REPORTED, AcqRel, Acquire,
++        ).is_ok() && self.native_input_observed()
++    }
++
++    /// The separate cells may race. Record conservative, revocable metadata only.
++    /// No digest, source bytes, receipts, native references or authority.
++    #[cfg(feature = "v8-ntc-native-custody")]
++    pub(super) fn lifetime_facts(&self) -> LifetimeFacts {
++        let before = self.state.load(Acquire);
++        let mut typed_bc4 = false;
++        let mut one_mip_slot = false;
++        if before == BOTH && let Some(src) = self.source.get() && let Some(v) = self.view.get() {
++            let View([fmt, dimension, components, first, count, clamp]) = *v;
++            // "Whole original" can be all declared mips. The current native
++            // shadow slot is narrower: explicitly count=1, +0.0, mip0 only.
++            typed_bc4 = v.matches(*src) && (fmt, dimension, components, first) == (80, 4, 5768, 0)
++                && (count == u32::MAX || count == src.mips) && f32::from_bits(clamp) == 0.0;
++            one_mip_slot = typed_bc4 && src.mips == 1 && count == 1 && clamp == 0;
++        }
++        let native = self.native.load(Acquire);
++        let after = self.state.load(Acquire);
++        LifetimeFacts {
++            source: after & SOURCE != 0,
++            typed_bc4: typed_bc4 && before == after,
++            one_mip_slot: one_mip_slot && before == after,
++            executed: native & native::EXECUTE != 0,
++            conflict: after & CONFLICT != 0,
++            escaped: native & native::ESCAPE != 0,
++        }
++    }
++
++    /// Exact supported original unsigned BC4 view; never infers material role.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    #[allow(dead_code, reason = "Used by the separately gated native ABI.")]
++    pub(crate) fn stable_roughness_input(&self) -> Option<NativeRoughness> {
++        if !self.native_input_observed() { return None; }
++        let source = *self.source.get()?;
++        let View([format, dim, mapping, first, count, clamp]) = *self.view.get()?;
++        // BC4_UNORM, Texture2D, default components, complete mip range.
++        if (format, dim, mapping, first) != (80, 4, 5768, 0)
++            || (count != u32::MAX && count != source.mips)
++            || f32::from_bits(clamp) != 0.0 { return None; }
++        let key = self.identity()?;
++        self.native_input_observed().then_some(NativeRoughness { source: key,
++            width: source.extent[0], height: source.extent[1], mips: source.mips })
++    }
++
++    /// Re-attest all original active bytes, then retain only the selected mip
++    /// from the same immutable input. Call outside the resource registry lock.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    #[allow(dead_code, reason = "The gated evidence path has no title startup caller.")]
++    pub(crate) fn stable_bc4_control(&self,layout:&Layout,bytes:&[u8],level:u32) -> Option<Bc4Control> {
++        let original=self.stable_roughness_input()?;
++        if level>=original.mips { return None; }
++        let source=*self.source.get()?;
++        if !matches!(source.resource,79|80) || capture(layout,bytes,source.resource).ok()!=Some(source) {
++            return None;
++        }
++        let extent=[(original.width>>level).max(1),(original.height>>level).max(1)];
++        let mip=layout.mips.get(level as usize)?;
++        if mip.width!=extent[0].div_ceil(4) || mip.height!=extent[1].div_ceil(4) { return None; }
++        let pitch=mip.width as usize*8;
++        let size=pitch.checked_mul(mip.height as usize)?;
++        if size>4<<20 { return None; } // one evidence input, no renderer texture quota
++        let mut out=Vec::new();
++        out.try_reserve_exact(size).ok()?;
++        out.resize(size,0);
++        layout.detile(bytes,level,0,&mut out,pitch,size).ok()?;
++        (self.stable_roughness_input()==Some(original)).then(||Bc4Control{source:original.source,
++            mip:level,extent,encoded:out.into_boxed_slice()})
++    }
++
++    /// One off-title witnessed original placement, never a game descriptor or a sampled texture.
++    #[cfg(feature = "v8-ntc-stable620-engineering")]
++    pub(crate) fn attach_engineering_upload(&self,w:&crate::stable_ntc::engineering::OriginalGpuWitness<'_>)->bool {
++        if !w.about(self) || self.identity().is_none() { return false; }
++        self.native_executed();
++        self.stable_roughness_input().is_some()
++    }
++
++    /// Process-local comparison only. Never log the digest. A compatible SRV
++    /// request cannot prove actual shader sampling, semantic role, queue
++    /// completion, GPU health, content residency or authority to publish.
++    pub(crate) fn identity(&self) -> Option<[u8; 32]> {
++        if self.state.load(Acquire) != BOTH { return None; }
++        let source = *self.source.get()?;
++        let view = *self.view.get()?;
++        if !view.matches(source) { return None; }
++        let mut h = blake3::Hasher::new_derive_key("Abcent BCn source and resolved view v1");
++        h.update(&source.digest);
++        h.update(&source.active_bytes.to_le_bytes());
++        for v in view.0 { h.update(&v.to_le_bytes()); }
++        (self.state.load(Acquire) == BOTH).then(|| *h.finalize().as_bytes())
++    }
++}
++
++#[cfg(test)]
++#[path = "mip_source_view_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/mip_source_view_tests.rs b/crates/larp-gpu/src/mip_source_view_tests.rs
+new file mode 100644
+index 0000000..7e6b460
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_source_view_tests.rs
+@@ -0,0 +1,371 @@
++//! Exact larp-formats tile/detile controls for the same source probe used by loaded textures.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use super::*;
++use larp_formats::texture::{Desc, Swizzle};
++use std::sync::{Arc, Barrier};
++
++fn fixture(width: u32, height: u32, mips: u32, block_bytes: u32, mode: Swizzle, filler: u8) -> (Layout, Vec<u8>, Vec<u8>) {
++    let l = Layout::new(&Desc {
++        dimension: Dimension::Tex2d, width, height, depth: 1, mips,
++        element_bytes: block_bytes, block: 4, samples: 1, swizzle: mode,
++    }).unwrap();
++    let mut image = vec![filler; l.size as usize];
++    let mut control = Vec::new();
++    for (level, m) in l.mips.iter().enumerate() {
++        let pitch = m.width as usize * block_bytes as usize;
++        let size = pitch * m.height as usize;
++        let linear: Vec<_> = (0..size).map(|i| (i * 13 + level * 17 + i / 256) as u8).collect();
++        l.tile(&mut image, level as u32, 0, &linear, pitch, size).unwrap();
++        let mut verify = vec![0; size];
++        l.detile(&image, level as u32, 0, &mut verify, pitch, size).unwrap();
++        assert_eq!(verify, linear);
++        control.extend_from_slice(&verify);
++    }
++    (l, image, control)
++}
++
++fn source() -> Source {
++    let (layout, image, _) = fixture(63, 23, 6, 8, Swizzle::SW_4KB_S, 0);
++    capture(&layout, &image, 79).unwrap()
++}
++
++fn words() -> [u32; 10] { [80, 4, 5768, 0, 0, 6, 0, 0, 0, 0] }
++
++#[test]
++fn active_rows_match_real_detile_across_odd_mips_and_tails() {
++    for (block, fmt) in [(8, 72), (8, 80), (16, 74), (16, 78), (16, 83), (16, 95), (16, 99)] {
++        let mut reference = None;
++        for mode in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
++            for fill in [0x00, 0xff] {
++                let (l, mut image, control) = fixture(259, 133, 9, block, mode, fill);
++                image.extend_from_slice(&[fill; 17]); // title placement suffix is not content
++                let mut packed = Vec::new();
++                walk(&l, &image, |_, row| packed.extend_from_slice(row)).unwrap();
++                assert_eq!(packed, control);
++                let key = capture(&l, &image, fmt).unwrap();
++                assert_eq!(key.active_bytes, control.len() as u64);
++                assert!(reference.is_none_or(|r| r == key));
++                reference = Some(key);
++            }
++        }
++    }
++}
++
++#[test]
++fn last_byte_of_smallest_mip_and_format_have_distinct_keys() {
++    let (l, mut image, _) = fixture(128, 128, 8, 16, Swizzle::SW_64KB_S, 0);
++    let first = capture(&l, &image, 99).unwrap();
++    assert!(capture(&l, &image, 98).unwrap() != first);
++    image[l.offset(7, 0, 0, 0).unwrap() as usize + 15] ^= 0x80;
++    assert!(capture(&l, &image, 99).unwrap() != first);
++}
++
++#[test]
++fn same_rows_but_different_texel_dimensions_have_distinct_keys() {
++    let (a, aa, _) = fixture(1, 1, 1, 8, Swizzle::LINEAR, 0);
++    let (b, bb, _) = fixture(4, 4, 1, 8, Swizzle::LINEAR, 0);
++    assert!(capture(&a, &aa, 80).unwrap() != capture(&b, &bb, 80).unwrap());
++}
++
++#[test]
++fn reject_short_wrong_family_malformed_or_partial_input() {
++    let (mut l, image, _) = fixture(64, 32, 6, 8, Swizzle::SW_4KB_S, 0);
++    assert!(capture(&l, &image[..image.len() - 1], 80).is_err());
++    for fmt in [0, 28, 83, 87, 94, 99, 100] {
++        assert!(capture(&l, &image, fmt).is_err());
++    }
++    l.desc.depth = 2;
++    assert!(capture(&l, &image, 80).is_err());
++    l.desc.depth = 1;
++    l.mips.pop();
++    assert!(capture(&l, &image, 80).is_err());
++}
++
++#[test]
++fn full_width_one_row_no_level_cap_or_padding() {
++    let (l, image, _) = fixture(16384, 1, 15, 16, Swizzle::SW_4KB_S, 0xa5);
++    let mut lengths = vec![];
++    walk(&l, &image, |i, row| lengths.push((i, row.len()))).unwrap();
++    assert_eq!(lengths.len(), 15);
++    assert_eq!(lengths[0], (0, 65536));
++    assert_eq!(lengths[14], (14, 16));
++}
++
++#[test]
++fn source_and_view_either_order_match_once_per_owner_without_global_cross_talk() {
++    let s = source();
++    let left = Link::default();
++    let right = Link::default();
++    assert_eq!(left.source(s), Finding::Waiting);
++    assert_eq!(right.view(80, words()), Finding::Waiting);
++    assert!(left.identity().is_none() && right.identity().is_none());
++    assert_eq!(left.view(80, words()), Finding::Joined);
++    assert_eq!(right.source(s), Finding::Joined);
++    assert!(left.identity().is_some() && left.identity() == right.identity());
++    assert_eq!(left.source(s), Finding::Repeated);
++    assert_eq!(left.view(80, words()), Finding::Repeated);
++    assert!(Link::default().identity().is_none()); // moved/compacted host does not inherit
++}
++
++#[test]
++fn different_typed_views_are_not_one_interchangeable_material() {
++    let link = Link::default();
++    assert_eq!(link.source(source()), Finding::Waiting);
++    assert_eq!(link.view(80, words()), Finding::Joined);
++    let mut other = words();
++    other[0] = 81;
++    assert_eq!(link.view(81, other), Finding::Conflict);
++    assert!(link.identity().is_none());
++    assert_ne!(link.view(80, words()), Finding::Joined);
++    let mut source_changed = source();
++    source_changed.digest[31] ^= 1;
++    let secondary = Link::default();
++    assert_eq!(secondary.source(source()), Finding::Waiting);
++    assert_eq!(secondary.source(source_changed), Finding::Conflict);
++    assert!(secondary.identity().is_none());
++}
++
++#[test]
++fn only_effective_compatible_srv_data_counts_ignore_padding_and_reject_casts() {
++    let mut clean = words();
++    let l = Link::default();
++    assert_eq!(l.view(80, clean), Finding::Waiting);
++    clean[3] = 44;
++    clean[8] = 92;
++    clean[9] = 53;
++    assert_eq!(l.view(80, clean), Finding::Repeated);
++    for (field, bad) in [(0, 79), (0, 83), (1, 9), (4, 3), (5, 0), (5, 7), (6, 1), (7, f32::NAN.to_bits())] {
++        let bad_link = Link::default();
++        bad_link.source(source());
++        let mut invalid = words();
++        invalid[field] = bad;
++        assert_ne!(bad_link.view(invalid[0], invalid), Finding::Joined);
++        assert!(bad_link.identity().is_none());
++    }
++    assert_eq!(l.view(81, words()), Finding::Conflict);
++    assert!(l.identity().is_none());
++}
++
++#[test]
++fn all_remaining_mips_and_single_slice_array_match_but_do_not_alias_2d() {
++    let src = source();
++    let plain = Link::default();
++    let array = Link::default();
++    plain.source(src);
++    array.source(src);
++    let mut view = words();
++    view[5] = u32::MAX;
++    assert_eq!(plain.view(80, view), Finding::Joined);
++    view[1] = 5;
++    view[7] = 1;
++    assert_eq!(array.view(80, view), Finding::Joined);
++    assert!(array.identity() != plain.identity());
++}
++
++#[test]
++fn parallel_delivery_has_no_lost_or_duplicate_first_join() {
++    let s = source();
++    for _ in 0..32 {
++        let link = Arc::new(Link::default());
++        let gate = Arc::new(Barrier::new(8));
++        let threads: Vec<_> = (0..8).map(|i| {
++            let link = link.clone();
++            let gate = gate.clone();
++            std::thread::spawn(move || {
++                gate.wait();
++                if i % 2 == 0 { link.source(s) } else { link.view(80, words()) }
++            })
++        }).collect();
++        let joined = threads.into_iter().map(|t| t.join().unwrap()).filter(|f| *f == Finding::Joined).count();
++        assert_eq!(joined, 1);
++        assert!(link.identity().is_some());
++    }
++}
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[test]
++fn native_original_requires_exact_view_and_landing_plus_execute_in_either_order() {
++    for execute_first in [false, true] {
++        let link = Link::default();
++        if execute_first { assert!(link.native_executed()); }
++        assert!(!link.claim_native_input());
++        assert_eq!(link.view(80,words()), Finding::Waiting);
++        assert!(!link.claim_native_input());
++        assert_eq!(link.source(source()), Finding::Joined);
++        if !execute_first {
++            assert!(!link.claim_native_input());
++            assert!(link.native_executed());
++        }
++        assert!(!link.native_executed());
++        assert!(link.claim_native_input());
++        assert!(!link.claim_native_input());
++        // Conditional input snapshot only, not a provider-output witness.
++        assert!(link.native_input_observed());
++    }
++}
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[test]
++fn direct_title_resource_escape_and_descriptor_conflict_revoke_native_input() {
++    for before in [true, false] {
++        let link = Link::default();
++        if before { assert!(link.native_escape()); }
++        link.source(source());
++        link.view(80,words());
++        link.native_executed();
++        assert_eq!(link.claim_native_input(), !before);
++        if !before { assert!(link.native_escape()); }
++        assert!(!link.native_escape());
++        assert!(!link.native_input_observed());
++        // Raw descriptor provenance can still diagnose the local control.
++        assert!(link.identity().is_some());
++        assert!(!link.claim_native_input());
++    }
++    let link = Link::default();
++    link.source(source());
++    link.view(80,words());
++    link.native_executed();
++    assert!(link.claim_native_input());
++    link.conflict();
++    assert!(!link.native_input_observed());
++    assert!(!link.claim_native_input());
++}
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[test]
++fn a_new_allocation_never_inherits_a_native_observation() {
++    let source_key = source();
++    let first = Link::default();
++    first.source(source_key);
++    first.view(80,words());
++    first.native_executed();
++    assert!(first.claim_native_input());
++    let new = Link::default();
++    new.view(80,words());
++    new.source(source_key);
++    assert_eq!(new.identity(), first.identity()); // content and SRV are identical
++    assert!(!new.native_input_observed()); // execution was of the other allocation
++    assert!(!new.claim_native_input());
++}
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[test]
++fn parallel_descriptor_upload_and_execute_have_only_one_combined_observation() {
++    for _ in 0..96 {
++        let link=Arc::new(Link::default());
++        let start=Arc::new(Barrier::new(3));
++        let report=std::thread::scope(|s| {
++            let a=s.spawn(|| { start.wait(); link.source(source()); link.claim_native_input() });
++            let b=s.spawn(|| { start.wait(); link.view(80,words()); link.claim_native_input() });
++            let c=s.spawn(|| { start.wait(); link.native_executed(); link.claim_native_input() });
++            [a.join().unwrap(),b.join().unwrap(),c.join().unwrap()]
++        });
++        assert_eq!(report.iter().filter(|n| **n).count(),1);
++    }
++}
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[test]
++fn stable_dp4a_control_is_the_original_full_native_bc4_view_only() {
++    let link=Link::default();
++    link.source(source());
++    link.view(80,words());
++    assert!(link.stable_roughness_input().is_none());
++    link.native_executed();
++    let accepted=link.stable_roughness_input().unwrap();
++    assert_eq!((accepted.width,accepted.height,accepted.mips),(63,23,6));
++    assert_eq!(Some(accepted.source),link.identity());
++    link.native_escape();
++    assert!(link.stable_roughness_input().is_none());
++
++    for (field, value) in [(2, 0), (4, 1), (5, 3), (7, 1f32.to_bits())] {
++        let link=Link::default();
++        let mut changed=words();
++        changed[field]=value;
++        link.source(source());
++        link.view(80,changed);
++        link.native_executed();
++        assert!(link.stable_roughness_input().is_none());
++    }
++    let link=Link::default();
++    link.source(source());
++    let mut default_mips=words();
++    default_mips[5]=u32::MAX;
++    link.view(80,default_mips);
++    link.native_executed();
++    assert!(link.stable_roughness_input().is_some());
++}
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[test]
++fn original_bc4_control_refuses_another_source_mip_or_escaped_native_owner() {
++    let (layout,mut image,first)=fixture(63,23,6,8,Swizzle::SW_4KB_S,0);
++    let link=Link::default();
++    link.source(capture(&layout,&image,79).unwrap());
++    link.view(80,words());
++    assert!(link.stable_bc4_control(&layout,&image,0).is_none());
++    link.native_executed();
++    let control=link.stable_bc4_control(&layout,&image,0).unwrap();
++    let source=link.identity().unwrap();
++    assert!(control.matches(source,0,[63,23]));
++    assert!(!control.matches(source,1,[31,11]));
++    assert!(!control.matches([0;32],0,[63,23]));
++    assert_eq!(control.encoded(),&first[..layout.mips[0].width as usize*layout.mips[0].height as usize*8]);
++    let offset=layout.offset(5,0,0,0).unwrap() as usize;
++    image[offset]^=1;
++    assert!(link.stable_bc4_control(&layout,&image,0).is_none());
++    image[offset]^=1;
++    link.native_escape();
++    assert!(link.stable_bc4_control(&layout,&image,0).is_none());
++}
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[test]
++fn lifetime_metadata_distinguishes_full_source_from_literal_single_mip_shadow() {
++    let (layout, image, _) = fixture(63, 23, 1, 8, Swizzle::SW_4KB_S, 0);
++    let source = capture(&layout, &image, 80).unwrap();
++    // Stable uses float equality for min LOD in its input description,
++    // but the concrete one-mip descriptor selector requires literal +0.
++    for (count, clamp, shadow) in [(1, 0, true), (u32::MAX, 0, false), (1, (-0.0f32).to_bits(), false)] {
++        let link = Link::default();
++        assert!(!link.lifetime_facts().source);
++        assert_eq!(link.source(source), Finding::Waiting);
++        let before = link.lifetime_facts();
++        assert!(before.source && !before.typed_bc4 && !before.executed && !before.escaped);
++        let mut v = words();
++        v[5] = count;
++        v[7] = clamp;
++        assert_eq!(link.view(80, v), Finding::Joined);
++        let joined = link.lifetime_facts();
++        assert!(joined.source && joined.typed_bc4 && !joined.executed && !joined.escaped);
++        assert_eq!(joined.one_mip_slot, shadow);
++        assert!(link.native_executed());
++        assert!(link.native_escape());
++        let escaped = link.lifetime_facts();
++        assert!(escaped.source && escaped.typed_bc4 && escaped.executed && escaped.escaped);
++        assert_eq!(escaped.one_mip_slot, shadow); // valid view metadata does not undo an escape
++        link.conflict();
++        let revoked = link.lifetime_facts();
++        assert!(revoked.source && revoked.executed && revoked.escaped && revoked.conflict);
++        assert!(!revoked.typed_bc4 && !revoked.one_mip_slot);
++    }
++}
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[test]
++fn lifetime_metadata_distinguishes_mip_chain_and_non_scalar_view() {
++    let chain = Link::default();
++    assert_eq!(chain.source(source()), Finding::Waiting);
++    assert_eq!(chain.view(80, words()), Finding::Joined);
++    assert!(chain.lifetime_facts().typed_bc4 && !chain.lifetime_facts().one_mip_slot);
++    for dim in [5, 9] {
++        let link = Link::default();
++        link.source(source());
++        let mut v = words();
++        v[1] = dim;
++        v[7] = 1;
++        link.view(80, v);
++        let f = link.lifetime_facts();
++        assert!(f.source && !f.typed_bc4 && !f.one_mip_slot);
++    }
++}

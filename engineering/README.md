@@ -1,11 +1,14 @@
 # Absidian engineering source handoff / Передача исходников Absidian
 
 Experimental source, patches and tests for contributors. This is not a new game build.
+Download everything: [source ZIP](../downloads/Absidian-NTC-Texture-Cache-Engineering-Source.zip) · Скачать всё одним архивом.
 Экспериментальные исходники, патчи и тесты для соавторов. Это не новая игровая сборка.
 
 | Directory | Contents / Содержимое |
 | --- | --- |
 | [ntc-routing-patches](ntc-routing-patches) | Rust routing, counters and preflight; ordered historical patch series with its own base. Not an active NTC renderer. / Маршрутизация, счётчики и предварительная проверка; серия патчей на своей базе. |
+| [Native NTC: current development patches](ntc-native) | Stable620 provider, DX12 layout diagnostics and material provenance tests; replayable on the public V7 baseline. / Stable620, диагностика DX12 и тесты отбора; патчи применяются к публичной базе V7. |
+| [ntc-journal](ntc-journal) | Structured texture error journal and its tests. / Структурированный журнал ошибок текстур и тесты. |
 | [ntc-admission](ntc-admission) | Standalone Python admission/fence model and regression tests (including device loss and stale epoch). / Офлайн-модель допуска и регрессионные тесты. |
 | [ntc-cache-lab](ntc-cache-lab) | Standalone NTC cache format, preparation/publication logic and synthetic unit tests. Not the native engine cache. / Формат лабораторного кэша NTC, логика подготовки и тесты. Не нативный кэш движка. |
 | [ntc-telemetry](ntc-telemetry) | Offline measurement validator, schema and tests. / Офлайн-валидатор измерений, схема и тесты. |

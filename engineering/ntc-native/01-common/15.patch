@@ -1,0 +1,920 @@
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index b928b46..f7cea73 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -426,6 +426,17 @@ const MIP_HANDLE: usize = 3;
+ /// ms of a 20 ms stretch of the title's serial thread where many views
+ /// were written (a kernel trace).
+ pub(crate) struct Hosted {
++    // Owned by this exact allocation; never propagated on compaction.
++    #[cfg(feature = "v8-ntc-source-view")]
++    pub(crate) source_view: Option<Arc<crate::mips::mip_source_view::Link>>,
++    // One staged descriptor companion of this exact native allocation.
++    // Never propagated on compaction, already returned Kept refs survive.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    pub(crate) ntc_publication: crate::stable_ntc::publication::Publication,
++    /// Only present on a fresh, optionally tracked ordinary mip COW owner;
++    /// never set on loaded, address-backed or relocated resources.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    pub(crate) ordinary_snapshot: Option<Box<crate::mips::mip_frozen_original::State<crate::mips::mip_source_view::Source>>>,
+     /// The host's description of it.
+     desc: D3D12_RESOURCE_DESC,
+     /// The title's description it is made from ([`Shape`]'s).
+@@ -677,6 +688,12 @@ impl Hosted {
+ 
+     fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+         Hosted {
++            #[cfg(feature = "v8-ntc-source-view")]
++            source_view: None,
++            #[cfg(feature = "v8-ntc-stable-int8")]
++            ntc_publication: Default::default(),
++            #[cfg(feature = "v8-ntc-stable-int8")]
++            ordinary_snapshot: None,
+             desc,
+             title,
+             made: OnceLock::new(),
+@@ -697,7 +714,23 @@ impl Hosted {
+     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
+     /// not made yet. `None`: the description is no texture's.
+     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
+-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
++        let made = Hosted::make(shape, MIP_HANDLE)?;
++        #[cfg(feature = "v8-ntc-stable-int8")]
++        let made = {
++            let mut made = made;
++            let d = made.desc();
++            if crate::mips::observe_ordinary_snapshot()
++                && shape.levels() == (0, 0) && shape.layout().desc.mips == 1
++                && d.Format.0 == 80 && d.MipLevels == 1 && d.DepthOrArraySize == 1
++                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                && d.SampleDesc.Count == 1 && d.SampleDesc.Quality == 0 && d.Flags.0 == 0
++            {
++                made.ordinary_snapshot = Some(Box::default());
++                made.source_view = Some(Arc::default());
++            }
++            made
++        };
++        Some(Arc::new(made))
+     }
+ 
+     /// For a loaded handle's texture of `shape` (`crate::mips`): as
+@@ -737,6 +770,12 @@ impl Hosted {
+         let made = OnceLock::new();
+         let _ = made.set(Some((texture, bytes)));
+         Arc::new(Hosted {
++            #[cfg(feature = "v8-ntc-source-view")]
++            source_view: None,
++            #[cfg(feature = "v8-ntc-stable-int8")]
++            ntc_publication: Default::default(),
++            #[cfg(feature = "v8-ntc-stable-int8")]
++            ordinary_snapshot: None,
+             desc: self.desc,
+             title: self.title,
+             made,
+@@ -760,6 +799,45 @@ impl Hosted {
+         self.heap.load(Relaxed)
+     }
+ 
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    pub(crate) fn ntc_original_live(&self)->bool {
++        // The separate sampler fence establishes actual copy completion; this
++        // does not treat the first submission number as a completion proof.
++        let sent=self.sent.load(std::sync::atomic::Ordering::Acquire);
++        self.kind==MIP_HANDLE&&self.entries.load(Relaxed)!=0
++            && !self.left.load(Relaxed) && self.ready.load(Relaxed)
++            && sent!=0 && sent!=u64::MAX && self.queued.load(Relaxed)==0
++            && self.rest.0==(SHADER_READ.0|D3D12_RESOURCE_STATE_COPY_SOURCE.0)
++            && self.desc.Format.0==80
++            && self.desc.Flags.0==0
++    }
++
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    pub(crate) fn ntc_original_ref(&self)->Option<&ID3D12Resource> {
++        self.made.get()?.as_ref().map(|(r,_)|r)
++    }
++
++    #[inline]
++    pub(crate) fn ntc_original_will_change(&self) {
++        // Called under some registry locks: only atomic invalidation here.
++        // The private BC4 keeps its references until ordinary Hosted/Kept
++        // retirement. No native calls or drops while a lock is held.
++        #[cfg(feature = "v8-ntc-stable-int8")]
++        {
++            self.ntc_publication.invalidate();
++            if let Some(p) = self.ordinary_snapshot.as_ref() { p.invalidate(); }
++        }
++    }
++
++    /// MIPS writes go to the successor of a normal COW change. The optional
++    /// proof admits one independently captured upload only; later writes
++    /// preserve original renderer behavior but revoke future recording rights.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    pub(crate) fn ntc_mip_write_queued(&self) {
++        self.ntc_publication.invalidate();
++        if let Some(p) = self.ordinary_snapshot.as_ref() { let _ = p.initial_write(); }
++    }
++
+     /// Its first drain's copy is behind every list: what is in it now is
+     /// on the card for any copy out of it.
+     /// (LarpCity PR #5691: heap compaction.)
+@@ -893,6 +971,7 @@ impl Hosted {
+     /// An entry that held it left the registry: it has left with the last.
+     fn leave(&self) {
+         if self.entries.fetch_sub(1, Relaxed) <= 1 {
++            self.ntc_original_will_change();
+             self.entries.store(0, Relaxed);
+             self.left.store(true, Relaxed);
+         }
+@@ -1776,6 +1855,7 @@ fn filled_watch() {
+                 return;
+             }
+             FILLED[2].fetch_add(1, Relaxed);
++            hosted.ntc_original_will_change();
+             hosted.queued.fetch_add(1, Relaxed);
+             let late = Late::new(hosted.clone(), shape.clone(), address);
+             with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+@@ -1983,6 +2063,7 @@ pub(crate) fn placed(view: &View) {
+             }
+         }
+         // Under the registry's lock: the queue's order is the registry's.
++        hosted.ntc_original_will_change();
+         hosted.queued.fetch_add(1, Relaxed);
+         let late = Late::new(hosted, shape, address);
+         with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+@@ -2142,6 +2223,52 @@ pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
+     with_registry(|r| find(r, view)).take()
+ }
+ 
++/// Read-only provenance for one exact submitted ordinary COW source. Owns
++/// the captured Native object's Hosted, but not a raw descriptor, a GPU
++/// selector or a declaration that the title's sampler is compatible.
++#[cfg(feature = "v8-ntc-stable-int8")]
++pub(crate) struct OrdinaryVersion {
++    hosted: Arc<Hosted>,
++    serial: u64,
++    provenance: (crate::mips::mip_frozen_original::Origin, crate::mips::mip_source_view::Source),
++}
++#[cfg(feature = "v8-ntc-stable-int8")]
++impl OrdinaryVersion {
++    pub(crate) fn matches_retained_original(&self, retained: &ID3D12Resource) -> bool {
++        use windows::core::Interface as _;
++        self.hosted.made().is_some_and(|r| r.as_raw() == retained.as_raw())
++    }
++
++    pub(crate) fn current_for(&self, view: &View) -> bool {
++        lookup_ordinary_version(view).is_some_and(|again| {
++            Arc::ptr_eq(&again.hosted, &self.hosted) && again.serial == self.serial
++                && again.provenance == self.provenance
++        })
++    }
++}
++
++/// Read the same registry version used for placed texture lookup. A future
++/// command binding with authority must revalidate this immediately before
++/// the proper recording/submission boundary, never mutate an existing slot.
++#[cfg(feature = "v8-ntc-stable-int8")]
++pub(crate) fn lookup_ordinary_version(view: &View) -> Option<OrdinaryVersion> {
++    let View::Placed(false, key, desc) = view else { return None };
++    let handle = address(desc);
++    if !crate::mips::is_handle(handle) { return None; }
++    let key = crate::resource::placed_desc_key(key);
++    with_registry(|r| {
++        let entry = r.entries.get(&handle)?;
++        if entry.first != 0 || entry.serial == 0 { return None; }
++        let (hosted, w) = find_entry(Some(entry), handle, key, desc).texture.ok()?;
++        if (w[0], w[1], w[2], w[4], w[5], w[6], w[7]) != (80, 4, 5768, 0, 1, 0, 0) { return None; }
++        let provenance = hosted.ordinary_snapshot.as_ref()?.observed(handle)?;
++        if !crate::mips::observed_ordinary_input(hosted.source_view.as_deref()?) || !hosted.ready() {
++            return None;
++        }
++        Some(OrdinaryVersion { hosted, serial: entry.serial, provenance })
++    })
++}
++
+ /// What the registry has for a record ([`find`]): the texture and the view
+ /// words, or why none; counted when a slot or a view is made from it
+ /// ([`Found::take`]), not when it is only judged ([`hold`]).
+@@ -3316,6 +3443,7 @@ pub(crate) fn ours(at: usize, len: usize) {
+                         crate::frame::current(),
+                         format!("write {start:#x}+{:#x}", end - start),
+                     );
++                    e.hosted.ntc_original_will_change();
+                     e.hosted.queued.fetch_add(1, Relaxed);
+                     // (Read at the drain, after the write.)
+                     q.uploads.push(Pending {
+diff --git a/crates/larp-gpu/stable_ntc/build_gate.rs b/crates/larp-gpu/stable_ntc/build_gate.rs
+new file mode 100644
+index 0000000..0daf8ab
+--- /dev/null
++++ b/crates/larp-gpu/stable_ntc/build_gate.rs
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use std::{fs, io::Read, path::{Component, Path}};
++
++// RTXNTC-Library a8dca629c51708273560c08e9df771a496e49011; only build input pins.
++const PINS: [(&str, u64, &str); 4] = [
++    ("libntc/ntc.h", 57629, "667eb07ef8c44fbbdffe41b5fdb2dfd88de79b02f1f6cc441c81dd8b66eb53d9"),
++    ("libntc/wrappers.h", 4905, "4f49e1d4f8ee23f87acf74678ac2074c2e75d95cc0e4766388f7f71a2973cafa"),
++    ("libntc/shaders/Bindings.h", 2193, "b7a3cbf62b0707c3814670ce3d3fc216e4cbddd585d074b7638101d6a00f7e77"),
++    ("libntc/shaders/InferenceConstants.h", 3025, "568649e770f2d1a001830c191f6131d044457ab7b57f571bfdf012fa7bdcbc02"),
++];
++
++pub fn selected(feature: bool, os: &str, abi: &str, arch: &str) -> Result<bool, &'static str> {
++    if !feature { return Ok(false); }
++    if (os, abi, arch) != ("windows", "msvc", "x86_64") {
++        return Err("NTC620 private ABI needs x86_64-pc-windows-msvc");
++    }
++    Ok(true)
++}
++
++fn ordinary(p: &Path) -> bool {
++    let Ok(meta) = fs::symlink_metadata(p) else { return false; };
++    #[cfg(windows)]
++    {
++        use std::os::windows::fs::MetadataExt;
++        if meta.file_attributes() & 0x400 != 0 { return false; }
++    }
++    !meta.file_type().is_symlink()
++}
++
++pub fn checked_headers(root: &Path) -> Result<Vec<(&'static str, Vec<u8>)>, &'static str> {
++    if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
++        return Err("NTC620 headers need an absolute private root");
++    }
++    #[cfg(windows)]
++    {
++        use std::path::Prefix;
++        if !matches!(root.components().next(), Some(Component::Prefix(p))
++            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
++            return Err("NTC620 headers need a local drive");
++        }
++    }
++    let mut checked = Vec::new();
++    for (name, len, digest) in PINS {
++        let path = root.join(name);
++        if !path.ancestors().all(ordinary) { return Err("NTC620 headers missing or redirected"); }
++        let file = fs::File::open(&path).map_err(|_| "NTC620 header unavailable")?;
++        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == len) {
++            return Err("NTC620 header size");
++        }
++        let mut bytes = Vec::new();
++        file.take(len + 1).read_to_end(&mut bytes).map_err(|_| "NTC620 header read")?;
++        if bytes.len() as u64 != len || blake3::hash(&bytes).to_hex().as_str() != digest {
++            return Err("NTC620 header hash mismatch");
++        }
++        checked.push((name, bytes));
++    }
++    Ok(checked)
++}
+diff --git a/crates/larp-gpu/stable_ntc/build_gate_test.rs b/crates/larp-gpu/stable_ntc/build_gate_test.rs
+new file mode 100644
+index 0000000..0d436fa
+--- /dev/null
++++ b/crates/larp-gpu/stable_ntc/build_gate_test.rs
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#[path = "build_gate.rs"]
++mod gate;
++use std::path::Path;
++
++#[test]
++fn build_gate_is_off_by_default_and_msabi_win64_only() {
++    assert_eq!(gate::selected(false, "linux", "gnu", "x86_64"), Ok(false));
++    assert_eq!(gate::selected(false, "windows", "msvc", "x86_64"), Ok(false));
++    assert_eq!(gate::selected(true, "windows", "msvc", "x86_64"), Ok(true));
++    for (os,abi,cpu) in [("linux","gnu","x86_64"),("windows","gnu","x86_64"),("windows","msvc","aarch64")] {
++       assert!(gate::selected(true,os,abi,cpu).is_err());
++    }
++}
++
++#[test]
++fn build_gate_accepts_exact_reviewed_headers_never_redirects_or_unknown_bytes() {
++    let source=Path::new(env!("ABCENT_TEST_OWNED_NTC_HEADERS"));
++    let headers=gate::checked_headers(source).unwrap();
++    assert_eq!(headers.len(),4);
++    assert!(headers.iter().any(|(name,_)|*name=="libntc/shaders/Bindings.h"));
++    assert!(gate::checked_headers(Path::new(".")).is_err());
++    let root=std::env::temp_dir().join(format!("abcent-build-gate-tests-{}",std::process::id()));
++    std::fs::create_dir(&root).unwrap();
++    std::fs::create_dir(root.join("libntc")).unwrap();
++    let mut edited=headers[0].1.clone();
++    edited[100]^=1;
++    std::fs::write(root.join("libntc/ntc.h"),edited).unwrap();
++    assert_eq!(gate::checked_headers(&root).unwrap_err(),"NTC620 header hash mismatch");
++    #[cfg(unix)]
++    {
++        std::fs::remove_file(root.join("libntc/ntc.h")).unwrap();
++        std::os::unix::fs::symlink(source.join("libntc/ntc.h"),root.join("libntc/ntc.h")).unwrap();
++        assert_eq!(gate::checked_headers(&root).unwrap_err(),"NTC620 headers missing or redirected");
++    }
++    std::fs::remove_dir_all(&root).unwrap();
++}
+diff --git a/crates/larp-gpu/stable_ntc/context.cpp b/crates/larp-gpu/stable_ntc/context.cpp
+new file mode 100644
+index 0000000..9b9c9bf
+--- /dev/null
++++ b/crates/larp-gpu/stable_ntc/context.cpp
+@@ -0,0 +1,269 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "context.hpp"
++#include <libntc/shaders/Bindings.h>
++#include <cstring>
++#include <vector>
++
++namespace abcent::stable {
++namespace {
++    constexpr size_t kMaxNtexBytes=size_t(512)<<20;
++    constexpr size_t kMaxShaderBytes=size_t(4)<<20;
++    bool shape_ok(const Shape& s) noexcept {
++        if (!s.width || !s.height || s.width>16384 || s.height>16384
++            || !s.mips || s.mip>=s.mips || s.slot>0x7fffffffu) return false;
++        uint32_t dim=s.width>s.height ? s.width : s.height;
++        uint32_t levels=0;
++        do { ++levels; } while (dim>>=1);
++        return s.mips<=levels;
++    }
++    struct ReadStream {
++        ntc::IContext& context;
++        ntc::IStream* value=nullptr;
++        ~ReadStream() noexcept { if (value) context.CloseMemory(value); }
++    };
++    struct Metadata {
++        ntc::IContext& context;
++        ntc::ITextureSetMetadata* value=nullptr;
++        ~Metadata() noexcept { if (value) context.DestroyTextureSetMetadata(value); }
++    };
++    Code send_upload(ntc::IContext& ctx, ntc::ITextureSetMetadata& meta,
++        const uint8_t* file, size_t size, Receive receive, void* target) {
++        constexpr size_t latent_cap=size_t(64)<<20;
++        constexpr size_t weight_cap=size_t(4)<<20;
++        const auto d=meta.GetLatentTextureDesc();
++        if (!receive || !target || d.width<=0 || d.width>16384 || d.height<=0 || d.height>16384
++            || d.arraySize<=0 || d.arraySize>2048 || d.mipLevels<=0 || d.mipLevels>15
++            || d.arraySize*d.mipLevels>4096) return Code::Input;
++        const Piece declare{0,0,uint32_t(d.width),uint32_t(d.height),0,
++            uint32_t(d.arraySize),uint32_t(d.mipLevels),0,nullptr,0};
++        if (receive(target,&declare)!=1) return Code::Input;
++        const void* weights=nullptr;
++        size_t length=0,converted=0;
++        if (meta.GetInferenceWeights(kWeight,&weights,&length,&converted)!=ntc::Status::Ok
++            || !weights || length<4 || length>weight_cap || length%4!=0 || converted!=0)
++            return Code::Weights;
++        const Piece weight{1,0,0,0,0,0,0,0,weights,length};
++        if (receive(target,&weight)!=1) return Code::Weights;
++        for (int layer=0;layer<d.arraySize;++layer) {
++            for (int mip=0;mip<d.mipLevels;++mip) {
++                ntc::LatentTextureFootprint plane{};
++                if (meta.GetLatentTextureFootprint(mip,layer,plane)!=ntc::Status::Ok)
++                    return Code::Metadata;
++                const int w=d.width>>mip ? d.width>>mip : 1;
++                const int h=d.height>>mip ? d.height>>mip : 1;
++                const auto& buf=plane.buffer;
++                const auto off=buf.rangeInStream.offset, n=buf.rangeInStream.size;
++                const auto raw=buf.uncompressedSize;
++                if (plane.width!=w || plane.height!=h || plane.rowPitch<size_t(2*w)
++                    || plane.rowPitch>latent_cap || off>size || !n || n>size-off
++                    || raw>latent_cap || size_t(h-1)*plane.rowPitch+size_t(2*w)>raw)
++                    return Code::Metadata;
++                const auto* payload=file+size_t(off);
++                std::vector<uint8_t> inflated;
++                if (buf.compressionType==ntc::CompressionType::None) {
++                    if (raw!=n) return Code::Metadata;
++                } else if (buf.compressionType==ntc::CompressionType::GDeflate) {
++                    inflated.resize(size_t(raw));
++                    if (ctx.DecompressBuffer(buf.compressionType,payload,size_t(n),inflated.data(),
++                                             inflated.size(),buf.uncompressedCrc32)!=ntc::Status::Ok)
++                        return Code::Metadata;
++                    payload=inflated.data();
++                } else return Code::Metadata;
++                const Piece next{2,uint32_t(layer*d.mipLevels+mip),uint32_t(w),uint32_t(h),
++                    uint32_t(plane.rowPitch),0,0,0,payload,size_t(raw)};
++                // Receive copies verified active rows before this slice ceases to exist.
++                if (receive(target,&next)!=1) return Code::Input;
++            }
++        }
++        return Code::Ok;
++    }
++    enum class Profile { Title
++#if defined(ABCENT_STABLE620_LF1024)
++        , OwnedLf1024A
++#endif
++    };
++    Code describe(void* device, const Exports& exports, const Shape& s,
++                  const void* bytes, size_t size, PassView& out, Receive receive=nullptr, void* target=nullptr,
++                  Profile profile=Profile::Title) {
++        if (!bytes || !size || size>kMaxNtexBytes || !shape_ok(s)) return Code::Input;
++#if defined(ABCENT_STABLE620_LF1024)
++        const bool lf1024=profile==Profile::OwnedLf1024A;
++        if (lf1024 && (s.width!=1024 || s.height!=1024 || s.mips!=1
++            || s.mip!=0 || s.slot!=0 || size!=348332)) return Code::Input;
++#else
++        (void)profile;
++#endif
++        Context owned(exports);
++        const auto started=owned.open(device);
++        if (started!=Code::Ok) return started;
++        auto& context=*owned.get();
++        if (context.IsCooperativeVectorSupported()) return Code::WrongAbi;
++        ReadStream stream{context};
++        if (context.OpenReadOnlyMemory(bytes,size,&stream.value)!=ntc::Status::Ok
++            || !stream.value) return Code::Input;
++        Metadata metadata{context};
++        if (context.CreateTextureSetMetadataFromStream(stream.value,&metadata.value)!=ntc::Status::Ok
++            || !metadata.value) return Code::Metadata;
++        const auto& desc=metadata.value->GetDesc();
++        const int count=metadata.value->GetTextureCount();
++        if (desc.width!=int(s.width) || desc.height!=int(s.height) || desc.mips!=int(s.mips)
++            || count<=0 || s.slot>=uint32_t(count)) return Code::Metadata;
++        const auto* texture=metadata.value->GetTexture(int(s.slot));
++        const char* name=texture ? texture->GetName() : nullptr;
++        constexpr char title_role[]="linear_roughness_R8";
++        if (!name) return Code::Metadata;
++#if defined(ABCENT_STABLE620_LF1024)
++        constexpr char lf1024_role[]="roughness|ntcsem:Roughness:0:1";
++        if (lf1024) {
++            if (count!=1 || desc.channels!=2
++                || std::strncmp(name,lf1024_role,sizeof(lf1024_role))!=0) return Code::Metadata;
++        } else
++#endif
++        if (std::strncmp(name,title_role,sizeof(title_role))!=0) return Code::Metadata;
++        if (texture->GetRgbColorSpace()!=ntc::ColorSpace::Linear
++            || texture->GetChannelFormat()!=ntc::ChannelFormat::UNORM8) return Code::Metadata;
++        int offset=0, channels=0;
++        texture->GetChannels(offset,channels);
++        if (offset<0 || offset>=desc.channels || channels!=1) return Code::Metadata;
++#if defined(ABCENT_STABLE620_LF1024)
++        if (lf1024 && offset!=0) return Code::Metadata;
++#endif
++        if (!metadata.value->IsInferenceWeightTypeSupported(kWeight)) return Code::Weights;
++        ntc::OutputTextureDesc mapping{};
++        mapping.descriptorIndex=0;
++        mapping.firstChannel=offset;
++        mapping.numChannels=1;
++        mapping.rgbColorSpace=mapping.alphaColorSpace=ntc::ColorSpace::Linear;
++        ntc::MakeDecompressionComputePassParameters request{};
++        request.textureSetMetadata=metadata.value;
++        request.weightType=kWeight;
++        request.mipLevel=int(s.mip);
++        request.pOutputTextures=&mapping;
++        request.numOutputTextures=1;
++        ntc::ComputePassDesc pass{};
++        if (context.MakeDecompressionComputePass(request,&pass)!=ntc::Status::Ok
++            || !pass.computeShader || pass.computeShaderSize<4 || pass.computeShaderSize>kMaxShaderBytes
++            || std::memcmp(pass.computeShader,"DXBC",4)!=0
++            || !pass.constantBufferSize || pass.constantBufferSize>sizeof(out.constants)
++            || pass.dispatchWidth<=0 || pass.dispatchHeight<=0
++            || pass.dispatchWidth>65535 || pass.dispatchHeight>65535) return Code::Shader;
++        if (receive) {
++            const auto code=send_upload(context,*metadata.value,static_cast<const uint8_t*>(bytes),
++                                        size,receive,target);
++            if (code!=Code::Ok) return code;
++        }
++        out.dxil=pass.computeShader;
++        out.bytes=uint32_t(pass.computeShaderSize);
++        out.constant_bytes=uint32_t(pass.constantBufferSize);
++        out.groups_x=uint32_t(pass.dispatchWidth);
++        out.groups_y=uint32_t(pass.dispatchHeight);
++        std::memcpy(out.constants,pass.constantBufferData,pass.constantBufferSize);
++        return Code::Ok;
++    }
++}
++}
++
++extern "C" uint32_t abcent_ntc620_describe(void* device,
++    const abcent::stable::Exports* lib, const abcent::stable::Shape* shape,
++    const void* bytes, size_t size, abcent::stable::PassView* out) noexcept {
++    using namespace abcent::stable;
++    if (!out) return uint32_t(Code::Input);
++    *out={};
++    if (!lib || !shape) return uint32_t(Code::Input);
++    try {
++        return uint32_t(describe(device,*lib,*shape,bytes,size,*out));
++    } catch (...) {
++        *out={};
++        return uint32_t(Code::Unavailable);
++    }
++}
++
++extern "C" uint32_t abcent_ntc620_describe_owned(void* device,
++    const abcent::stable::Exports* lib, const abcent::stable::Shape* shape,
++    const void* bytes, size_t size, abcent::stable::PassView* out,
++    abcent::stable::Receive receive, void* target) noexcept {
++    using namespace abcent::stable;
++    if (!out) return uint32_t(Code::Input);
++    *out={};
++    if (!lib || !shape || !receive || !target) return uint32_t(Code::Input);
++    try {
++        return uint32_t(describe(device,*lib,*shape,bytes,size,*out,receive,target));
++    } catch (...) {
++        *out={};
++        return uint32_t(Code::Unavailable);
++    }
++}
++
++#if defined(ABCENT_STABLE620_LF1024)
++extern "C" uint32_t abcent_ntc620_lf1024_describe(void* device,
++    const abcent::stable::Exports* lib, const abcent::stable::Shape* shape,
++    const void* bytes, size_t size, abcent::stable::PassView* out) noexcept {
++    using namespace abcent::stable;
++    if (!out) return uint32_t(Code::Input);
++    *out={};
++    if (!lib || !shape) return uint32_t(Code::Input);
++    try {
++        return uint32_t(describe(device,*lib,*shape,bytes,size,*out,nullptr,nullptr,Profile::OwnedLf1024A));
++    } catch (...) {
++        *out={};
++        return uint32_t(Code::Unavailable);
++    }
++}
++extern "C" uint32_t abcent_ntc620_lf1024_describe_owned(void* device,
++    const abcent::stable::Exports* lib, const abcent::stable::Shape* shape,
++    const void* bytes, size_t size, abcent::stable::PassView* out,
++    abcent::stable::Receive receive, void* target) noexcept {
++    using namespace abcent::stable;
++    if (!out) return uint32_t(Code::Input);
++    *out={};
++    if (!lib || !shape || !receive || !target) return uint32_t(Code::Input);
++    try {
++        return uint32_t(describe(device,*lib,*shape,bytes,size,*out,receive,target,Profile::OwnedLf1024A));
++    } catch (...) {
++        *out={};
++        return uint32_t(Code::Unavailable);
++    }
++}
++#endif
++
++extern "C" uint32_t abcent_ntc620_bc4_pass(void* device,
++    const abcent::stable::Exports* lib, uint32_t width, uint32_t height,
++    abcent::stable::PassView* out) noexcept {
++    using namespace abcent::stable;
++    static_assert(NTC_BINDING_BC_CONSTANT_BUFFER==0 && NTC_BINDING_BC_INPUT_TEXTURE==1
++                  && NTC_BINDING_BC_OUTPUT_TEXTURE==3);
++    if (!out) return uint32_t(Code::Input);
++    *out={};
++    if (!lib || width<4 || height<4 || width>8192 || height>8192 || width%4 || height%4)
++        return uint32_t(Code::Input);
++    try {
++        Context owned(*lib);
++        const auto started=owned.open(device);
++        if (started!=Code::Ok) return uint32_t(started);
++        auto& ctx=*owned.get();
++        if (ctx.IsCooperativeVectorSupported()) return uint32_t(Code::WrongAbi);
++        ntc::MakeBlockCompressionComputePassParameters p{};
++        p.srcRect={0,0,int(width),int(height)};
++        p.dstOffsetInBlocks={0,0};
++        p.dstFormat=ntc::BlockCompressedFormat::BC4;
++        p.modeBufferSource=ntc::BlockCompressionModeBufferSource::None;
++        ntc::ComputePassDesc bc{};
++        if (ctx.MakeBlockCompressionComputePass(p,&bc)!=ntc::Status::Ok
++            || !bc.computeShader || bc.computeShaderSize<4 || bc.computeShaderSize>(4u<<20)
++            || std::memcmp(bc.computeShader,"DXBC",4)!=0
++            || !bc.constantBufferSize || bc.constantBufferSize>sizeof(out->constants)
++            || bc.dispatchWidth<=0 || bc.dispatchHeight<=0
++            || uint32_t(bc.dispatchWidth)>width/4 || uint32_t(bc.dispatchHeight)>height/4)
++            return uint32_t(Code::Shader);
++        out->dxil=bc.computeShader;
++        out->bytes=uint32_t(bc.computeShaderSize);
++        out->constant_bytes=uint32_t(bc.constantBufferSize);
++        out->groups_x=uint32_t(bc.dispatchWidth);
++        out->groups_y=uint32_t(bc.dispatchHeight);
++        std::memcpy(out->constants,bc.constantBufferData,bc.constantBufferSize);
++        return uint32_t(Code::Ok);
++    } catch (...) {
++        *out={};
++        return uint32_t(Code::Unavailable);
++    }
++}
+diff --git a/crates/larp-gpu/stable_ntc/context.hpp b/crates/larp-gpu/stable_ntc/context.hpp
+new file mode 100644
+index 0000000..cb6ce90
+--- /dev/null
++++ b/crates/larp-gpu/stable_ntc/context.hpp
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Header declarations only: none of LibNTC's DLL import functions are referenced by name.
++#pragma once
++#include <initializer_list>
++#include <libntc/ntc.h>
++
++namespace abcent::stable {
++enum class Code : uint32_t { Ok=0, WrongAbi=1, Unavailable=2, Input=3, Metadata=4, Weights=5, Shader=6 };
++inline constexpr auto kWeight=ntc::InferenceWeightType::GenericInt8;
++static_assert(ntc::InterfaceVersion==0x25121500);
++
++struct Exports {
++    decltype(&ntc::GetInterfaceVersion) interface_version;
++    decltype(&ntc::GetLibraryVersion) library_version;
++    decltype(&ntc::CreateContext) create;
++    decltype(&ntc::DestroyContext) destroy;
++};
++
++class Context {
++    const Exports& api;
++    ntc::IContext* context=nullptr;
++public:
++    explicit Context(const Exports& exports) noexcept : api(exports) {}
++    Context(const Context&)=delete;
++    Context& operator=(const Context&)=delete;
++    ~Context() noexcept { if (context) api.destroy(context); }
++    ntc::IContext* get() const noexcept { return context; }
++    Code open(void* owning_id3d12device) {
++        if (!owning_id3d12device || context) return Code::Unavailable;
++        if (!api.interface_version || !api.library_version || !api.create || !api.destroy
++            || api.interface_version()!=ntc::InterfaceVersion) return Code::WrongAbi;
++        const auto ver=api.library_version();
++        if (ver.major!=0 || ver.minor!=10 || ver.point!=1) return Code::WrongAbi;
++        ntc::ContextParameters params{};
++        params.graphicsApi=ntc::GraphicsAPI::D3D12;
++        params.d3d12Device=owning_id3d12device;
++        params.cudaDevice=ntc::DisableCudaDevice;
++        params.enableCooperativeVector=false;
++        const auto result=api.create(&context,params);
++        return context && (result==ntc::Status::Ok || result==ntc::Status::CudaUnavailable)
++            ? Code::Ok : Code::Unavailable;
++    }
++};
++
++struct Shape { uint32_t width,height,mips,mip,slot; };
++struct PassView {
++    // Persistent static array inside reviewed LibNTC. Caller copies before ending the held module lease.
++    const void* dxil;
++    uint32_t bytes, constant_bytes, groups_x, groups_y;
++    uint8_t constants[ntc::MaxComputePassConstantSize];
++};
++struct Piece {
++    uint32_t kind, index, width, height, row, layers, mips, reserved;
++    const void* data;
++    size_t size;
++};
++using Receive = uint32_t (*)(void*, const Piece*);
++static_assert(sizeof(Piece)==48);
++static_assert(sizeof(Exports)==32 && sizeof(Shape)==20 && sizeof(PassView)==712);
++}
+diff --git a/crates/larp-gpu/stable_ntc/context_test.cpp b/crates/larp-gpu/stable_ntc/context_test.cpp
+new file mode 100644
+index 0000000..bfb8cee
+--- /dev/null
++++ b/crates/larp-gpu/stable_ntc/context_test.cpp
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "context.hpp"
++#include <cassert>
++
++using namespace abcent::stable;
++static ntc::ContextParameters seen{};
++static unsigned made{}, destroyed{};
++static ntc::Status result=ntc::Status::CudaUnavailable;
++static bool make_nonnull=true;
++static int token;
++static auto expected_context() -> ntc::IContext* {
++    // ABI tests never dereference a fake context; only exercise lifetime and setup.
++    return reinterpret_cast<ntc::IContext*>(&token);
++}
++static auto create(ntc::IContext** out, ntc::ContextParameters const& params) -> ntc::Status {
++    ++made;
++    seen=params;
++    *out=make_nonnull ? expected_context() : nullptr;
++    return result;
++}
++static void destroy(ntc::IContext* ctx) {
++    assert(ctx==expected_context());
++    ++destroyed;
++}
++static uint32_t version() { return ntc::InterfaceVersion; }
++static uint32_t foreign_version() { return 0; }
++static ntc::VersionInfo library() { return {0,10,1,nullptr,nullptr}; }
++static ntc::VersionInfo newer_library() { return {0,10,2,nullptr,nullptr}; }
++int main() {
++    static_assert(kWeight==ntc::InferenceWeightType::GenericInt8);
++    static_assert(kWeight!=ntc::InferenceWeightType::CoopVecFP8);
++    int game_device;
++    const Exports exact{version,library,create,destroy};
++    {
++        Context ctx(exact);
++        assert(ctx.open(&game_device)==Code::Ok);
++        assert(ctx.get()==expected_context() && made==1 && destroyed==0);
++        assert(seen.d3d12Device==&game_device && seen.graphicsApi==ntc::GraphicsAPI::D3D12);
++        assert(!seen.enableCooperativeVector && seen.cudaDevice==ntc::DisableCudaDevice);
++        assert(seen.interfaceVersion==ntc::InterfaceVersion && !seen.pAllocator);
++        assert(ctx.open(&game_device)==Code::Unavailable && made==1);
++    }
++    assert(destroyed==1);
++    for (const auto exports : {Exports{foreign_version,library,create,destroy},
++                                Exports{version,newer_library,create,destroy},
++                                Exports{version,library,create,nullptr}}) {
++        Context ctx(exports);
++        assert(ctx.open(&game_device)==Code::WrongAbi && made==1);
++    }
++    { Context ctx(exact); assert(ctx.open(nullptr)==Code::Unavailable && made==1); }
++    result=ntc::Status::CudaError;
++    { Context ctx(exact); assert(ctx.open(&game_device)==Code::Unavailable); }
++    assert(made==2 && destroyed==2);
++    make_nonnull=false;
++    result=ntc::Status::Ok;
++    { Context ctx(exact); assert(ctx.open(&game_device)==Code::Unavailable); }
++    assert(made==3 && destroyed==2);
++}
+diff --git a/crates/larp-gpu/stable_ntc/host_contract_test.rs b/crates/larp-gpu/stable_ntc/host_contract_test.rs
+new file mode 100644
+index 0000000..b334462
+--- /dev/null
++++ b/crates/larp-gpu/stable_ntc/host_contract_test.rs
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#[path = "../src/stable_ntc/host_contract.rs"]
++mod host_contract;
++use host_contract::*;
++
++const OWNER: Owner = Owner {device: 42, luid: 17, generation: 1};
++const HEALTHY: HostFacts = HostFacts {owner: OWNER, alive: true, sm66: true, binding2: true,
++    latent: true, linear: true, bc4_blocks: true, bc4_sample: true};
++
++#[test]
++fn same_real_owner_only_after_actual_loaded_stable_core_attestation() {
++    assert_eq!(check_host(620, true, OWNER, HEALTHY), Ok(()));
++    assert_eq!(check_host(620, false, OWNER, HEALTHY), Err(Gate::Runtime));
++    for sdk in [0,619,621,722] {
++        assert_eq!(check_host(sdk, true, OWNER, HEALTHY), Err(Gate::Runtime));
++    }
++    for owner in [Owner{device:43,..OWNER},Owner{luid:18,..OWNER},Owner{generation:2,..OWNER}] {
++        assert_eq!(check_host(620, true, OWNER, HostFacts{owner,..HEALTHY}), Err(Gate::Owner));
++    }
++    assert_eq!(check_host(620, true, OWNER, HostFacts{alive:false,..HEALTHY}), Err(Gate::Removed));
++}
++
++#[test]
++fn missing_exact_format_or_shader_support_stays_closed() {
++    for facts in [HostFacts{sm66:false,..HEALTHY},HostFacts{binding2:false,..HEALTHY},
++                  HostFacts{latent:false,..HEALTHY},HostFacts{linear:false,..HEALTHY},
++                  HostFacts{bc4_blocks:false,..HEALTHY},HostFacts{bc4_sample:false,..HEALTHY}] {
++        assert_eq!(check_host(620, true, OWNER, facts), Err(Gate::Unsupported));
++    }
++}
++
++#[test]
++fn native_bc4_mip_shape_uses_existing_policy_not_an_artificial_texture_quota() {
++    let a = Shape { width: 512, height: 256, mips: 10, mip: 9, slot: 0 };
++    assert!(a.valid());
++    assert!(Shape{width:16384,height:16384,mips:15,mip:14,slot:23}.valid());
++    for invalid in [Shape{width:0,..a},Shape{width:16385,..a},Shape{height:0,..a},
++                    Shape{mips:11,..a},Shape{mip:10,..a},Shape{mips:0,..a},Shape{slot:u32::MAX,..a}] {
++        assert!(!invalid.valid());
++    }
++}
+diff --git a/crates/larp-shader/Cargo.toml b/crates/larp-shader/Cargo.toml
+index 0873564..ea68878 100644
+--- a/crates/larp-shader/Cargo.toml
++++ b/crates/larp-shader/Cargo.toml
+@@ -27,6 +27,8 @@ windows = { workspace = true, optional = true, features = [
+ host = ["dep:windows"]
+ # Debugging switches (emitted-module dumps and the like).
+ diagnostics = []
++# Explicit isolated translated SampleLevel import; no normal title caller.
++v8-private-ntc-import = []
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 4cc0040..33373e0 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -984,6 +984,16 @@ impl UniformJoins {
+ }
+ 
+ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
++    lower_with_private_import(parts, false)
++}
++
++#[cfg(feature = "v8-private-ntc-import")]
++pub(super) fn lower_ntc_import_probe(parts: &Parts) -> Result<Lowered, ShaderError> {
++    lower_with_private_import(parts, true)
++}
++
++#[allow(unused_variables)]
++fn lower_with_private_import(parts: &Parts, permit_private_import: bool) -> Result<Lowered, ShaderError> {
+     let _zone = larp_tracy::zone!("shader: lower");
+     let shared = Shared::of(parts);
+     let mut bad = HashMap::new();
+@@ -1000,7 +1010,11 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+     loop {
+         // The kills are counted for the attempt that stands, not for each one tried.
+         LIVE_QUADS.set([0; 2]);
+-        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
++        #[allow(unused_mut)]
++        let mut attempt = Lower::new(parts, &shared, &bad, &ask, &together, &wavewise);
++        #[cfg(feature = "v8-private-ntc-import")]
++        { attempt.private_ntc_import = permit_private_import; }
++        match attempt.run() {
+             Ok(l) if shrunk < 2 && root_budget_guard() && root_overshoot(parts.native.stage, &l).is_some() => {
+                 let over = root_overshoot(parts.native.stage, &l).unwrap_or(0);
+                 if shrunk == 0 {
+@@ -1219,6 +1233,8 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
+ 
+ struct Lower<'a> {
+     s: Shader,
++    #[cfg(feature = "v8-private-ntc-import")]
++    private_ntc_import: bool,
+     x: &'a Parts<'a>,
+     shared: &'a Shared,
+     bad: &'a HashMap<Value, Why>,
+@@ -4010,6 +4026,8 @@ impl<'a> Lower<'a> {
+         });
+         Lower {
+             s,
++            #[cfg(feature = "v8-private-ntc-import")]
++            private_ntc_import: false,
+             x,
+             shared,
+             bad,
+@@ -5026,7 +5044,9 @@ impl<'a> Lower<'a> {
+             .map(|(&(slot, entry), &(t_reg, max_bytes))| (t_reg, slot, entry, max_bytes))
+             .collect();
+         promoted_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
+-        let emitted_table_srvs: HashSet<u8> = self.s.table_srvs.iter().map(|r| r.0).collect();
++        let emitted_table_srvs: HashSet<u8> = self.s.table_srvs.iter()
++            .filter(|r| r.0 == super::shader::PROMOTED_TABLE_SRV_SPACE)
++            .map(|r| r.1).collect();
+         let mut promoted_table_srvs: Vec<(u8, u8, u32, u8)> = self
+             .promoted_table_srvs
+             .iter()
+@@ -16048,6 +16068,20 @@ impl<'a> Lower<'a> {
+                 .used_kind(src)
+                 .is_some_and(|u| u.kind == ResourceType::Uav);
+         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
++        #[cfg(feature = "v8-private-ntc-import")]
++        let import_private = if self.private_ntc_import && self.table_place(src)
++            == Some(super::private_ntc_import::PROBE_PLACE)
++        {
++            if self.x.native.stage != HwStage::Cs || kind != 2 || coords != 2 || uav
++                || name != "image_sample_lz" || *dmask != 1 || *unorm || *a16 || *d16
++                || self.s.table_srvs.iter().any(|r| r.0 == super::private_ntc_import::SPACE)
++            {
++                return Err("unsupported or duplicated private SampleLevel import");
++            }
++            true
++        } else {
++            false
++        };
+         if let Some(op) = name.strip_prefix("image_atomic_") {
+             // GLC returns the old value. DXIL implements subtraction by adding
+             // the two's complement of the operand at the same width.
+@@ -16275,6 +16309,9 @@ impl<'a> Lower<'a> {
+         } else {
+             props
+         };
++        #[cfg(feature = "v8-private-ntc-import")]
++        let h = if import_private { self.s.private_ntc_srv_handle() } else { self.handle(site, src, false, load_props)? };
++        #[cfg(not(feature = "v8-private-ntc-import"))]
+         let h = self.handle(site, src, false, load_props)?;
+         let fu = self.s.m.undef(self.s.t.f32);
+         let iu = self.s.m.undef(self.s.t.i32);
+@@ -17063,6 +17100,36 @@ impl<'a> Lower<'a> {
+             .copied()
+             .ok_or("an untracked buffer")?;
+         let used = self.used_kind(src);
++        #[cfg(feature = "v8-private-ntc-import")]
++        if self.private_ntc_import {
++            use super::private_ntc_import::{OUTPUT_PLACE, OUTPUT_REGISTER};
++            // For this exact authored probe, the owner binds a four-byte raw
++            // output, not a title descriptor slot. No promoted table, heap
++            // index, stride, guest offset or shift is read from the title.
++            if self.x.native.stage != HwStage::Cs
++                || name != "buffer_store_dword" || typed || count != 1
++                || *offset != 0 || *offen || *idxen || format.is_some()
++                || !matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
++                || self.table_place(src) != Some(OUTPUT_PLACE)
++                || !used.is_some_and(|u| u.kind == ResourceType::Uav && u.stride == 0)
++                || !matches!(self.built_offset(src)?, (0, None))
++            {
++                return Err("unsupported private raw output store");
++            }
++            let [value] = self.vgprs(inst, data.as_ref().ok_or("private output data")?, 1)?
++                .try_into().map_err(|_| "private output must have one dword")?;
++            let h = self.s.root_uav_handle(OUTPUT_REGISTER as u8);
++            let void = self.s.t.void;
++            let zero = self.s.m.i32(0);
++            let undef = self.s.m.undef(self.s.t.i32);
++            let mask = self.s.m.i8(1);
++            let align = self.s.m.i32(4);
++            let at = self.begin_guarded(guard);
++            self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140,
++                &[h, zero, undef, value, undef, undef, undef, mask, align]);
++            self.end_guarded(at, &[]);
++            return Ok(());
++        }
+         let scalar_uint = typed && !d16 && used.is_some_and(|u| {
+             u.kind == ResourceType::Uav
+                 && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 5f733bb..1e054cd 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -123,6 +123,8 @@ mod postfx;
+ pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+ mod rect;
+ mod sampler;
++#[cfg(feature = "v8-private-ntc-import")]
++pub mod private_ntc_import;
+ mod shader;
+ mod threading;
+ pub mod validator;

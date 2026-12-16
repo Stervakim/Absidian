@@ -1,0 +1,358 @@
+diff --git a/crates/larp-gpu/src/stable_ntc/lf1024_limits.rs b/crates/larp-gpu/src/stable_ntc/lf1024_limits.rs
+new file mode 100644
+index 0000000..89b509f
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/lf1024_limits.rs
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Independent Run-only process/lifetime/accounting, not an SDK or shader gate.
++use super::{Hold, Host, dispatch::Stop, identity, lf1024_limits_policy as policy};
++use std::{cell::Cell, num::NonZeroU64, sync::mpsc, time::{Duration,Instant}};
++use windows::{core::Interface, Win32::Graphics::Direct3D12::*};
++
++thread_local! {
++    static ACTIVE: Cell<Option<Charge>> = const { Cell::new(None) };
++}
++#[derive(Clone,Copy)]
++struct Charge { device:usize, ledger:policy::Ledger }
++
++pub(super) struct HardStop {
++    start: Instant,
++    cancel: mpsc::SyncSender<()>,
++}
++impl HardStop {
++    /// Only the separately selected private process can arm this. No
++    /// filesystem write or message; the external supervising Job still
++    /// enforces its own 30-second ceiling and exact exit/retirement proof.
++    pub(super) fn start() -> std::io::Result<Self> {
++        let start=Instant::now();
++        let (cancel,wait)=mpsc::sync_channel(1);
++        std::thread::Builder::new().name("abcent-lf1024-run-limit".into()).spawn(move || {
++            let budget=Duration::from_millis(policy::GLOBAL_MS);
++            if let Err(mpsc::RecvTimeoutError::Timeout)=wait.recv_timeout(budget.saturating_sub(start.elapsed())) {
++                // SAFETY: this is the current dedicated off-title process. No
++                // Rust Drop can race release of an uncertain GPU submission.
++                // The supervising Job remains responsible if Windows stalls.
++                unsafe {
++                    use windows_sys::Win32::System::Threading::{GetCurrentProcess,TerminateProcess};
++                    TerminateProcess(GetCurrentProcess(),78);
++                }
++            }
++        })?;
++        Ok(Self{start,cancel})
++    }
++    pub(super) fn stage(&self) -> u64 { self.elapsed_ms() }
++    fn elapsed_ms(&self)->u64 { self.start.elapsed().as_millis().try_into().unwrap_or(u64::MAX) }
++    pub(super) fn within_global(&self) -> bool {
++        self.start.elapsed()<Duration::from_millis(policy::GLOBAL_MS)
++    }
++    pub(super) fn within_stage(&self,stage:u64) -> bool {
++        self.within_global() && policy::remaining_ms(self.elapsed_ms(),stage).is_some()
++    }
++    pub(super) fn elapsed_report(&self)->u64 {self.elapsed_ms()}
++}
++impl Drop for HardStop {
++    fn drop(&mut self) {let _=self.cancel.try_send(());}
++}
++
++pub(super) struct RunBudget {
++    device:usize,
++    owner:super::Owner,
++    envelope:policy::Envelope,
++}
++fn memory(host:&Host)->Option<[[u64;2];2]> {
++    let [l,n]=host.video_memory_groups()?;
++    Some([[l[0],l[1]],[n[0],n[1]]])
++}
++impl RunBudget {
++    pub(super) fn enter(host:&Host,generation:NonZeroU64)->Result<Self,Stop> {
++        if !host.is_private_off_title || !super::dispatch::alive(host) {return Err(Hold::OwnerChanged.into());}
++        let owner=identity(host,generation)?;
++        let adapter=host.nr_adapter().ok_or(Stop::layout("adapter-missing"))?;
++        let luid=((adapter.AdapterLuid.HighPart as u32 as u64)<<32)|u64::from(adapter.AdapterLuid.LowPart);
++        if luid!=owner.luid {return Err(Hold::OwnerChanged.into());}
++        // SAFETY: metadata query on the exact selected device, no heap created.
++        let step=unsafe{host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)};
++        let descriptor=policy::descriptor_budget(crate::descriptor::host::engineer_max_legacy_views(),step)
++            .ok_or(Stop::layout("descriptor-reservation"))?;
++        let now=memory(host).ok_or(Stop::layout("segment-memory-query"))?;
++        let envelope=policy::Envelope::new(descriptor,[now[0][1],now[1][1]]).ok_or(Stop::layout("segment-envelope-shape"))?;
++        if !envelope.accepts(now) {return Err(Stop::layout("segment-envelope-reject"));}
++        let device=host.device.as_raw() as usize;
++        if !ACTIVE.with(|c| {
++            if c.get().is_some() {false}else{c.set(Some(Charge{device,ledger:policy::Ledger::default()}));true}
++        }) {return Err(Stop::Busy);}
++        Ok(Self {device,owner,envelope})
++    }
++    pub(super) fn current(&self,host:&Host,generation:NonZeroU64)->bool {
++        identity(host,generation).ok()==Some(self.owner) && super::dispatch::alive(host)
++            && memory(host).is_some_and(|m|self.envelope.accepts(m))
++            && ACTIVE.with(|c|c.get().is_some_and(|x|x.device==self.device))
++    }
++    pub(super) fn reporting(&self)->Option<(u64,[u64;3])> {
++        ACTIVE.with(|c|c.get().filter(|x|x.device==self.device))
++            .map(|x|(self.envelope.planned(),x.ledger.by_kind()))
++    }
++}
++impl Drop for RunBudget {
++    fn drop(&mut self) {
++        ACTIVE.with(|c|if c.get().is_some_and(|x|x.device==self.device) {c.set(None);});
++    }
++}
++/// Charge allocation-info of each real committed D3D object exactly once.
++/// The frozen owned plan retains many objects across stages, so bytes are
++/// never returned to the ledger. Double-segment allowance covers unknown
++/// physical residency; it is not measured VRAM use.
++pub(super) fn charge_committed(d:&ID3D12Device,kind:D3D12_HEAP_TYPE,
++    desc:&D3D12_RESOURCE_DESC)->Result<(),Stop> {
++    let Some(mut c)=ACTIVE.with(Cell::get) else {return Ok(());};
++    if d.as_raw() as usize!=c.device {return Err(Hold::OwnerChanged.into());}
++    let class=match kind {
++        D3D12_HEAP_TYPE_DEFAULT=>0,
++        D3D12_HEAP_TYPE_UPLOAD=>1,
++        D3D12_HEAP_TYPE_READBACK=>2,
++        _=>return Err(Stop::layout("committed-unknown-class")),
++    };
++    // SAFETY: allocation-info query only, exact resource sent to creation
++    // below, selected single-node device; invalid sentinel denies work.
++    let actual=unsafe{d.GetResourceAllocationInfo(0,std::slice::from_ref(desc))};
++    if actual.SizeInBytes==u64::MAX || actual.Alignment==0 || !actual.Alignment.is_power_of_two() {
++        return Err(Stop::layout("committed-allocation-info-sentinel-or-alignment"));
++    }
++    c.ledger.charge(class,actual.SizeInBytes).ok_or(Stop::layout("committed-co-resident-ledger"))?;
++    ACTIVE.with(|slot|slot.set(Some(c)));
++    Ok(())
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/lf1024_limits_policy.rs b/crates/larp-gpu/src/stable_ntc/lf1024_limits_policy.rs
+new file mode 100644
+index 0000000..251f9cc
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/lf1024_limits_policy.rs
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Extra detached-engineering budget, never a renderer memory budget.
++pub(super) const RESOURCE_LIMIT: u64 = 384 << 20;
++const DEVICE_OBJECT_SLACK: u64 = 128 << 20;
++const FREE_FLOOR: u64 = 64 << 20;
++const DESCRIPTOR_PAGE: u64 = 65536;
++const SMALL_HEAPS: u64 = 8 * 4 * DESCRIPTOR_PAGE;
++pub(super) const GLOBAL_MS: u64 = 25_000;
++pub(super) const STAGE_MS: u64 = 15_000;
++
++#[derive(Clone,Copy)]
++pub(super) struct Envelope { planned: u64, baseline: [u64;2] }
++impl Envelope {
++    pub(super) fn new(descriptor: u64, baseline: [u64;2]) -> Option<Self> {
++        if descriptor==0 {return None;}
++        let planned=descriptor.checked_add(RESOURCE_LIMIT)?.checked_add(DEVICE_OBJECT_SLACK)?;
++        Some(Self { planned, baseline })
++    }
++    pub(super) fn planned(self) -> u64 { self.planned }
++    pub(super) fn accepts(self, memory: [[u64;2];2]) -> bool {
++        memory.into_iter().zip(self.baseline).all(|([budget,current],base)| {
++            base.checked_add(self.planned).is_some_and(|target| budget>=target && current<=target)
++                && budget.checked_sub(current).is_some_and(|free|free>=FREE_FLOOR)
++        })
++    }
++}
++
++/// +1 descriptor suffix and separate largest legacy capability test can
++/// both leave driver allocations resident. Stride is addressing distance,
++/// not allocated bytes; 4x each rounded slab is a guard allowance, not a
++/// claim about physical memory. Keep additional slack for the small heaps.
++pub(super) fn descriptor_budget(max_public:u32, step:u32) -> Option<u64> {
++    if max_public==0 || !(1..=256).contains(&step) || !step.is_power_of_two() {return None;}
++    let slab = |count:u32| u64::from(count).checked_mul(u64::from(step))?
++        .checked_next_multiple_of(DESCRIPTOR_PAGE)?.checked_mul(4);
++    slab(max_public)?.checked_add(slab(max_public.checked_add(1)?)?)?.checked_add(SMALL_HEAPS)
++}
++
++#[derive(Default,Clone,Copy)]
++pub(super) struct Ledger { kinds:[u64;3], total:u64 }
++impl Ledger {
++    pub(super) fn charge(&mut self, kind:usize, bytes:u64) -> Option<()> {
++        if bytes==0 {return None;}
++        let old=*self.kinds.get(kind)?;
++        let new_sum=self.total.checked_add(bytes)?;
++        if new_sum>RESOURCE_LIMIT {return None;}
++        self.kinds[kind]=old.checked_add(bytes)?;
++        self.total=new_sum;
++        Some(())
++    }
++    pub(super) fn total(self) -> u64 { self.total }
++    pub(super) fn by_kind(self) -> [u64;3] { self.kinds }
++}
++
++pub(super) fn remaining_ms(elapsed:u64, since_stage:u64) -> Option<u64> {
++    let age=elapsed.checked_sub(since_stage)?;
++    let left=GLOBAL_MS.checked_sub(elapsed)?.min(STAGE_MS.checked_sub(age)?);
++    (left!=0).then_some(left)
++}
++
++#[cfg(test)]
++#[path = "lf1024_limits_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/stable_ntc/lf1024_limits_tests.rs b/crates/larp-gpu/src/stable_ntc/lf1024_limits_tests.rs
+new file mode 100644
+index 0000000..f1ec72a
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/lf1024_limits_tests.rs
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::*;
++
++#[test]
++fn counted_co_resident_descriptor_and_fixed_reserves_require_both_segments() {
++    let descriptor = descriptor_budget(2_097_152,32).unwrap();
++    // Trial 2^21 AND actual P+1, 4x each logical stride and driver headroom,
++    // pages rounded individually; never reuse reservation between phases.
++    assert!(descriptor > (512<<20));
++    assert_eq!(descriptor_budget(0,32),None);
++    assert_eq!(descriptor_budget(2_097_152,0),None);
++    assert_eq!(descriptor_budget(2_097_152,33),None);
++    let envelope=Envelope::new(descriptor,[7<<20,9<<20]).unwrap();
++    let need=envelope.planned();
++    assert!(need>descriptor);
++    assert!(envelope.accepts([[need+(7<<20),7<<20],[need+(9<<20),9<<20]]));
++    assert!(!envelope.accepts([[need+(7<<20),7<<20],[need+(9<<20)-1,9<<20]]));
++    assert!(!envelope.accepts([[0,0],[need+(9<<20),9<<20]]));
++    assert!(!envelope.accepts([[need+(7<<20),need+(7<<20)],[need+(9<<20),9<<20]]));
++}
++#[test]
++fn allocation_ledger_counts_each_real_allocation_in_class_and_refuses_overflow_or_cap() {
++    let mut l=Ledger::default();
++    assert_eq!(l.charge(0,0),None);
++    assert_eq!(l.charge(1,u64::MAX),None);
++    assert_eq!(l.charge(9,65536),None);
++    assert!(l.charge(0,65536).is_some());
++    assert!(l.charge(1,65536).is_some());
++    assert!(l.charge(2,65536).is_some());
++    assert_eq!(l.by_kind(),[65536;3]);
++    assert_eq!(l.total(),196608);
++    assert_eq!(l.charge(1,RESOURCE_LIMIT),None);
++    assert_eq!(l.total(),196608);
++}
++#[test]
++fn one_monotonic_window_for_all_stages_cannot_be_extended_by_restart_or_spin() {
++    assert_eq!(remaining_ms(0,0),Some(15_000));
++    assert_eq!(remaining_ms(14_999,3_000),Some(3_001));
++    assert_eq!(remaining_ms(23_999,24_000),None); // impossible ordering
++    assert_eq!(remaining_ms(24_999,23_000),Some(1));
++    assert_eq!(remaining_ms(25_000,20_000),None);
++    assert_eq!(remaining_ms(20_000,5_000),None);
++    assert_eq!(remaining_ms(u64::MAX,0),None);
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/lf1024_policy.rs b/crates/larp-gpu/src/stable_ntc/lf1024_policy.rs
+index 19538c6..21824e0 100644
+--- a/crates/larp-gpu/src/stable_ntc/lf1024_policy.rs
++++ b/crates/larp-gpu/src/stable_ntc/lf1024_policy.rs
+@@ -5,6 +5,9 @@ pub(super) const WIDTH: u32 = 1024;
+ pub(super) const HEIGHT: u32 = 1024;
+ pub(super) const ORIGINAL_BYTES: u64 = 524_288;
+ pub(super) const NTEX_BYTES: u64 = 348_332;
++// Independent authored A/R8 only for Run; not a file from NTC or BC4.
++pub(super) const TEACHER_BYTES: u64 = 1_048_576;
++pub(super) const TEACHER_SHA: &str = "9E2A9D3274E50DD06D76CCC1661A61B74F85390FDE2B71E66DBFB5F16817F19C";
+ pub(super) const ORIGINAL_SHA: &str = "729B053D100B391848E6A26B50C16B5B06619A793AECBEDCC5BA061C10A68ECE";
+ pub(super) const NTEX_SHA: &str = "5C6167EA06E58A59030468027D65F7624D2141B386451280322910A0A65697A2";
+ pub(super) fn exact_shape(w: u32, h: u32, mips: u32, mip: u32, slot: u32) -> bool {
+diff --git a/crates/larp-gpu/src/stable_ntc/mod.rs b/crates/larp-gpu/src/stable_ntc/mod.rs
+index 3af0a37..bd3b09c 100644
+--- a/crates/larp-gpu/src/stable_ntc/mod.rs
++++ b/crates/larp-gpu/src/stable_ntc/mod.rs
+@@ -13,11 +13,18 @@ pub(crate) mod lab;
+ mod lab_scope;
+ #[cfg(feature = "v8-ntc-lf1024-engineering")]
+ pub(crate) mod lf1024_policy;
++#[cfg(feature = "v8-ntc-lf1024-engineering")]
++mod lf1024_limits_policy;
++#[cfg(feature = "v8-ntc-lf1024-engineering")]
++mod lf1024_limits;
+ #[cfg(feature = "v8-ntc-stable620-engineering")]
+ mod engineering_policy;
+ pub(super) mod start_policy;
+ pub(super) mod startup;
+ mod dispatch_proof;
++#[allow(dead_code,reason="Reported only by the explicit LF1024 engineering test.")]
++mod api_diagnostic;
++mod layout_diagnostic;
+ mod bc4_output_contract;
+ pub(crate) mod publication;
+ pub(crate) mod publication_policy;
+diff --git a/crates/larp-gpu/src/stable_ntc/tail_pair_layout.rs b/crates/larp-gpu/src/stable_ntc/tail_pair_layout.rs
+new file mode 100644
+index 0000000..c893245
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/tail_pair_layout.rs
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Two intentionally private heap slots for the single, fixed-table engineering
++//! sample program. This module cannot reserve or alter any legacy/title slots.
++pub(super) const PHYSICAL_COUNT:u32=2;
++/// Geometry checked by the existing root helper: only slot0 precedes slot1.
++/// "1" is an isolated pair's count, never the ordinary logical/physical cap.
++pub(super) const ROOT_GEOMETRY:(u32,u32)=(1,PHYSICAL_COUNT);
++
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub(super) enum SlotIssue {Scope,Count,NullHandle,ZeroStride,Overflow,Alias}
++impl SlotIssue {
++    pub(super) const fn site(self)->&'static str {
++        match self {
++            Self::Scope=>"pair-slot-scope",Self::Count=>"pair-actual-count",Self::NullHandle=>"pair-slot-null",
++            Self::ZeroStride=>"pair-slot-stride-zero",Self::Overflow=>"pair-slot-offset-overflow",
++            Self::Alias=>"pair-cpu-srv-alias",
++        }
++    }
++}
++pub(super) struct PairSlots {
++    original:(usize,u64),
++    candidate:(usize,u64),
++}
++impl PairSlots {
++    /// Caller already owns a matching device/heap and exact engineering shader.
++    /// No arbitrary table offset, extra occupant or legacy allocator handle.
++    pub(super) fn from_heap(private_off_title:bool,actual:u32,cpu:usize,gpu:u64,step:u32,
++        candidate_source:usize)->Result<Self,SlotIssue> {
++        if !private_off_title {return Err(SlotIssue::Scope);}
++        if actual!=PHYSICAL_COUNT {return Err(SlotIssue::Count);}
++        if cpu==0 || gpu==0 {return Err(SlotIssue::NullHandle);}
++        if step==0 {return Err(SlotIssue::ZeroStride);}
++        if candidate_source==0 {return Err(SlotIssue::NullHandle);}
++        let candidate=(cpu.checked_add(step as usize).ok_or(SlotIssue::Overflow)?,
++            gpu.checked_add(u64::from(step)).ok_or(SlotIssue::Overflow)?);
++        if candidate_source==cpu || candidate_source==candidate.0 {return Err(SlotIssue::Alias);}
++        Ok(Self {original:(cpu,gpu),candidate})
++    }
++    /// Consumes the one non-copyable construction proof in this recorder.
++    pub(super) fn into_ordered(self)->[(usize,u64);2] {
++        [self.original,self.candidate]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test] fn exact_original_then_candidate_slots() {
++        assert_eq!(ROOT_GEOMETRY,(1,2));
++        let slots=PairSlots::from_heap(true,2,128,1024,32,8192).unwrap();
++        assert_eq!(slots.into_ordered(),[(128,1024),(160,1056)]);
++    }
++    #[test] fn missing_extra_and_old_legacy_heaps_refused() {
++        for count in [0,1,3,1_000_000,1_000_001,2_097_153,u32::MAX] {
++            assert_eq!(PairSlots::from_heap(true,count,128,1024,32,8192).err(),Some(SlotIssue::Count));
++        }
++    }
++    #[test] fn title_and_aliased_descriptor_refused() {
++        assert_eq!(PairSlots::from_heap(false,2,128,1024,32,8192).err(),Some(SlotIssue::Scope));
++        assert_eq!(PairSlots::from_heap(true,2,128,1024,32,0).err(),Some(SlotIssue::NullHandle));
++        for source in [128,160] {
++            let got=PairSlots::from_heap(true,2,128,1024,32,source).err().unwrap();
++            assert_eq!(got.site(),"pair-cpu-srv-alias");
++        }
++    }
++    #[test] fn invalid_or_overflowed_handles_refused() {
++        for (cpu,gpu,step) in [(0,1,32),(1,0,32),(1,1,0),(usize::MAX,1,32),(1,u64::MAX,32)] {
++            assert!(PairSlots::from_heap(true,2,cpu,gpu,step,8192).is_err());
++        }
++    }
++}

@@ -1,0 +1,794 @@
+diff --git a/crates/larp-gpu/src/stable_ntc/mod.rs b/crates/larp-gpu/src/stable_ntc/mod.rs
+new file mode 100644
+index 0000000..3af0a37
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/mod.rs
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! GenericInt8 pass description on the existing renderer device.
++//! Only the separate protected lab CLI can acquire a runtime lease; no gameplay publication.
++mod host_contract;
++mod staging_plan;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++pub(crate) mod engineering;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++pub(crate) mod lab_policy;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++pub(crate) mod lab;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++mod lab_scope;
++#[cfg(feature = "v8-ntc-lf1024-engineering")]
++pub(crate) mod lf1024_policy;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++mod engineering_policy;
++pub(super) mod start_policy;
++pub(super) mod startup;
++mod dispatch_proof;
++mod bc4_output_contract;
++pub(crate) mod publication;
++pub(crate) mod publication_policy;
++mod sampler_oracle;
++pub(crate) mod sampler;
++pub(crate) mod dispatch;
++use crate::{host::Host, mips::mip_source_view::{Link, NativeRoughness}};
++use host_contract::{Gate, HostFacts, Owner, Shape, check_host};
++use staging_plan::{FrozenUpload, UploadPlan, LATENT_LIMIT};
++use std::{ffi::c_void, marker::PhantomData, num::NonZeroU64, ptr::NonNull};
++use windows::{core::{IUnknown, Interface}, Win32::Graphics::{Direct3D12::*, Dxgi::Common::*}};
++
++const CONSTANT_BYTES: usize = 688;
++const MAX_SHADER: usize = 4 << 20;
++const MAX_NTEX: usize = 512 << 20;
++
++#[repr(C)]
++struct Exports {
++    interface_version: NonNull<c_void>,
++    library_version: NonNull<c_void>,
++    create: NonNull<c_void>,
++    destroy: NonNull<c_void>,
++}
++#[repr(C)]
++struct Pass {
++    dxil: *const u8,
++    bytes: u32,
++    constant_bytes: u32,
++    groups_x: u32,
++    groups_y: u32,
++    constants: [u8; CONSTANT_BYTES],
++}
++const _: () = {
++    assert!(size_of::<Exports>() == 32);
++    assert!(size_of::<Shape>() == 20);
++    assert!(size_of::<Pass>() == 712);
++};
++/// Transient SDK memory snapshot. C++ calls back synchronously before destroying
++/// the metadata, so Rust never holds a borrowed SDK pointer after the call.
++#[repr(C)]
++struct StagePiece {
++    kind:u32,index:u32,width:u32,height:u32,row:u32,layers:u32,mips:u32,reserved:u32,
++    data:*const u8,size:usize,
++}
++const _: () = assert!(size_of::<StagePiece>()==48);
++type Receive = unsafe extern "C" fn(*mut c_void,*const StagePiece)->u32;
++unsafe extern "C" {
++    fn abcent_ntc620_describe_owned(device:*mut c_void,exports:*const Exports,shape:*const Shape,
++        bytes:*const u8,size:usize,pass:*mut Pass,receive:Receive,upload:*mut c_void)->u32;
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    fn abcent_ntc620_lf1024_describe_owned(device:*mut c_void,exports:*const Exports,shape:*const Shape,
++        bytes:*const u8,size:usize,pass:*mut Pass,receive:Receive,upload:*mut c_void)->u32;
++}
++
++/// SAFETY: the matched shim calls synchronously with a unique live UploadPlan
++/// and lends a valid fixed StagePiece and readable bytes for this call only.
++unsafe extern "C" fn receive_piece(target:*mut c_void, packet:*const StagePiece) -> u32 {
++    if target.is_null() || packet.is_null() { return 0; }
++    // SAFETY: guaranteed by the exact linked shim; we copy, never retain its memory.
++    let p=unsafe { &*packet };
++    let plan=unsafe { &mut *target.cast::<UploadPlan>() };
++    if p.reserved!=0 { return 0; }
++    let body=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        if p.kind==0 {
++            return p.data.is_null() && p.size==0 && p.index==0 && p.row==0
++                && plan.begin(p.width,p.height,p.layers,p.mips);
++        }
++        if p.data.is_null() || p.size==0 || p.size>LATENT_LIMIT || p.layers!=0 || p.mips!=0 { return false; }
++        // SAFETY: synchronous short-lived source borrowed from verified exact LibNTC or its shim.
++        let bytes=unsafe { std::slice::from_raw_parts(p.data,p.size) };
++        match p.kind {
++            1 if p.index==0 && p.width==0 && p.height==0 && p.row==0 => plan.weights(bytes),
++            2 => plan.plane(p.index,p.width,p.height,p.row,bytes),
++            _ => false,
++        }
++    }));
++    u32::from(body.unwrap_or(false))
++}
++
++pub(crate) struct ReviewedRuntime<'held> {
++    bound: Owner,
++    exports: Exports,
++    _lease: PhantomData<&'held ()>,
++}
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Hold {
++    LoadedCore, OwnerChanged, DeviceRemoved, Unsupported, NoOriginal, Material,
++    Abi, ProviderUnavailable, NoInt8Weights, Shader,
++}
++impl From<Gate> for Hold {
++    fn from(g: Gate) -> Self {
++        match g {
++            Gate::Runtime => Self::LoadedCore,
++            Gate::Owner => Self::OwnerChanged,
++            Gate::Removed => Self::DeviceRemoved,
++            Gate::Unsupported => Self::Unsupported,
++        }
++    }
++}
++
++fn identity(host: &Host, generation: NonZeroU64) -> Result<Owner, Hold> {
++    // SAFETY: this is a read-only query on the existing renderer device.
++    let luid = unsafe { host.device.GetAdapterLuid() };
++    let id = host.device.cast::<IUnknown>().map_err(|_| Hold::OwnerChanged)?;
++    Ok(Owner { device: id.as_raw() as usize,
++        luid: ((luid.HighPart as u32 as u64) << 32) | u64::from(luid.LowPart),
++        generation: generation.get() })
++}
++
++impl<'held> ReviewedRuntime<'held> {
++    /// # Safety
++    /// Caller independently verifies and retains, via the borrowed lease,
++    /// the actual loaded Core 620 (exact reviewed private app-local 1.620.2)
++    /// and exact stable-compatible LibNTC 0.10.1 module. All addresses are
++    /// ABI-correct non-forwarded exports from that held module, from an
++    /// audited GenericInt8 build, not a Preview diagnostic DLL. The current
++    /// host owner epoch must never be reused. No startup code constructs this.
++    pub(crate) unsafe fn from_reviewed_loaded(
++        _held_modules: &'held impl Sized, host: &Host, generation: NonZeroU64,
++        loaded_core: u32, exports: [NonNull<c_void>; 4],
++    ) -> Result<Self, Hold> {
++        if loaded_core != 620 { return Err(Hold::LoadedCore); }
++        // SAFETY: only a read-only health query.
++        unsafe { host.device.GetDeviceRemovedReason() }.map_err(|_| Hold::DeviceRemoved)?;
++        let [interface_version, library_version, create, destroy] = exports;
++        Ok(Self { bound: identity(host, generation)?,
++            exports: Exports { interface_version, library_version, create, destroy },
++            _lease: PhantomData })
++    }
++}
++
++#[derive(Clone,Copy,PartialEq,Eq)]
++enum AssetScope {
++    TitleQualified,
++    #[cfg(feature = "v8-ntc-stable620-engineering")]
++    EngineeringOnly,
++}
++
++/// A qualified immutable material: an intrinsic format is not evidence of authored role.
++pub(crate) struct ReviewedInput<'bytes> {
++    scope: AssetScope,
++    native_source: [u8; 32],
++    ntex_hash: [u8; 32],
++    shader_hash: [u8; 32],
++    slot: u32,
++    ntex: &'bytes [u8],
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    lf1024_a: bool,
++}
++impl<'a> ReviewedInput<'a> {
++    /// # Safety
++    /// Caller verified the immutable 0008 authored linear-roughness binding,
++    /// quality/length/size receipts, exact NTEX and stable GenericInt8 DXIL
++    /// BLAKE3 hashes. Candidate is privately held, not a test payload.
++    pub(crate) unsafe fn from_qualified_immutable(
++        native_source: [u8; 32], ntex_hash: [u8; 32], shader_hash: [u8; 32],
++        slot: u32, ntex: &'a [u8],
++    ) -> Self {
++        Self { scope:AssetScope::TitleQualified, native_source, ntex_hash, shader_hash, slot, ntex,
++            #[cfg(feature = "v8-ntc-lf1024-engineering")]
++            lf1024_a: false,
++        }
++    }
++}
++
++/// A description, not a retained resource, submission, fence or visual proof.
++pub(crate) struct PreparedDp4a<'link> {
++    scope: AssetScope,
++    source: &'link Link,
++    original: NativeRoughness,
++    owner: Owner,
++    ntex_hash: [u8;32],
++    upload: FrozenUpload,
++    mip: u32,
++    shader: Box<[u8]>,
++    constants: Box<[u8]>,
++    groups: [u32; 2],
++}
++impl PreparedDp4a<'_> {
++    pub(crate) fn describe_for(&self, host: &Host, generation: NonZeroU64)
++       -> Result<(&[u8], &[u8], [u32; 2]), Hold> {
++        // SAFETY: read-only native device status.
++        unsafe { host.device.GetDeviceRemovedReason() }.map_err(|_| Hold::DeviceRemoved)?;
++        if identity(host, generation)? != self.owner { return Err(Hold::OwnerChanged); }
++        if self.source.stable_roughness_input() != Some(self.original) { return Err(Hold::NoOriginal); }
++        Ok((&self.shader, &self.constants, self.groups))
++    }
++}
++
++fn capability<T>(device: &ID3D12Device, feat: D3D12_FEATURE, v: &mut T) -> bool {
++    // SAFETY: each caller pairs the queried D3D12_FEATURE with its exact D3D12 data type.
++    unsafe { device.CheckFeatureSupport(feat, (v as *mut T).cast(), size_of::<T>() as u32) }.is_ok()
++}
++fn format(device: &ID3D12Device, code: DXGI_FORMAT, one: D3D12_FORMAT_SUPPORT1,
++          two: D3D12_FORMAT_SUPPORT2) -> bool {
++    let mut v = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: code, ..Default::default() };
++    capability(device, D3D12_FEATURE_FORMAT_SUPPORT, &mut v)
++        && v.Support1 & one == one && v.Support2 & two == two
++}
++fn facts(host: &Host, generation: NonZeroU64) -> Result<HostFacts, Hold> {
++    let device = &host.device;
++    let owner = identity(host, generation)?;
++    // SAFETY: read-only native-device health; no replacement device.
++    unsafe { device.GetDeviceRemovedReason() }.map_err(|_| Hold::DeviceRemoved)?;
++    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
++    let sm66 = capability(device, D3D12_FEATURE_SHADER_MODEL, &mut sm)
++        && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
++    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++    let binding2 = capability(device, D3D12_FEATURE_D3D12_OPTIONS, &mut options)
++        && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_2.0;
++    let sample = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
++    let store = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
++    let linear = store | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
++    let typed_store = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
++    let values = HostFacts { owner, alive: false, sm66, binding2,
++        latent: format(device, DXGI_FORMAT_B4G4R4A4_UNORM, sample, D3D12_FORMAT_SUPPORT2_NONE),
++        linear: format(device, DXGI_FORMAT_R32G32B32A32_FLOAT, linear, typed_store),
++        bc4_blocks: format(device, DXGI_FORMAT_R32G32_UINT, store, typed_store),
++        bc4_sample: format(device, DXGI_FORMAT_BC4_UNORM, sample, D3D12_FORMAT_SUPPORT2_NONE) };
++    // SAFETY: check the same device again after the feature queries.
++    let alive = unsafe { device.GetDeviceRemovedReason() }.is_ok();
++    Ok(HostFacts { alive, ..values })
++}
++
++impl Host {
++    /// Call outside registry/queue locks. Never creates or publishes a resource.
++    pub(crate) fn prepare_stable_ntc_roughness<'link>(
++        &self, generation: NonZeroU64, sdk: &ReviewedRuntime<'_>,
++        link: &'link Link, input: &ReviewedInput<'_>, mip: u32,
++    ) -> Result<PreparedDp4a<'link>, Hold> {
++        check_host(620, true, sdk.bound, facts(self, generation)?)?;
++        let original = link.stable_roughness_input().ok_or(Hold::NoOriginal)?;
++        let shape = Shape { width: original.width, height: original.height, mips: original.mips,
++            mip, slot: input.slot };
++        if original.source != input.native_source || !shape.valid()
++            || input.ntex.is_empty() || input.ntex.len() > MAX_NTEX
++            || blake3::hash(input.ntex).as_bytes() != &input.ntex_hash {
++            return Err(Hold::Material);
++        }
++        let mut pass = Pass { dxil: std::ptr::null(), bytes: 0, constant_bytes: 0,
++            groups_x: 0, groups_y: 0, constants: [0; CONSTANT_BYTES] };
++        // SAFETY: reviewed held SDK, same borrowed host device, live input and writable output.
++        let mut upload=UploadPlan::default();
++        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++        let describe = if input.lf1024_a {
++            if !self.is_private_off_title || input.scope != AssetScope::EngineeringOnly
++                || !lf1024_policy::exact_shape(shape.width, shape.height, shape.mips, shape.mip, shape.slot)
++                || input.ntex.len() as u64 != lf1024_policy::NTEX_BYTES {
++                return Err(Hold::Material);
++            }
++            abcent_ntc620_lf1024_describe_owned
++        } else { abcent_ntc620_describe_owned };
++        #[cfg(not(feature = "v8-ntc-lf1024-engineering"))]
++        let describe = abcent_ntc620_describe_owned;
++        let status = unsafe { describe(self.device.as_raw(), &sdk.exports, &shape,
++            input.ntex.as_ptr(), input.ntex.len(), &mut pass, receive_piece, (&raw mut upload).cast()) };
++        // SAFETY: provider failure must not disguise native device removal.
++        unsafe { self.device.GetDeviceRemovedReason() }.map_err(|_| Hold::DeviceRemoved)?;
++        if identity(self, generation)? != sdk.bound { return Err(Hold::OwnerChanged); }
++        if link.stable_roughness_input() != Some(original) { return Err(Hold::NoOriginal); }
++        match status {
++            0 => {},
++            1 => return Err(Hold::Abi),
++            2 => return Err(Hold::ProviderUnavailable),
++            3 | 4 => return Err(Hold::Material),
++            5 => return Err(Hold::NoInt8Weights),
++            _ => return Err(Hold::Shader),
++        }
++        let n = pass.bytes as usize;
++        let groups = [pass.groups_x, pass.groups_y];
++        if !(4..=MAX_SHADER).contains(&n) || pass.dxil.is_null() || pass.constant_bytes == 0
++            || !(1..=65535).contains(&groups[0]) || !(1..=65535).contains(&groups[1])
++            { return Err(Hold::Shader); }
++        let constants = pass.constants.get(..pass.constant_bytes as usize).ok_or(Hold::Shader)?;
++        // SAFETY: exact SDK returns process-static shader bytes in its held module.
++        let shader = unsafe { std::slice::from_raw_parts(pass.dxil, n) };
++        if !shader.starts_with(b"DXBC") || blake3::hash(shader).as_bytes() != &input.shader_hash
++            { return Err(Hold::Shader); }
++        Ok(PreparedDp4a { scope:input.scope, source: link, original, owner: sdk.bound,
++            ntex_hash: input.ntex_hash, upload:upload.finish().ok_or(Hold::Material)?, mip,
++            shader: shader.into(), constants: constants.into(), groups })
++    }
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/paired_sampler.hlsl b/crates/larp-gpu/src/stable_ntc/paired_sampler.hlsl
+new file mode 100644
+index 0000000..a4531a7
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/paired_sampler.hlsl
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Private native witness for two exact BC4_UNORM resources. Not a game shader.
++#ifndef ABCENT_PRIVATE_STABLE620_PAIR
++#error The sampler witness may only be built for the private isolated runner.
++#endif
++Texture2D<float> Original : register(t0, space29);
++Texture2D<float> Candidate : register(t1, space29);
++RWByteAddressBuffer Out : register(u0, space29);
++SamplerState PointClamp : register(s0, space29);
++SamplerState LinearClamp : register(s1, space29);
++cbuffer SampleControl : register(b0, space29) {
++    uint Width, Height, EdgeX, Y;
++    uint Nonce, Abi, Reserved0, Reserved1;
++};
++static const uint ABI=0x41534332u;
++static const uint MIX=0x6d8fa1bbu;
++[numthreads(4,1,1)]
++void Main(uint3 id : SV_DispatchThreadID) {
++    if (id.x>=4 || any(id.yz!=0) || Abi!=ABI || Nonce==0 || (Reserved0|Reserved1)!=0
++        || Width<8 || Height<4 || EdgeX>=Width-1 || Y>=Height || (EdgeX&3u)!=3u) return;
++    float x=(id.x==0)?float(EdgeX):((id.x==1)?float(EdgeX+1):((id.x==2)?float(EdgeX)+0.25f:-0.5f));
++    float2 uv=(float2(x,float(Y))+0.5f)/float2(Width,Height);
++    float a,b;
++    [branch] if(id.x<2) {
++        a=Original.SampleLevel(PointClamp,uv,0.0f);
++        b=Candidate.SampleLevel(PointClamp,uv,0.0f);
++    } else {
++        a=Original.SampleLevel(LinearClamp,uv,0.0f);
++        b=Candidate.SampleLevel(LinearClamp,uv,0.0f);
++    }
++    uint o=asuint(a), c=asuint(b);
++    uint tag=o^((c<<13)|(c>>19))^id.x^Nonce^MIX;
++    Out.Store4(id.x*16,uint4(o,c,id.x,tag));
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/publication.rs b/crates/larp-gpu/src/stable_ntc/publication.rs
+new file mode 100644
+index 0000000..427e9a0
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/publication.rs
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Retain a possible future publication proof, not a title descriptor.
++//! Title and ordinary list heaps can only reach the original BCn. The
++//! private sampler owns a separate heap; evidence cannot escape that domain.
++use std::{num::NonZeroU64,sync::{Arc,OnceLock}};
++use windows::{core::{IUnknown,Interface},Win32::Graphics::Direct3D12::{
++    ID3D12Fence,ID3D12Resource,
++}};
++use crate::{host::Host, texevents::Hosted};
++use super::{
++    dispatch::{alive,bc4_output::ReadyBc4,fence_value,same_device},identity,
++    publication_policy::{Revision,ViewFacts}, sampler::SampledPair,
++};
++
++#[allow(dead_code, reason = "The title has no immutable lifetime issuer or private draw binding.")]
++struct Admitted {
++    publication_epoch:u64,
++    generation:NonZeroU64,
++    old:ID3D12Resource,
++    ready:Arc<ReadyBc4>,
++    sampler_fence:ID3D12Fence,
++}
++/// Bound to the exact Hosted instance, never copied by relocation, reused
++/// resource addresses or a content-identical other texture allocation.
++pub(crate) struct Publication{
++    rev:Revision,
++    admitted:OnceLock<Admitted>,
++}
++impl Default for Publication{
++    fn default()->Self {Self{rev:Revision::new(),admitted:OnceLock::new()}}
++}
++impl Publication{
++    pub(crate) fn invalidate(&self){self.rev.invalidate();}
++    #[allow(dead_code, reason = "No title proof issuer.")]
++    pub(in crate::stable_ntc) fn epoch(&self)->Option<u64>{self.rev.get()}
++
++    /// Must be called under the sampled Hosted's normal custody, on fresh
++    /// signed provider output and an independent retained native sampler pass.
++    /// No current title caller may construct this authority. Successful
++    /// retention does NOT return a native resource or a descriptor.
++    ///
++    /// # Safety
++    /// The caller attests *closed* immutable descriptor-only use for the
++    /// original's entire lifetime including all already returned slots. It
++    /// cannot write/copy/UAV-alias/escape through the title's direct object;
++    /// do not infer this from not yet observing an escape. Only the exact
++    /// point/bilinear/clamp shapes verified by independent native GPU
++    /// sampling of these two actual textures are used. The four live sample
++    /// pairs were produced on this current owner, after real resource barriers
++    /// and an initially zero private fence signalled successfully to 1 after
++    /// Execute; the supplied control came independently from original BC4.
++    /// No mock, file/old runner receipt, decoded buffer or Preview result in
++    /// place of this same-resource sample. No listener or default issuer.
++    #[allow(dead_code, reason = "Retained proofs only; no renderer caller may authorize a title texture.")]
++    pub(in crate::stable_ntc) unsafe fn admit(
++        &self,hosted:&Hosted,host:&Host,generation:NonZeroU64,epoch:u64,
++        original:&ID3D12Resource,ready:Arc<ReadyBc4>,native_sampler:&SampledPair,view:ViewFacts,
++    )->bool{
++        let sampler_fence=native_sampler.fence();
++        if !view.canonical() || !std::ptr::eq(self,&hosted.ntc_publication) || !hosted.ntc_original_live() ||
++           !crate::mips::private_ntc_early_request() || !self.rev.still(epoch) ||
++           !alive(host) || fence_value(sampler_fence)!=1 {return false;}
++        let Some(link)=hosted.source_view.as_ref() else{return false;};
++        if !native_sampler.can_join_title(host,generation,link,original,&ready){return false;}
++        let Some(before)=hosted.ntc_original_ref() else{return false;};
++        if !ready.title_quality_current(host, generation, link) {return false;}
++        let Ok(owner)=identity(host,generation) else{return false;};
++        let (Ok(original_child),Ok(sample_child))=(original.cast(),sampler_fence.cast()) else{return false;};
++        if !same_resource(before,original) || !ready.distinct_from_title_original(original)
++            || ready.was_output_fence(sampler_fence)
++            || !same_device(&original_child,owner.device)||!same_device(&sample_child,owner.device)
++            || !self.rev.still(epoch)||!hosted.ntc_original_live() {return false;}
++        let entry=Admitted{publication_epoch:epoch,generation,old:original.clone(),ready,sampler_fence:sampler_fence.clone()};
++        // An invalidation racing set leaves a stale epoch, not a bypass; no new
++        // epoch can reuse this entry. No registry lock or driver code in set.
++        self.admitted.set(entry).is_ok() && self.rev.still(epoch)&&hosted.ntc_original_live()
++    }
++
++}
++fn same_resource(a:&ID3D12Resource,b:&ID3D12Resource)->bool{
++    a.cast::<IUnknown>().ok().zip(b.cast::<IUnknown>().ok())
++        .is_some_and(|(a,b)|a.as_raw()==b.as_raw())
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/publication_policy.rs b/crates/larp-gpu/src/stable_ntc/publication_policy.rs
+new file mode 100644
+index 0000000..33f3cc9
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/publication_policy.rs
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use std::sync::atomic::{AtomicU64,Ordering};
++#[derive(Clone,Copy)]
++pub(crate) struct ViewFacts{
++    pub(crate) format:u32,pub(crate) dimension:u32,pub(crate) mapping:u32,pub(crate) first:u32,
++    pub(crate) count:u32,pub(crate) plane:u32,pub(crate) clamp_bits:u32,
++}
++impl ViewFacts{
++    pub(crate) fn canonical(self)->bool{
++        (self.format,self.dimension,self.mapping,self.first,self.count,self.plane,self.clamp_bits)==
++            (80,4,5768,0,1,0,0)
++    }
++}
++pub(super) struct Revision(AtomicU64);
++impl Revision{
++    pub(super) const fn new()->Self{Self(AtomicU64::new(1))}
++    pub(super) fn invalidate(&self){
++        let _=self.0.fetch_update(Ordering::AcqRel,Ordering::Acquire,
++            |n|(n!=u64::MAX).then(||n+1));
++    }
++    pub(super) fn get(&self)->Option<u64>{
++        let v=self.0.load(Ordering::Acquire);(v!=u64::MAX).then_some(v)
++    }
++    pub(super) fn still(&self,a:u64)->bool{self.get()==Some(a)}
++}
++/// Slots: point, point across a BC4 block edge, quarter/half bilinear, clamp edge.
++/// The control is independently calculated from original encoded BC4.
++#[derive(Clone,Copy)]
++pub(crate) struct Samples{
++    pub(crate) control:[f32;4],pub(crate) original:[f32;4],pub(crate) candidate:[f32;4],
++}
++impl Samples{
++    pub(super) fn valid(self)->bool{
++        let min=self.control.into_iter().fold(1.0,f32::min);
++        let max=self.control.into_iter().fold(0.0,f32::max);
++        if max-min<16.0/255.0 || (self.control[0]-self.control[1]).abs()<4.0/255.0 {return false;}
++        self.control.into_iter().zip(self.original).zip(self.candidate).all(|((want,got),new)|
++            (0.0..=1.0).contains(&want)&&(0.0..=1.0).contains(&got)&&(0.0..=1.0).contains(&new)
++                &&(want-got).abs()<=2.0/255.0&&(want-new).abs()<=2.0/255.0&&(got-new).abs()<=2.0/255.0)
++    }
++}
++#[cfg(test)]
++#[path="publication_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/stable_ntc/publication_tests.rs b/crates/larp-gpu/src/stable_ntc/publication_tests.rs
+new file mode 100644
+index 0000000..5ab6af9
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/publication_tests.rs
+@@ -0,0 +1,25 @@
++use super::*;
++const T:ViewFacts=ViewFacts{format:80,dimension:4,mapping:5768,first:0,count:1,plane:0,clamp_bits:0};
++#[test] fn exact_sample_descriptor_not_related_layout(){
++    assert!(T.canonical());
++    for bad in [ViewFacts{format:79,..T},ViewFacts{format:81,..T},ViewFacts{mapping:0,..T},
++        ViewFacts{dimension:5,..T},ViewFacts{first:1,..T},ViewFacts{count:2,..T},
++        ViewFacts{plane:1,..T},ViewFacts{clamp_bits:f32::NAN.to_bits(),..T}] {assert!(!bad.canonical());}
++}
++#[test] fn revision_closes_old_candidate_even_after_content_settles_again(){
++    let rev=Revision::new();
++    let captured=rev.get().unwrap();assert_eq!(captured,1);
++    assert!(rev.still(captured));rev.invalidate();assert!(!rev.still(captured));
++    let next=rev.get().unwrap();assert_eq!(next,2);
++    assert!(rev.still(next));
++    rev.0.store(u64::MAX-1,std::sync::atomic::Ordering::Release);
++    rev.invalidate();assert!(rev.get().is_none());rev.invalidate();assert!(rev.get().is_none());
++}
++#[test] fn equivalent_samples_not_non_finite_unknown_or_substitute_the_expected(){
++    let valid=Samples{control:[0.36,0.27,0.0,0.93],original:[0.36,0.276,0.0,0.93],candidate:[0.36,0.276,0.0,0.93]};
++    assert!(valid.valid());
++    for bad in [Samples{control:[0.0;4],..valid},Samples{original:[f32::NAN;4],..valid},
++        Samples{candidate:[0.6;4],..valid},Samples{control:[0.4;4],original:[0.4;4],candidate:[0.4;4]}]{
++        assert!(!bad.valid());
++    }
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/sampler.rs b/crates/larp-gpu/src/stable_ntc/sampler.rs
+new file mode 100644
+index 0000000..ea79904
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/sampler.rs
+@@ -0,0 +1,269 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Authoritative hardware observation of the two live BC4 SRVs. This does
++//! not establish game ownership, immutable usage, or permission to publish.
++use std::{mem::ManuallyDrop,num::NonZeroU64,sync::{Arc,atomic::{AtomicBool,AtomicU32,Ordering}}};
++use windows::{core::{IUnknown,Interface},Win32::Graphics::{Direct3D12::*,Dxgi::Common::*}};
++use crate::mips::mip_source_view::Link;
++use super::{AssetScope,Host,Owner,identity,publication_policy::Samples,
++    dispatch::{Stop,alive,bc4_output::ReadyBc4,committed,fence_value,fill,same_device,upload_buffer},
++    dispatch_proof::{ProbeFacts,Submit,armed_submit,readback_gate,retire},
++    sampler_oracle::{self,ABI,BYTES,Plan},staging_plan::Bc4};
++
++#[cfg(all(feature = "v8-private-ntc-import", feature = "v8-ntc-stable620-engineering"))]
++#[path = "tail_record.rs"]
++pub(in crate::stable_ntc) mod tail_record;
++
++const CODE:&str="68a468263c87c20b4021dfb779b2bba5cd86a671106cb1167f7af7ebda7d1cef";
++static NONCE:AtomicU32=AtomicU32::new(1);
++// Not a gameplay texture quota. At most one private in-flight owner to quarantine.
++static BUSY:AtomicBool=AtomicBool::new(false);
++struct Slot;
++impl Slot{
++    fn claim()->Result<Self,Stop>{
++        BUSY.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map(|_|Self).map_err(|_|Stop::Busy)
++    }
++}
++impl Drop for Slot{fn drop(&mut self){BUSY.store(false,Ordering::Release);}}
++pub(crate) struct ReviewedSamplerShader<'dxil>(&'dxil [u8]);
++impl<'dxil> ReviewedSamplerShader<'dxil>{
++    /// Only our audited off-line compile of paired_sampler.hlsl, different
++    /// from NVIDIA inference, compression and C1 Preview witness shaders.
++    pub(crate) fn exact(code:&'dxil [u8])->Option<Self>{
++        (code.len()==4948&&code.starts_with(b"DXBC")&&blake3::hash(code).to_hex().as_str()==CODE)
++            .then_some(Self(code))
++    }
++}
++/// Cannot be constructed by a game descriptor allocator, nor derived from an
++/// epoch, a title's record key, or a stale lifetime/ResourceState observation.
++pub(super) struct PrivateSamplerPermit(());
++
++fn same_object(a:&ID3D12Resource,b:&ID3D12Resource)->bool{
++    a.cast::<IUnknown>().ok().zip(b.cast::<IUnknown>().ok())
++        .is_some_and(|(a,b)|a.as_raw()==b.as_raw())
++}
++fn distinct(a:&ID3D12Resource,b:&ID3D12Resource)->bool{
++    a.cast::<IUnknown>().ok().zip(b.cast::<IUnknown>().ok())
++        .is_some_and(|(a,b)|a.as_raw()!=b.as_raw())
++}
++fn format_ok(r:&ID3D12Resource,w:u32,h:u32,owner:Owner)->bool{
++    let Ok(child)=r.cast() else{return false;};
++    if !same_device(&child,owner.device){return false;}
++    // SAFETY: immutable description of a same-device live texture.
++    let d=unsafe{r.GetDesc()};
++    d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&d.Width==u64::from(w)&&d.Height==h
++        &&d.DepthOrArraySize==1&&d.MipLevels==1&&d.Format==DXGI_FORMAT_BC4_UNORM
++        &&d.SampleDesc.Count==1&&d.SampleDesc.Quality==0&&d.Flags==D3D12_RESOURCE_FLAG_NONE
++}
++fn root(d:&ID3D12Device)->Result<ID3D12RootSignature,Stop>{
++    const SPACE:u32=29;
++    let ranges=[
++        D3D12_DESCRIPTOR_RANGE{RangeType:D3D12_DESCRIPTOR_RANGE_TYPE_SRV,NumDescriptors:2,
++            BaseShaderRegister:0,RegisterSpace:SPACE,OffsetInDescriptorsFromTableStart:0},
++        D3D12_DESCRIPTOR_RANGE{RangeType:D3D12_DESCRIPTOR_RANGE_TYPE_UAV,NumDescriptors:1,
++            BaseShaderRegister:0,RegisterSpace:SPACE,OffsetInDescriptorsFromTableStart:0},
++    ];
++    let table=|r:&D3D12_DESCRIPTOR_RANGE|D3D12_ROOT_PARAMETER{
++        ParameterType:D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
++        Anonymous:D3D12_ROOT_PARAMETER_0{DescriptorTable:D3D12_ROOT_DESCRIPTOR_TABLE{NumDescriptorRanges:1,pDescriptorRanges:r}}};
++    let params=[
++        D3D12_ROOT_PARAMETER{ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++            ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,Anonymous:D3D12_ROOT_PARAMETER_0{
++                Constants:D3D12_ROOT_CONSTANTS{ShaderRegister:0,RegisterSpace:SPACE,Num32BitValues:8}}},
++        table(&ranges[0]),table(&ranges[1]),
++    ];
++    let sampler=|n,filter|D3D12_STATIC_SAMPLER_DESC{
++        Filter:filter,AddressU:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,AddressV:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        AddressW:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,MaxAnisotropy:1,ComparisonFunc:D3D12_COMPARISON_FUNC_ALWAYS,
++        BorderColor:D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,MinLOD:0.0,MaxLOD:0.0,
++        ShaderRegister:n,RegisterSpace:SPACE,ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,..Default::default()
++    };
++    let modes=[sampler(0,D3D12_FILTER_MIN_MAG_MIP_POINT),sampler(1,D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT)];
++    let desc=D3D12_ROOT_SIGNATURE_DESC{NumParameters:3,pParameters:params.as_ptr(),
++        NumStaticSamplers:2,pStaticSamplers:modes.as_ptr(),Flags:D3D12_ROOT_SIGNATURE_FLAG_NONE};
++    let mut blob=None;
++    // SAFETY: valid local root tables and shader-immutable CBV layout.
++    unsafe{
++        D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&mut blob,None)?;
++        let b=blob.ok_or(Stop::Layout)?;
++        let p=b.GetBufferPointer().cast::<u8>();
++        if p.is_null() || b.GetBufferSize()==0{return Err(Stop::Layout);}
++        Ok(d.CreateRootSignature(0,std::slice::from_raw_parts(p,b.GetBufferSize()))?)
++    }
++}
++fn buffer(flags:D3D12_RESOURCE_FLAGS)->D3D12_RESOURCE_DESC{
++    D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:BYTES as u64,Height:1,
++        DepthOrArraySize:1,MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        Flags:flags,..Default::default()}
++}
++struct Work{
++    _slot:Slot,source:ID3D12Resource,chosen:ID3D12Resource,ready:Arc<ReadyBc4>,link:Arc<Link>,
++    native:super::NativeRoughness,owner:Owner,control:[f32;4],nonce:u32,
++    _out:ID3D12Resource, _dirty:ID3D12Resource,_root:ID3D12RootSignature,
++    _pso:ID3D12PipelineState,_heap:ID3D12DescriptorHeap,_allocator:ID3D12CommandAllocator,
++    list:ID3D12GraphicsCommandList,fence:ID3D12Fence,readback:ID3D12Resource,
++}
++fn record(host:&Host,work:Input<'_>,code:&ReviewedSamplerShader<'_>,nonce:u32,slot:Slot)->Result<Work,Stop>{
++    let d=&host.device;
++    let root=root(d)?;
++    // SAFETY: retained exact sources/PSO/heap and owned sampler readback, no submission.
++    unsafe{
++        let pso:ID3D12PipelineState=d.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
++            pRootSignature:ManuallyDrop::new(Some(std::mem::transmute_copy(&root))),
++            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.0.as_ptr().cast(),BytecodeLength:code.0.len()},
++            ..Default::default()})?;
++        let heap_type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++        let heap:ID3D12DescriptorHeap=d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
++            Type:heap_type,NumDescriptors:3,Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,NodeMask:0})?;
++        let s=heap.GetCPUDescriptorHandleForHeapStart().ptr;
++        let g=heap.GetGPUDescriptorHandleForHeapStart().ptr;
++        let stride=d.GetDescriptorHandleIncrementSize(heap_type) as usize;
++        let twice=stride.checked_mul(2).ok_or(Stop::Layout)?;
++        if s==0||g==0||stride==0||work.chosen_srv.ptr==0{return Err(Stop::Layout);}
++        let mid=D3D12_CPU_DESCRIPTOR_HANDLE{ptr:s.checked_add(stride).ok_or(Stop::Layout)?};
++        let tail=D3D12_CPU_DESCRIPTOR_HANDLE{ptr:s.checked_add(twice).ok_or(Stop::Layout)?};
++        let gout=D3D12_GPU_DESCRIPTOR_HANDLE{ptr:g.checked_add(twice as u64).ok_or(Stop::Layout)?};
++        let og=D3D12_GPU_DESCRIPTOR_HANDLE{ptr:g};
++        let srv=D3D12_SHADER_RESOURCE_VIEW_DESC{Format:DXGI_FORMAT_BC4_UNORM,
++            ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0{Texture2D:D3D12_TEX2D_SRV{MipLevels:1,..Default::default()}}};
++        d.CreateShaderResourceView(work.original,Some(&srv),D3D12_CPU_DESCRIPTOR_HANDLE{ptr:s});
++        // Use the canonical CPU descriptor already created for exact ReadyBc4.
++        d.CopyDescriptorsSimple(1,mid,work.chosen_srv,heap_type);
++        let out=committed(d,D3D12_HEAP_TYPE_DEFAULT,&buffer(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
++            D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let readback=committed(d,D3D12_HEAP_TYPE_READBACK,&buffer(D3D12_RESOURCE_FLAG_NONE),
++            D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let dirty=upload_buffer(d,BYTES)?;
++        fill(&dirty,BYTES,|b|{
++            for p in b.chunks_exact_mut(4){p.copy_from_slice(&0x7fc0_0000u32.to_le_bytes());}
++        })?;
++        for r in [&out,&readback,&dirty] {
++            if !same_device(&r.cast()?,work.owner.device){return Err(Stop::Layout);}
++        }
++        let uav=D3D12_UNORDERED_ACCESS_VIEW_DESC{Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
++            Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0{Buffer:D3D12_BUFFER_UAV{
++                NumElements:BYTES as u32/4,Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()}}};
++        d.CreateUnorderedAccessView(&out,None,Some(&uav),tail);
++        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,&pso)?;
++        let transition=|before,after|list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER{
++            Type:D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous:D3D12_RESOURCE_BARRIER_0{Transition:ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER{
++                pResource:ManuallyDrop::new(Some(std::mem::transmute_copy(&out))),Subresource:u32::MAX,
++                StateBefore:before,StateAfter:after})}}]);
++        list.CopyBufferRegion(&out,0,&dirty,0,BYTES as u64);
++        transition(D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        list.SetDescriptorHeaps(&[Some(heap.clone())]);
++        list.SetComputeRootSignature(&root);
++        let control=[work.native.width,work.native.height,work.plan.x,work.plan.y,nonce,ABI,0,0];
++        list.SetComputeRoot32BitConstants(0,8,control.as_ptr().cast(),0);
++        list.SetComputeRootDescriptorTable(1,og);
++        list.SetComputeRootDescriptorTable(2,gout);
++        // HLSL uses hardware SampleLevel of t0 and t1, not a byte copy/CPU guess.
++        list.Dispatch(1,1,1);
++        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
++        list.CopyBufferRegion(&readback,0,&out,0,BYTES as u64);
++        list.Close()?;
++        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE)?;
++        if !same_device(&fence.cast()?,work.owner.device)||fence_value(&fence)!=0
++            ||work.ready.was_output_fence(&fence){return Err(Stop::Layout);}
++        Ok(Work{_slot:slot,source:work.original.clone(),chosen:work.chosen.clone(),
++            ready:work.ready.clone(),link:work.link.clone(),native:work.native,owner:work.owner,
++            control:work.plan.control,nonce,_out:out,_dirty:dirty,_root:root,_pso:pso,_heap:heap,
++            _allocator:allocator,list,fence,readback})
++    }
++}
++struct Input<'a>{
++    original:&'a ID3D12Resource,chosen:&'a ID3D12Resource,chosen_srv:D3D12_CPU_DESCRIPTOR_HANDLE,
++    ready:&'a Arc<ReadyBc4>,link:&'a Arc<Link>,native:super::NativeRoughness,owner:Owner,plan:Plan,
++}
++pub(crate) struct PendingSampler<'a>{host:&'a Host,work:Option<Box<Work>>}
++impl Drop for PendingSampler<'_>{
++    fn drop(&mut self){
++        if let Some(q)=self.work.take()&&!retire(Submit::Signalled,alive(self.host),fence_value(&q.fence)){
++            // Keep the live read views, checked references and queue objects on any uncertain exit.
++            std::mem::forget(q);
++        }
++    }
++}
++impl Host {
++    /// Record a same-host pair, never a texture publication or engine entrypoint.
++    ///
++    /// # Safety
++    /// Original is the exact live BC4 referenced by this Link and the held
++    /// independent original bytes. It is already in a compatible shader read
++    /// state, immutable while in flight; for the off-title caller it is its own
++    /// resource after the verified original upload/linear decode/BC4 stages.
++    /// No general title caller gets to assume this from compatible fields.
++    pub(crate) unsafe fn submit_paired_sampler(
++        &self,generation:NonZeroU64,link:&Arc<Link>,original:&ID3D12Resource,
++        ready:&Arc<ReadyBc4>,shader:&ReviewedSamplerShader<'_>,
++    )->Result<PendingSampler<'_>,Stop>{
++        let owner=identity(self,generation)?;
++        let native=link.stable_roughness_input().ok_or(Stop::ReadbackMismatch)?;
++        if native.mips!=1||!alive(self)||!ready.independent.matches(native.source,0,[native.width,native.height]){
++            return Err(Stop::Layout);
++        }
++        let permit = PrivateSamplerPermit(());
++        let (chosen,chosen_srv)=ready.sampler_slot(self,generation,link,&permit).ok_or(Stop::ReadbackMismatch)?;
++        if !distinct(original,chosen)||!format_ok(original,native.width,native.height,owner)
++            ||!format_ok(chosen,native.width,native.height,owner){return Err(Stop::Layout);}
++        let reference=Bc4::new(native.width,native.height,ready.independent.encoded()).ok_or(Stop::Layout)?;
++        let plan=sampler_oracle::plan(native.width,native.height,|x,y|reference.texel(x,y))
++            .ok_or(Stop::ReadbackMismatch)?;
++        let nonce=NONCE.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
++            .map_err(|_|Stop::Layout)?;
++        let only=Box::new(record(self,Input{original,chosen,chosen_srv,ready,link,native,owner,plan},shader,nonce,Slot::claim()?)?);
++        if !valid(self,&only,generation){return Err(Stop::ReadbackMismatch);}
++        let work=armed_submit(only,|q|self.run_own_over_picture(&q.list,&q.fence,1))
++            .map_err(|_|Stop::ExecuteUncertain)?;
++        Ok(PendingSampler{host:self,work:Some(work)})
++    }
++}
++fn valid(host:&Host,q:&Work,generation:NonZeroU64)->bool{
++    identity(host,generation).ok()==Some(q.owner)&&alive(host)&&q.link.stable_roughness_input()==Some(q.native)
++        && q.ready.matches_private_sample_resource(host,generation,&q.link,&q.chosen)
++}
++struct ReadMap<'a>(&'a ID3D12Resource);
++impl Drop for ReadMap<'_>{
++    fn drop(&mut self){unsafe{self.0.Unmap(0,Some(&D3D12_RANGE{Begin:0,End:0}));}}
++}
++pub(crate) struct SampledPair{
++    owner:Owner,native:super::NativeRoughness,link:Arc<Link>,original:ID3D12Resource,
++    ready:Arc<ReadyBc4>,fence:ID3D12Fence,
++    pub(crate) samples:Samples,pub(crate) readback_hash:[u8;32],
++}
++impl SampledPair{
++    pub(crate) fn can_join_title(&self,host:&Host,generation:NonZeroU64,link:&Arc<Link>,
++        original:&ID3D12Resource,ready:&Arc<ReadyBc4>)->bool{
++        self.ready.scope==AssetScope::TitleQualified&&self.ready.strict_bc4_quality&&self.samples.valid()
++            &&Arc::ptr_eq(link,&self.link)&&Arc::ptr_eq(ready,&self.ready)&&same_object(original,&self.original)
++            &&alive(host)&&identity(host,generation).ok()==Some(self.owner)
++            &&link.stable_roughness_input()==Some(self.native)&&fence_value(&self.fence)==1
++            &&ready.title_quality_current(host,generation,link)
++    }
++    pub(super) fn fence(&self)->&ID3D12Fence{&self.fence}
++}
++impl PendingSampler<'_>{
++    pub(crate) fn evidence(&self,generation:NonZeroU64)->Result<SampledPair,Stop>{
++        let w=self.work.as_ref().ok_or(Stop::ExecuteUncertain)?;
++        let check=||readback_gate(Submit::Signalled,1,ProbeFacts{
++            same_generation:identity(self.host,generation).ok()==Some(w.owner),
++            same_material:valid(self.host,w,generation),alive:alive(self.host)},fence_value(&w.fence))
++            .map_err(Stop::Wait);
++        check()?;
++        let mut data=std::ptr::null_mut();
++        // SAFETY: exact completed private fence and fixed own readback length.
++        unsafe{w.readback.Map(0,Some(&D3D12_RANGE{Begin:0,End:BYTES}),Some(&mut data))?;}
++        let m=ReadMap(&w.readback);
++        if data.is_null(){return Err(Stop::ReadbackMismatch);}
++        // SAFETY: live map for complete bounded allocation.
++        let bytes=unsafe{std::slice::from_raw_parts(data.cast::<u8>(),BYTES)};
++        let rows=sampler_oracle::read_tagged(bytes,w.nonce,w.control).ok_or(Stop::ReadbackMismatch)?;
++        let readback_hash=*blake3::hash(bytes).as_bytes();
++        drop(m);
++        check()?;
++        Ok(SampledPair{owner:w.owner,native:w.native,link:w.link.clone(),original:w.source.clone(),
++            ready:w.ready.clone(),fence:w.fence.clone(),samples:rows,readback_hash})
++    }
++}

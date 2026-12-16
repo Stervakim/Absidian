@@ -1,0 +1,893 @@
+diff --git a/crates/larp-gpu/src/stable_ntc/sampler_oracle.rs b/crates/larp-gpu/src/stable_ntc/sampler_oracle.rs
+new file mode 100644
+index 0000000..5cf9a6c
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/sampler_oracle.rs
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::publication_policy::Samples;
++pub(super) const ABI:u32=0x41534332;
++pub(super) const BYTES:usize=64;
++pub(super) const MIX:u32=0x6d8fa1bb;
++pub(super) struct Plan {pub(super) x:u32,pub(super) y:u32,pub(super) control:[f32;4]}
++#[derive(Clone,Copy)]
++pub(super) enum Address { Clamp, #[cfg(test)] Wrap }
++fn address(v:i32,len:u32,m:Address)->Option<u32>{
++    if len==0 || len>8192{return None;}
++    Some(match m{Address::Clamp=>v.clamp(0,len as i32-1) as u32,
++        #[cfg(test)] Address::Wrap=>v.rem_euclid(len as i32) as u32})
++}
++/// x and y in quarter texel-centre units. This interpolates from authored
++/// independent BC4-decoded texels; never uses a GPU output as input.
++fn linear<F:Fn(u32,u32)->Option<f32>>(w:u32,h:u32,x:i32,y:i32,mode:Address,texels:&F)->Option<f32>{
++    let i=x.div_euclid(4);let j=y.div_euclid(4);
++    let dx=x.rem_euclid(4) as f32*0.25;let dy=y.rem_euclid(4) as f32*0.25;
++    let r=|a,b|texels(address(a,w,mode)?,address(b,h,mode)?);
++    let points=[r(i,j)?,r(i+1,j)?,r(i,j+1)?,r(i+1,j+1)?];
++    if !points.iter().all(|v|(0.0..=1.0).contains(v)){return None;}
++    Some((1.0-dy)*((1.0-dx)*points[0]+dx*points[1])+dy*((1.0-dx)*points[2]+dx*points[3]))
++}
++pub(super) fn plan(w:u32,h:u32,texels:impl Fn(u32,u32)->Option<f32>)->Option<Plan>{
++    // Exact texel centres and fractions in this single-mip engineering subset.
++    // No blanket texture count limit; other shapes fall back until qualified.
++    if !(8..=8192).contains(&w)||!(4..=8192).contains(&h)||!w.is_power_of_two()||!h.is_power_of_two(){
++        return None;
++    }
++    for y in 0..h{
++        for b in (4..w).step_by(4){
++            let x=b-1;
++            let (a,c)=(texels(x,y)?,texels(b,y)?);
++            if !(0.0..=1.0).contains(&a)||!(0.0..=1.0).contains(&c){return None;}
++            if (a-c).abs()<16.0/255.0{continue;}
++            let fy=(y*4) as i32;
++            return Some(Plan{x,y,control:[a,c,
++                linear(w,h,(x*4+1) as i32,fy,Address::Clamp,&texels)?,
++                linear(w,h,-2,fy,Address::Clamp,&texels)?]});
++        }
++    }
++    None
++}
++pub(super) fn witness_tag(o:u32,c:u32,case:u32,nonce:u32)->u32{
++    o^c.rotate_left(13)^case^nonce^MIX
++}
++pub(super) fn read_tagged(buf:&[u8],nonce:u32,control:[f32;4])->Option<Samples>{
++    if nonce==0||buf.len()!=BYTES{return None;}
++    let mut orig=[0.0;4];let mut new=[0.0;4];
++    for (i,p) in buf.chunks_exact(16).enumerate(){
++        let u=|n:usize|u32::from_le_bytes(p[n..n+4].try_into().unwrap());
++        let (o,c,case,tag)=(u(0),u(4),u(8),u(12));
++        if case!=i as u32 || tag!=witness_tag(o,c,case,nonce){return None;}
++        (orig[i],new[i])=(f32::from_bits(o),f32::from_bits(c));
++    }
++    if !orig.into_iter().chain(new).all(|v|(0.0..=1.0).contains(&v)){return None;}
++    Some(Samples{control,original:orig,candidate:new})
++}
++#[cfg(test)]
++fn verify(buf:&[u8],nonce:u32,control:[f32;4])->Option<Samples>{
++    let out=read_tagged(buf,nonce,control)?;
++    out.valid().then_some(out)
++}
++#[cfg(test)]
++#[path="sampler_oracle_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/stable_ntc/sampler_oracle_tests.rs b/crates/larp-gpu/src/stable_ntc/sampler_oracle_tests.rs
+new file mode 100644
+index 0000000..7895d6a
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/sampler_oracle_tests.rs
+@@ -0,0 +1,41 @@
++use super::*;
++fn reference(x:u32,y:u32)->Option<f32>{
++    if x>=8||y>=8{return None;}
++    Some([[32.,224.],[96.,160.]][(y/4) as usize][(x/4) as usize]/255.)
++}
++#[test]
++fn twelve_independent_vectors_cover_block_edges_linear_clamp_and_wrap(){
++    let cases=[(12,8,false,32),(16,8,false,224),(13,8,false,80),(14,8,false,128),
++        (15,8,false,176),(12,14,false,64),(13,13,false,88),(14,14,false,128),
++        (-2,8,false,32),(-2,8,true,128),(30,8,false,224),(30,8,true,128)];
++    for (x,y,wrap,expected) in cases{
++        let mode=if wrap{Address::Wrap}else{Address::Clamp};
++        let r=linear(8,8,x,y,mode,&reference).unwrap();
++        assert!((r-expected as f32/255.0).abs()<0.00001);
++    }
++    let p=plan(8,8,&reference).unwrap();
++    assert_eq!(p.x,3); assert_eq!(p.y,0); assert_eq!(p.control[0],32.0/255.0); assert_eq!(p.control[1],224.0/255.0);
++    assert!(plan(8,8,|_,_|Some(0.5)).is_none());
++}
++#[test]
++fn fresh_arm_witness_rejects_stale_incomplete_tags_and_non_finite(){
++    const C:u32=0x9fe80004 ^ ABI;
++    let c:[f32;4]=[0.1,0.8,0.325,0.1];
++    let mut slots=[[0u8;16];4];
++    for (i,s) in slots.iter_mut().enumerate(){
++        let o=c[i].to_bits(); let v=o;
++        let tag=witness_tag(o,v,i as u32,C);
++        for (off,n) in [o,v,i as u32,tag].into_iter().enumerate(){
++            s[off*4..off*4+4].copy_from_slice(&n.to_le_bytes());
++        }
++    }
++    let packed=slots.concat();
++    assert!(verify(&packed,C,c).is_some());
++    assert!(verify(&packed,C^1,c).is_none());
++    assert!(verify(&packed[..63],C,c).is_none());
++    assert!(verify(&[0x7f;64],C,c).is_none());
++    let mut f=packed.clone();let bad=f32::NAN.to_bits();
++    f[..4].copy_from_slice(&bad.to_le_bytes());
++    f[12..16].copy_from_slice(&witness_tag(bad,c[0].to_bits(),0,C).to_le_bytes());
++    assert!(verify(&f,C,c).is_none());
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/staging_plan.rs b/crates/larp-gpu/src/stable_ntc/staging_plan.rs
+new file mode 100644
+index 0000000..c54df70
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/staging_plan.rs
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Independently bounded CPU snapshots: vendor metadata in, owned active bytes out.
++pub(super) const LATENT_LIMIT: usize = 64 << 20;
++pub(super) const WEIGHT_LIMIT: usize = 4 << 20;
++#[derive(Default)]
++pub(super) struct UploadPlan {
++    extent: Option<[u32;4]>,
++    weights: Vec<u8>,
++    planes: Vec<Vec<u8>>,
++    active: usize,
++}
++pub(super) struct FrozenUpload {
++    pub(super) extent: [u32;4], // width, height, array layers, mips
++    pub(super) weights: Vec<u8>,
++    pub(super) planes: Vec<Vec<u8>>, // tightly packed BGRA4 in D3D12 subresource order
++}
++impl UploadPlan {
++    pub(super) fn begin(&mut self,w:u32,h:u32,arrays:u32,mips:u32) -> bool {
++        if self.extent.is_some() || !(1..=16384).contains(&w)
++            || !(1..=16384).contains(&h) || !(1..=2048).contains(&arrays)
++            || !(1..=32-w.max(h).leading_zeros()).contains(&mips) { return false; }
++        let count=(arrays*mips) as usize;
++        if count>4096 || self.planes.try_reserve_exact(count).is_err() { return false; }
++        self.extent=Some([w,h,arrays,mips]);
++        true
++    }
++    pub(super) fn weights(&mut self,bytes:&[u8]) -> bool {
++        if self.extent.is_none() || !self.weights.is_empty() || bytes.len()<4
++            || bytes.len()>WEIGHT_LIMIT || bytes.len()%4!=0
++            || self.weights.try_reserve_exact(bytes.len()).is_err() { return false; }
++        self.weights.extend_from_slice(bytes);
++        true
++    }
++    pub(super) fn plane(&mut self,i:u32,w:u32,h:u32,row:u32,bytes:&[u8]) -> bool {
++        let Some([base_w,base_h,arrays,mips])=self.extent else { return false; };
++        let mip=i%mips;
++        if i>=arrays*mips || i as usize!=self.planes.len() || self.weights.is_empty()
++            || (w,h)!=((base_w>>mip).max(1),(base_h>>mip).max(1)) { return false; }
++        let used=w as usize*2;
++        let row=row as usize;
++        let Some(end)=(h as usize-1).checked_mul(row).and_then(|n|n.checked_add(used)) else { return false; };
++        let bytes_to_keep=used*h as usize;
++        if row<used || bytes.len()<end || bytes.len()>LATENT_LIMIT || bytes_to_keep>LATENT_LIMIT-self.active { return false; }
++        let mut data=Vec::new();
++        if data.try_reserve_exact(bytes_to_keep).is_err() { return false; }
++        for y in 0..h as usize { data.extend_from_slice(&bytes[y*row..y*row+used]); }
++        self.planes.push(data);
++        self.active+=bytes_to_keep;
++        true
++    }
++    pub(super) fn finish(self) -> Option<FrozenUpload> {
++        let e=self.extent?;
++        (self.planes.len()==(e[2]*e[3]) as usize && !self.weights.is_empty())
++            .then_some(FrozenUpload{extent:e,weights:self.weights,planes:self.planes})
++    }
++}
++
++/// CPU control from original BC4_UNORM blocks, not from an NTC decode.
++pub(super) struct Bc4<'a> {
++    w:u32, h:u32, pitch:usize, data:&'a [u8],
++}
++impl<'a> Bc4<'a> {
++    pub(super) fn new(w:u32,h:u32,data:&'a [u8]) -> Option<Self> {
++        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) { return None; }
++        let pitch=w.div_ceil(4) as usize*8;
++        (data.len()==pitch*h.div_ceil(4) as usize).then_some(Self{w,h,pitch,data})
++    }
++    pub(super) fn texel(&self,x:u32,y:u32) -> Option<f32> {
++        if x>=self.w || y>=self.h { return None; }
++        let off=y as usize/4*self.pitch+x as usize/4*8;
++        let block=u64::from_le_bytes(self.data.get(off..off+8)?.try_into().ok()?);
++        let a=(block&255) as u32;
++        let b=((block>>8)&255) as u32;
++        let q=((block>>(16+3*((y%4)*4+x%4)))&7) as u32;
++        Some(match q {
++            0=>a as f32/255.0,1=>b as f32/255.0,
++            6 if a<=b=>0.0,7 if a<=b=>1.0,
++            q=>{
++                let d=if a>b{7}else{5};
++                let i=q-1;
++                ((d-i)*a+i*b) as f32/(d as f32*255.0)
++            }
++        })
++    }
++    pub(super) fn agrees(&self,x:u32,y:u32,value:f32,tolerance:f32) -> bool {
++        (0.0..=1.0).contains(&value)
++            && self.texel(x,y).is_some_and(|expected| (expected-value).abs()<=tolerance)
++    }
++    #[cfg(test)]
++    pub(super) fn row_agrees(&self,y:u32,row:&[f32],tolerance:f32)->bool {
++        row.len()==self.w as usize && row.iter().enumerate()
++            .all(|(x,&value)|self.agrees(x as u32,y,value,tolerance))
++    }
++}
++#[cfg(test)]
++#[path="staging_plan_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/stable_ntc/staging_plan_tests.rs b/crates/larp-gpu/src/stable_ntc/staging_plan_tests.rs
+new file mode 100644
+index 0000000..1bbe862
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/staging_plan_tests.rs
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::*;
++
++#[test]
++fn owns_only_active_bgra4_rows_and_explicit_generic_weights() {
++    let weights=[0x11u8;16];
++    let mut source=[0x99u8;32];
++    source[..8].copy_from_slice(&[1,2,3,4,5,6,7,8]);
++    source[16..24].copy_from_slice(&[9,10,11,12,13,14,15,16]);
++    let mut p=UploadPlan::default();
++    assert!(p.begin(4,2,1,1));
++    assert!(p.weights(&weights));
++    assert!(p.plane(0,4,2,16,&source));
++    source[0]=0;
++    assert_eq!(source[0],0);
++    let frozen=p.finish().unwrap();
++    assert_eq!(frozen.weights,&weights);
++    assert_eq!(frozen.planes[0],(1u8..=16).collect::<Vec<_>>());
++    assert_eq!(frozen.extent,[4,2,1,1]);
++}
++
++#[test]
++fn duplicate_missing_wrong_mip_and_oversized_placements_are_denied() {
++    let bytes=[7u8;32];
++    let mut p=UploadPlan::default();
++    assert!(!p.begin(0,2,1,1));
++    assert!(p.begin(4,2,1,2));
++    assert!(!p.begin(4,2,1,2));
++    assert!(!p.weights(&[1;7]));
++    assert!(p.weights(&[1;16]));
++    assert!(!p.weights(&[1;16]));
++    assert!(!p.plane(1,2,1,4,&bytes)); // no missing/out-of-order subresource
++    assert!(!p.plane(0,4,2,7,&bytes));
++    assert!(!p.plane(0,4,2,16,&bytes[..23]));
++    assert!(p.plane(0,4,2,16,&bytes));
++    assert!(!p.plane(0,4,2,16,&bytes));
++    assert!(!p.plane(1,4,2,16,&bytes));
++    assert!(p.finish().is_none());
++}
++
++#[test]
++fn independent_bc4_reference_rejects_candidate_generated_or_unwritten_replacement_values() {
++    let control=[64u8,64,0,0,0,0,0,0];
++    let ref_bc4=Bc4::new(4,4,&control).unwrap();
++    assert_eq!(ref_bc4.texel(3,3),Some(64.0/255.0));
++    assert!(ref_bc4.row_agrees(0,&vec![64.0/255.0;4],1.0/255.0));
++    assert!(!ref_bc4.row_agrees(0,&[0.9;4],1.0/255.0));
++    assert!(!ref_bc4.row_agrees(0,&[f32::NAN;4],1.0/255.0));
++    assert!(!ref_bc4.row_agrees(4,&[64.0/255.0;4],1.0/255.0));
++    assert!(Bc4::new(5,4,&control).is_none());
++}
++
++#[test]
++fn bc4_explicit_modes_ceil_dimensions_and_index_bits_do_not_interpolate_wrong_palette() {
++    let mut block=[9u8,100,0,0,0,0,0,0];
++    block[2]=6 | (7<<3);
++    let b=Bc4::new(3,2,&block).unwrap();
++    assert_eq!(b.texel(0,0),Some(0.0));
++    assert_eq!(b.texel(1,0),Some(1.0));
++    assert_eq!(b.texel(3,0),None);
++    let mut block2=[200u8,60,0,0,0,0,0,0];
++    block2[2]=2 | (7<<3);
++    let b2=Bc4::new(4,1,&block2).unwrap();
++    assert_eq!(b2.texel(0,0),Some(180.0/255.0));
++    assert_eq!(b2.texel(1,0),Some(80.0/255.0));
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/start_policy.rs b/crates/larp-gpu/src/stable_ntc/start_policy.rs
+new file mode 100644
+index 0000000..f3a2e60
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/start_policy.rs
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Advisory profile and honest phase reporting, never an authorization token.
++use std::ffi::{OsStr,OsString};
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(super) struct Profile {
++    pub(super) requested: bool,
++    pub(super) matches: bool,
++}
++impl Profile {
++    pub(super) fn read(series_x:bool,requested:bool,lookup:impl Fn(&str)->Option<OsString>) -> Self {
++        let exact=|k,v| lookup(k).as_deref()==Some(OsStr::new(v));
++        let absent=|k| lookup(k).is_none_or(|v|v.is_empty());
++        Self {requested,matches:series_x
++            && exact("LARP_RESOLUTION","3840x2160")
++            && exact("LARP_UPSCALER","dlss")
++            && exact("LARP_UPSCALER_SCALE","balanced")
++            && exact("LARP_FRAME_GENERATOR","dlss")
++            && exact("LARP_FRAME_GENERATION","2x")
++            && absent("LARP_MFG_UNLOCKER") && absent("LARP_XESS_FG")
++            && (absent("LARP_DLSS_INT8") || exact("LARP_DLSS_INT8","off"))
++            && (absent("LARP_WARP") || exact("LARP_WARP","0"))}
++    }
++    pub(super) fn require_target(self)->Result<(),Block> {
++        if !self.requested { return Err(Block::NotRequested); }
++        if !self.matches { return Err(Block::ProfileMismatch); }
++        Ok(())
++    }
++}
++
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub enum Block {
++    NotRequested, ProfileMismatch, AwaitingRuntimeAsset, AwaitingReadback,
++    AwaitingPublicationAndSample, ProofStale,
++}
++impl Block {
++    pub fn code(self)->&'static str {
++        match self {
++            Self::NotRequested=>"ntc-not-requested",
++            Self::ProfileMismatch=>"private-profile-mismatch",
++            Self::AwaitingRuntimeAsset=>"awaiting-live-sdk-and-qualified-asset",
++            Self::AwaitingReadback=>"awaiting-same-device-readback",
++            Self::AwaitingPublicationAndSample=>"awaiting-native-bc4-publication-and-sample",
++            Self::ProofStale=>"original-or-device-proof-stale",
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Progress { Cold, CpuPrepared, ReadbackOnly, Stale }
++impl Progress {
++    fn code(self)->&'static str {
++        match self {
++            Self::Cold=>"not-attached",
++            Self::CpuPrepared=>"owned-cpu-staging-prepared",
++            Self::ReadbackOnly=>"verified-native-readback-only",
++            Self::Stale=>"proof-stale",
++        }
++    }
++}
++/// Output only, never read back into startup. Sources/paths and tokens are not printed.
++pub struct Status { profile:Profile, progress:Progress }
++impl Status {
++    pub(super) fn cold(profile:Profile)->Self { Self{profile,progress:Progress::Cold} }
++    pub(super) fn after_native(profile:Profile,progress:Progress)->Self { Self{profile,progress} }
++    pub fn block(&self)->Block {
++        if let Err(why)=self.profile.require_target() { return why; }
++        match self.progress {
++            Progress::Cold=>Block::AwaitingRuntimeAsset,
++            Progress::CpuPrepared=>Block::AwaitingReadback,
++            Progress::ReadbackOnly=>Block::AwaitingPublicationAndSample,
++            Progress::Stale=>Block::ProofStale,
++        }
++    }
++    /// In this source build there is no native title descriptor/sample admission.
++    pub fn require_game(&self)->Result<(),Block> { Err(self.block()) }
++    pub fn json(&self)->String {
++        format!(concat!(
++            "{{\"schema\":\"abcent-private-ntc-startup-v1\",\"requested\":{},",
++            "\"profile_match\":{},\"target\":\"series-x-3840x2160-dlss-balanced-fg2x\",",
++            "\"stage\":\"{}\",\"effective_ntc\":false,\"effective_cache_v2\":false,",
++            "\"play_allowed\":false,\"block\":\"{}\"}}"),
++            self.profile.requested,self.profile.matches,self.progress.code(),self.block().code())
++    }
++}
++// Exact borrowed identity, not an equal digest from another original allocation.
++pub(super) fn same_link<T>(a:&T,b:&T) -> bool { std::ptr::eq(a,b) }
++
++#[cfg(test)]
++#[path="start_policy_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/stable_ntc/start_policy_tests.rs b/crates/larp-gpu/src/stable_ntc/start_policy_tests.rs
+new file mode 100644
+index 0000000..cbb95eb
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/start_policy_tests.rs
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::*;
++
++fn settings(key:&str) -> Option<OsString> {
++    let v=match key {
++        "LARP_RESOLUTION"=>"3840x2160", "LARP_UPSCALER"=>"dlss",
++        "LARP_UPSCALER_SCALE"=>"balanced", "LARP_FRAME_GENERATOR"=>"dlss",
++        "LARP_FRAME_GENERATION"=>"2x", "ABCENT_NTC_READY"=>"1",
++        "ABCENT_PROFILE_VERIFIED"=>"1",
++        _=>return None,
++    };
++    Some(v.into())
++}
++
++#[test]
++fn apparent_complete_profile_is_only_an_advisory_request_not_runtime_authority() {
++    let target=Profile::read(true,true,settings);
++    assert!(target.requested && target.matches);
++    let status=Status::cold(target);
++    assert_eq!(status.block(),Block::AwaitingRuntimeAsset);
++    for code in ["\"requested\":true","\"profile_match\":true","\"effective_ntc\":false","\"play_allowed\":false",
++                 "\"effective_cache_v2\":false"] {
++        assert!(status.json().contains(code));
++    }
++    assert!(status.require_game().is_err());
++}
++
++#[test]
++fn mismatched_profile_or_interposer_is_rejected_without_device_work() {
++    for name in ["LARP_RESOLUTION","LARP_UPSCALER","LARP_UPSCALER_SCALE","LARP_FRAME_GENERATOR",
++                 "LARP_FRAME_GENERATION","LARP_MFG_UNLOCKER","LARP_XESS_FG","LARP_DLSS_INT8","LARP_WARP"] {
++        let p=Profile::read(true,true,|k| if k==name {Some("invalid".into())} else {settings(k)});
++        assert_eq!(p.require_target(),Err(Block::ProfileMismatch),"{name}");
++        assert!(Status::cold(p).require_game().is_err(),"{name}");
++    }
++    assert_eq!(Profile::read(false,true,settings).require_target(),Err(Block::ProfileMismatch));
++    assert_eq!(Profile::read(true,false,settings).require_target(),Err(Block::NotRequested));
++}
++
++#[test]
++fn even_positive_native_description_or_verified_readback_cannot_publish_or_unlock_play() {
++    let p=Profile::read(true,true,settings);
++    for (proof,block) in [(Progress::CpuPrepared,Block::AwaitingReadback),
++        (Progress::ReadbackOnly,Block::AwaitingPublicationAndSample),(Progress::Stale,Block::ProofStale)] {
++        let s=Status::after_native(p,proof);
++        assert_eq!(s.block(),block);
++        assert_eq!(s.require_game(),Err(block));
++        assert!(s.json().contains("\"effective_ntc\":false"));
++    }
++}
++
++#[test]
++fn an_equal_value_from_another_native_link_cannot_borrow_its_readback() {
++    let a=Box::new([7u8;32]);
++    let b=Box::new([7u8;32]);
++    assert_eq!(a,b);
++    assert!(same_link(a.as_ref(),a.as_ref()));
++    assert!(!same_link(a.as_ref(),b.as_ref()));
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/startup.rs b/crates/larp-gpu/src/stable_ntc/startup.rs
+new file mode 100644
+index 0000000..65c58ea
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/startup.rs
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Real in-process producer entry for a future reviewed startup owner.
++//! Neither observation, an env flag, nor a report authorizes title execution.
++use std::num::NonZeroU64;
++use crate::mips::mip_source_view::{Bc4Control,Link};
++use super::{
++    AssetScope,Host,Hold,PreparedDp4a,ReviewedInput,ReviewedRuntime,
++    dispatch::{LinearEvidence,Pending,Stop},
++    start_policy::{Block,Profile,Progress,Status,same_link},
++};
++
++fn intent(series_x:bool)->Profile {
++    Profile::read(series_x,crate::mips::private_ntc_early_request(),|key|std::env::var_os(key))
++}
++
++/// User-visible read-only cold query. No app data, runtime, device or title is opened.
++pub fn private_ntc_startup_status(series_x:bool)->Status {
++    Status::cold(intent(series_x))
++}
++
++#[derive(Debug)]
++pub(crate) enum StartupHold { Advisory(Block), Material, Native(Hold), Dispatch(Stop) }
++
++/// At most one observation can consume the independent original BC4 control.
++pub(crate) struct StartupCandidate<'link> {
++    pass: PreparedDp4a<'link>,
++    control: Option<Bc4Control>,
++}
++
++impl Host {
++    /// Use the *live* runtime lease and separately qualified immutable material.
++    /// No read from a disk status, settings report, fake bridge or startup flag grants either.
++    /// Call outside resource registry locks. Existing launcher does not issue these proofs.
++    pub(crate) fn prepare_stable_ntc_startup<'link>(
++        &self,series_x:bool,generation:NonZeroU64,sdk:&ReviewedRuntime<'_>,
++        link:&'link Link,input:&ReviewedInput<'_>,control:Bc4Control,mip:u32,
++    )->Result<StartupCandidate<'link>,StartupHold> {
++        intent(series_x).require_target().map_err(StartupHold::Advisory)?;
++        let original=link.stable_roughness_input().ok_or(StartupHold::Material)?;
++        if input.scope!=AssetScope::TitleQualified || mip>=original.mips || original.source!=input.native_source
++            || !control.matches(original.source,mip,[(original.width>>mip).max(1),(original.height>>mip).max(1)]) {
++            return Err(StartupHold::Material);
++        }
++        let pass=self.prepare_stable_ntc_roughness(generation,sdk,link,input,mip)
++            .map_err(StartupHold::Native)?;
++        Ok(StartupCandidate{pass,control:Some(control)})
++    }
++}
++impl<'link> StartupCandidate<'link> {
++    /// Only a future trusted private proof owner may call this, never Run or a UI status.
++    pub(crate) fn private_probe<'a>(
++        &'a mut self,host:&'a Host,series_x:bool,generation:NonZeroU64,
++    )->Result<Pending<'a,'link>,StartupHold> {
++        intent(series_x).require_target().map_err(StartupHold::Advisory)?;
++        self.pass.describe_for(host,generation).map_err(StartupHold::Native)?;
++        let control=self.control.take().ok_or(StartupHold::Material)?;
++        host.submit_stable_roughness_probe(generation,&self.pass,control).map_err(StartupHold::Dispatch)
++    }
++
++    /// The only positive runtime proof this source stage can report is readback.
++    /// A sealed readback is not a BC4 publication, actual sampling, or permission to play.
++    pub(crate) fn status(&self,host:&Host,series_x:bool,generation:NonZeroU64,
++                         readback:Option<&LinearEvidence<'link>>)->Status {
++        let profile=intent(series_x);
++        let same_live=self.pass.describe_for(host,generation).is_ok();
++        let progress=match readback {
++            _ if !same_live=>Progress::Stale,
++            Some(e) if same_link(e.link,self.pass.source) && e.owner==self.pass.owner
++                && e.source_identity==self.pass.original.source
++                && e.ntex_identity==self.pass.ntex_hash && e.mip==self.pass.mip
++                && e.scope==AssetScope::TitleQualified => Progress::ReadbackOnly,
++            Some(_)=>Progress::Stale,
++            None=>Progress::CpuPrepared,
++        };
++        Status::after_native(profile,progress)
++    }
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/tail_record.rs b/crates/larp-gpu/src/stable_ntc/tail_record.rs
+new file mode 100644
+index 0000000..9a3c658
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/tail_record.rs
+@@ -0,0 +1,348 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! One paired mip-0 point witness on the isolated same-device engineering path.
++//! The sole visible heap and its handles never enter draw::State, title Kept,
++//! ordinary shader caches or material admission.
++use super::*;
++use crate::{
++    descriptor::host::{create_visible_descriptor_heap, ntc_private_tail::{TailLayout, TailLease}},
++    pipeline::host::exact_tail_root,
++};
++use larp_shader::emit::{
++    private_ntc_import::{build_probe, ImportProbe, USER_DWORDS}, view_heap_limit,
++};
++
++const TARGET: u64 = 1;
++const PIXEL_BYTES: usize = 4;
++const MARKS: [u32; 2] = [0x7fc0_a5a5, 0x7fc0_5a5a];
++const ROOT_SRV_PARAM: u32 = 2;
++
++/// Immutable wrapper for the exact compiled, authored private probe. No API
++/// accepts caller-provided DXIL, or learns the reviewed pin from dispatch.
++pub(in crate::stable_ntc) struct ReviewedTailShader(ImportProbe);
++impl ReviewedTailShader {
++    fn authored() -> Result<ImportProbe, Stop> {
++        let p = build_probe(true).map_err(|_| Stop::Layout)?;
++        if !p.imported() || !p.dxil().starts_with(b"DXBC") {
++            return Err(Stop::Layout);
++        }
++        Ok(p)
++    }
++
++    /// CPU-only description; never creates a native PSO or submits a list.
++    pub(in crate::stable_ntc) fn describe_digest() -> Result<[u8; 32], Stop> {
++        let p = Self::authored()?;
++        Ok(*blake3::hash(p.dxil()).as_bytes())
++    }
++
++    pub(in crate::stable_ntc) fn after_compiled_pin(pin: [u8; 32]) -> Result<Self, Stop> {
++        let p = Self::authored()?;
++        if pin == [0; 32] || blake3::hash(p.dxil()).as_bytes() != &pin {
++            return Err(Stop::Layout);
++        }
++        Ok(Self(p))
++    }
++}
++
++struct SampleOutput {
++    output: ID3D12Resource,
++    readback: ID3D12Resource,
++    marker: ID3D12Resource,
++}
++
++struct TailRecord {
++    _slot: Slot, // same quarantinable one-in-flight engineering owner
++    owner: Owner,
++    layout: TailLayout,
++    link: Arc<Link>,
++    native: crate::stable_ntc::NativeRoughness,
++    ready: Arc<ReadyBc4>,
++    original: ID3D12Resource,
++    chosen: ID3D12Resource,
++    _heap: ID3D12DescriptorHeap,
++    _root: ID3D12RootSignature,
++    _pso: ID3D12PipelineState,
++    _allocator: ID3D12CommandAllocator,
++    pair: [SampleOutput; 2],
++    list: ID3D12GraphicsCommandList,
++    fence: ID3D12Fence,
++    reference: f32,
++}
++
++pub(in crate::stable_ntc) struct PendingTail<'host> {
++    host: &'host Host,
++    generation: NonZeroU64,
++    running: Option<Box<TailRecord>>,
++}
++impl Drop for PendingTail<'_> {
++    fn drop(&mut self) {
++        if let Some(record) = self.running.take()
++            && (!is_current(self.host, self.generation, &record)
++                || !retire(Submit::Signalled, alive(self.host), fence_value(&record.fence)))
++        {
++            // An unretired command can still sample the slot even when a
++            // signal, generation or device check failed. Never recycle it.
++            std::mem::forget(record);
++        }
++    }
++}
++
++fn is_current(host: &Host, generation: NonZeroU64, r: &TailRecord) -> bool {
++    host.is_private_off_title && identity(host, generation).ok() == Some(r.owner) && alive(host)
++        && view_heap_limit() == r.layout.legacy_clamp()
++        && r.link.stable_roughness_input() == Some(r.native)
++        && r.ready.scope == AssetScope::EngineeringOnly
++        && distinct(&r.original, &r.chosen)
++        && format_ok(&r.original, r.native.width, r.native.height, r.owner)
++        && r.ready.matches_private_sample_resource(host, generation, &r.link, &r.chosen)
++}
++fn selected_layout(host: &Host) -> Option<TailLayout> {
++    let c = view_heap_limit();
++    let mut features = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++    // SAFETY: exact options struct and byte size supplied to the current device.
++    unsafe { host.device.CheckFeatureSupport(
++        D3D12_FEATURE_D3D12_OPTIONS, (&raw mut features).cast(),
++        std::mem::size_of_val(&features) as u32,
++    ) }.ok()?;
++    TailLayout::plan(c.checked_add(1)?, c, features.ResourceBindingTier.0)
++}
++
++fn buffer_desc(flag: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
++    D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
++        DepthOrArraySize: 1, MipLevels: 1, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flag,
++        ..Default::default()
++    }
++}
++
++struct SampleInput<'a> {
++    native: crate::stable_ntc::NativeRoughness,
++    link: &'a Arc<Link>,
++    ready: &'a Arc<ReadyBc4>,
++    original: &'a ID3D12Resource,
++    chosen: &'a ID3D12Resource,
++    cpu_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
++    coordinates: [u32; 4],
++    reference: f32,
++    owner: Owner,
++}
++
++/// The exclusively owned source, closed compute PSO, exact shader-generated
++/// root ABI and private GPU suffix are joined here. No previous bindings, raw
++/// table offsets, arbitrary shader bytes or externally recorded lists accepted.
++fn record(host: &Host, input: SampleInput<'_>, slot: Slot, shader: &ReviewedTailShader) -> Result<TailRecord, Stop> {
++    let d = &host.device;
++    let layout = selected_layout(host).ok_or(Stop::Layout)?;
++    let probe = &shader.0;
++    let (root_bytes, param) = exact_tail_root(probe, layout.public_count(), layout.physical_count())
++        .ok_or(Stop::Layout)?;
++    if param != ROOT_SRV_PARAM || view_heap_limit() != layout.legacy_clamp() { return Err(Stop::Layout); }
++
++    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++    let heap = create_visible_descriptor_heap(d, kind, layout.physical_count())?;
++    // SAFETY: immutable metadata from the returned live heap.
++    let actual = unsafe { heap.GetDesc() };
++    if actual.Type != kind || actual.Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
++        || actual.NodeMask != 0 || !same_device(&heap.cast()?, input.owner.device) {
++        return Err(Stop::Layout);
++    }
++    // SAFETY: same-device heap starts, used only inside this allocation.
++    let (cpu, gpu, step) = unsafe {
++        (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr,
++            d.GetDescriptorHandleIncrementSize(kind))
++    };
++    let mut sole = TailLease::new(layout, actual.NumDescriptors, cpu, gpu, step).ok_or(Stop::Layout)?;
++    let (tail_cpu, tail_gpu) = sole.take().ok_or(Stop::Layout)?.into_addresses();
++    if input.cpu_srv.ptr == 0 || input.cpu_srv.ptr == tail_cpu || input.cpu_srv.ptr == cpu
++        || tail_cpu == cpu || tail_gpu == gpu { return Err(Stop::Layout); }
++    let inputs_cpu = [
++        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu },
++        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: tail_cpu },
++    ];
++    let inputs_gpu = [
++        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu },
++        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: tail_gpu },
++    ];
++
++    let output_for = |marker: u32| -> Result<SampleOutput, Stop> {
++        let output = committed(d, D3D12_HEAP_TYPE_DEFAULT, &buffer_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
++            D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let readback = committed(d, D3D12_HEAP_TYPE_READBACK, &buffer_desc(D3D12_RESOURCE_FLAG_NONE),
++            D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let seed = upload_buffer(d, PIXEL_BYTES)?;
++        fill(&seed, PIXEL_BYTES, |bytes| bytes.copy_from_slice(&marker.to_le_bytes()))?;
++        Ok(SampleOutput { output, readback, marker: seed })
++    };
++    let pair = [output_for(MARKS[0])?, output_for(MARKS[1])?];
++    let resources = [
++        &pair[0].output, &pair[0].readback, &pair[0].marker,
++        &pair[1].output, &pair[1].readback, &pair[1].marker,
++    ];
++    for (i, resource) in resources.iter().enumerate() {
++        if !same_device(&resource.cast()?, input.owner.device)
++            || !distinct(resource, input.original) || !distinct(resource, input.chosen)
++            || resources[..i].iter().any(|other| !distinct(resource, other)) {
++            return Err(Stop::Layout);
++        }
++    }
++    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: DXGI_FORMAT_BC4_UNORM, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
++        },
++    };
++    // SAFETY: local pipeline bytecode/root buffers, actual same-device exact
++    // CPU-only descriptor, and distinct immutable input and owned output.
++    unsafe {
++        // Slot 0 and the suffix live in this same private heap; neither
++        // belongs to the public allocator or a title shadow. No descriptor
++        // is changed after recording starts, including between dispatches.
++        d.CreateShaderResourceView(input.original, Some(&srv), inputs_cpu[0]);
++        d.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), inputs_cpu[1]);
++        d.CopyDescriptorsSimple(1, inputs_cpu[1], input.cpu_srv, kind);
++
++        let root: ID3D12RootSignature = d.CreateRootSignature(0, &root_bytes)?;
++        let pso: ID3D12PipelineState = d.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++            pRootSignature: ManuallyDrop::new(Some(std::mem::transmute_copy(&root))),
++            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: probe.dxil().as_ptr().cast(),
++                BytecodeLength: probe.dxil().len() },
++            ..Default::default()
++        })?;
++        let allocator: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++        let list: ID3D12GraphicsCommandList = d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso)?;
++        let addresses = pair.each_ref().map(|o| o.output.GetGPUVirtualAddress());
++        if addresses[0] == addresses[1] || addresses.iter().any(|&a| a == 0 || a % 4 != 0) {
++            return Err(Stop::Layout);
++        }
++        let transition = |resource: &ID3D12Resource, before, after| list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                pResource: ManuallyDrop::new(Some(std::mem::transmute_copy(resource))),
++                Subresource: u32::MAX, StateBefore: before, StateAfter: after,
++            }) },
++        }]);
++        // Both point samples use one reviewed PSO, exact coordinates, one
++        // finite SRV range and one fixed raw root UAV. Switching the SRV root
++        // table doesn't require a heap switch; each pass owns a separate UAV.
++        list.SetDescriptorHeaps(&[Some(heap.clone())]);
++        list.SetComputeRootSignature(&root);
++        list.SetComputeRoot32BitConstants(0, USER_DWORDS, input.coordinates.as_ptr().cast(), 0);
++        for (i, member) in pair.iter().enumerate() {
++            list.CopyBufferRegion(&member.output, 0, &member.marker, 0, PIXEL_BYTES as u64);
++            transition(&member.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            list.SetComputeRootUnorderedAccessView(1, addresses[i]);
++            list.SetComputeRootDescriptorTable(param, inputs_gpu[i]);
++            list.Dispatch(1, 1, 1);
++            transition(&member.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            list.CopyBufferRegion(&member.readback, 0, &member.output, 0, PIXEL_BYTES as u64);
++        }
++        list.Close()?;
++        let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
++        if !same_device(&fence.cast()?, input.owner.device) || fence_value(&fence) != 0
++            || input.ready.was_output_fence(&fence) { return Err(Stop::Layout); }
++        Ok(TailRecord {
++            _slot: slot, owner: input.owner, layout, link: input.link.clone(), native: input.native,
++            ready: input.ready.clone(), original: input.original.clone(), chosen: input.chosen.clone(),
++            _heap: heap, _root: root, _pso: pso, _allocator: allocator, pair,
++            list, fence, reference: input.reference,
++        })
++    }
++}
++
++/// # Safety
++/// Caller owns the private off-title stable lab device generation. Both BC4
++/// inputs are dedicated immutable lab allocations; chosen remains shader
++/// readable, and no title Kept/UI/prefs/legacy descriptor owner can use them.
++/// Original is the exact witnessed immutable BC4 copy for the same Link;
++/// the caller retains its verified private asset/runtime custody.
++pub(in crate::stable_ntc) unsafe fn begin<'host>(
++    host: &'host Host, generation: NonZeroU64, link: &Arc<Link>, original: &ID3D12Resource,
++    ready: &Arc<ReadyBc4>, shader: &ReviewedTailShader,
++) -> Result<PendingTail<'host>, Stop> {
++    let owner = identity(host, generation)?;
++    let native = link.stable_roughness_input().ok_or(Stop::ReadbackMismatch)?;
++    if !host.is_private_off_title || !alive(host) || ready.scope != AssetScope::EngineeringOnly || native.mips != 1
++        || !ready.independent.matches(native.source, 0, [native.width, native.height]) {
++        return Err(Stop::Layout);
++    }
++    let permit = PrivateSamplerPermit(());
++    let (chosen, cpu_srv) = ready.sampler_slot(host, generation, link, &permit).ok_or(Stop::ReadbackMismatch)?;
++    if !distinct(original, chosen) || !format_ok(original, native.width, native.height, owner)
++        || !format_ok(chosen, native.width, native.height, owner) {
++        return Err(Stop::Layout);
++    }
++    let reference = Bc4::new(native.width, native.height, ready.independent.encoded()).ok_or(Stop::Layout)?;
++    let p = sampler_oracle::plan(native.width, native.height, |x, y| reference.texel(x, y))
++        .ok_or(Stop::ReadbackMismatch)?;
++    let u = (p.x as f32 + 0.5) / native.width as f32;
++    let v = (p.y as f32 + 0.5) / native.height as f32;
++    let only = Box::new(record(host, SampleInput { native, link, ready, original, chosen, cpu_srv,
++        coordinates: [u.to_bits(), v.to_bits(), 0, 0], reference: p.control[0], owner,
++    }, Slot::claim()?, shader)?);
++    if !is_current(host, generation, &only) { return Err(Stop::ReadbackMismatch); }
++    let running = armed_submit(only, |r| host.run_own(&r.list, &r.fence, TARGET))
++        .map_err(|_| Stop::ExecuteUncertain)?;
++    Ok(PendingTail { host, generation, running: Some(running) })
++}
++
++/// Only an engineering observation. A real sample may differ from the
++/// independent decoded original. Nothing returned can route a texture.
++pub(in crate::stable_ntc) struct PointObservation {
++    pub(in crate::stable_ntc) original: f32,
++    pub(in crate::stable_ntc) candidate: f32,
++    pub(in crate::stable_ntc) independent: f32,
++    pub(in crate::stable_ntc) within_two: bool,
++}
++
++fn observed(words: [u32; 2], independent: f32) -> Option<PointObservation> {
++    if words.iter().any(|word| MARKS.contains(word)) { return None; }
++    let [original, candidate] = words.map(f32::from_bits);
++    if ![original, candidate, independent].iter().all(|v| (0.0..=1.0).contains(v)) { return None; }
++    let limit = 2.0_f32 / 255.0;
++    let within_two = (original - independent).abs() <= limit
++        && (candidate - independent).abs() <= limit && (original - candidate).abs() <= limit;
++    Some(PointObservation { original, candidate, independent, within_two })
++}
++impl PendingTail<'_> {
++    pub(in crate::stable_ntc) fn evidence(&self, generation: NonZeroU64) -> Result<PointObservation, Stop> {
++        let w = self.running.as_ref().ok_or(Stop::ExecuteUncertain)?;
++        let check = || readback_gate(Submit::Signalled, TARGET, ProbeFacts {
++            same_generation: generation == self.generation
++                && identity(self.host, generation).ok() == Some(w.owner),
++            same_material: is_current(self.host, generation, w),
++            alive: alive(self.host),
++        }, fence_value(&w.fence)).map_err(Stop::Wait);
++        check()?;
++        let mut words = [0u32; 2];
++        for (nth, member) in w.pair.iter().enumerate() {
++            let mut data = std::ptr::null_mut();
++            // SAFETY: exact signalled fence reached; each READBACK holds an
++            // independently written four-byte output from this same list.
++            unsafe { member.readback.Map(0,Some(&D3D12_RANGE { Begin: 0, End: PIXEL_BYTES }),Some(&mut data))?; }
++            let map = ReadMap(&member.readback);
++            if data.is_null() { return Err(Stop::ReadbackMismatch); }
++            words[nth] = u32::from_le(unsafe { data.cast::<u32>().read_unaligned() });
++            drop(map);
++        }
++        check()?;
++        observed(words, w.reference).ok_or(Stop::ReadbackMismatch)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn both_live_outputs_and_independent_control_required() {
++        let (lo, hi) = (0.0f32, 2.0f32 / 255.0);
++        assert!(observed([lo.to_bits(), hi.to_bits()], lo).unwrap().within_two);
++        let edge = (hi + f32::EPSILON).to_bits();
++        assert!(!observed([lo.to_bits(), edge], hi).unwrap().within_two);
++        assert!(!observed([lo.to_bits(), lo.to_bits()], 0.1).unwrap().within_two);
++        assert!(observed([MARKS[1], hi.to_bits()], lo).is_none());
++        assert!(observed([hi.to_bits(), MARKS[0]], lo).is_none());
++        assert!(observed([lo.to_bits(), f32::INFINITY.to_bits()], lo).is_none());
++        assert!(observed([lo.to_bits(), hi.to_bits()], f32::NAN).is_none());
++    }
++}

@@ -1,0 +1,955 @@
+diff --git a/crates/larp-shader/src/emit/private_ntc_import.rs b/crates/larp-shader/src/emit/private_ntc_import.rs
+new file mode 100644
+index 0000000..867ed2d
+--- /dev/null
++++ b/crates/larp-shader/src/emit/private_ntc_import.rs
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Engineering-only procedural shader. Never exported as a HostShader or
++//! put into the ordinary shader cache. No game shader, assets or vendor code.
++use super::{ShaderError, lower};
++use crate::{Container, FourCC, io, ir, resource, structure};
++use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
++
++/// One private read-only Texture2D<float4> descriptor, R selected at its only sample.
++pub const REGISTER: u32 = 0;
++pub const SPACE: u32 = 37;
++/// Reflected one-dword raw root UAV, in the engine's root view space.
++pub const OUTPUT_REGISTER: u32 = 1;
++pub const OUTPUT_SPACE: u32 = super::ROOT_CBV_SPACE;
++/// The reflected b0, space0 is one complete 4-dword cbuffer vector.
++pub const USER_DWORDS: u32 = 4;
++pub(super) const OUTPUT_PLACE: (u8, u32) = (1, 0);
++const TABLE: u8 = 2;
++const DWORD: u32 = 0;
++pub(super) const PROBE_PLACE: (u8, u32) = (TABLE, DWORD);
++
++pub struct ImportProbe {
++    dxil: Vec<u8>,
++    imported: bool,
++    static_samplers: Vec<[u32; 4]>,
++}
++impl ImportProbe {
++    pub fn dxil(&self) -> &[u8] { &self.dxil }
++    pub fn imported(&self) -> bool { self.imported }
++    pub fn static_samplers(&self) -> &[[u32; 4]] { &self.static_samplers }
++}
++
++const fn mov_scalar(dst: u32, op: u32) -> u32 {
++    0xbe80_0300 | dst << 16 | op
++}
++const fn load_scalar(dst: u32, base: u32, code: u32) -> [u32; 2] {
++    [0x3d << 26 | code << 18 | dst << 6 | base >> 1, 125 << 25]
++}
++fn probe_native(variant: u32, dmask: u32) -> NativeProgram {
++    let mut words = vec![mov_scalar(5, 128), mov_scalar(7, 128)];
++    words.extend(load_scalar(8, 4, 2));
++    words.extend(load_scalar(16, 6, 3));
++    // (u,v) from root constants.
++    for i in 0..4u32 {
++        words.push(0x7e00_0000 | (i + 1) << 17 | 1 << 9 | i);
++    }
++    // Known point/clamp sampler and no comparison/bias in the owned probe.
++    words.extend([mov_scalar(12, 255), 2 | 2 << 3 | 2 << 6,
++        mov_scalar(13, 128), mov_scalar(14, 128), mov_scalar(15, 128)]);
++    words.extend([
++        0x3c << 26 | variant << 18 | dmask << 8 | 1 << 3,
++        3 << 21 | 4 << 16 | 1,
++        0x38 << 26 | 0x1c << 18,
++        0x80 << 24 | 2 << 16,
++        0xbf81_0000,
++    ]);
++    NativeProgram {
++        stage: HwStage::Cs, wave64: false, vgprs: 8,
++        layout: vec![
++            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
++            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
++            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: TABLE },
++        ],
++        used: vec![
++            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
++                lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
++            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
++                lower_bound: 0, stride: 0, dwords: 8, user_data: 6, slot: TABLE },
++        ],
++        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
++        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
++    }
++}
++
++fn seal(dxil: &[u8]) -> Result<usize, ShaderError> {
++    let c = Container::parse(dxil)?;
++    let v = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("private import: PSV missing"))?.data;
++    let u32_at = |off| crate::dxbc::u32_at(v, off);
++    if u32_at(0)? != 48 || v.get(28) != Some(&5) || u32_at(56)? != 24 {
++        return Err(ShaderError::Malformed("private import: wrong PSV envelope"));
++    }
++    let count = u32_at(52)?;
++    if count > 64 { return Err(ShaderError::Malformed("private import: too many reflected resources")); }
++    let mut imported = 0usize;
++    for i in 0..count {
++        let start = 60 + i as usize * 24;
++        if u32_at(start + 4)? != SPACE { continue; }
++        if [u32_at(start)?, u32_at(start + 8)?, u32_at(start + 12)?,
++            u32_at(start + 16)?, u32_at(start + 20)?] != [3, REGISTER, REGISTER, 2, 0]
++        { return Err(ShaderError::Malformed("private import: unexpected reflected SRV")); }
++        imported += 1;
++    }
++    Ok(imported)
++}
++
++fn seal_private_abi(dxil: &[u8]) -> Result<(), ShaderError> {
++    let c = Container::parse(dxil)?;
++    let v = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("private import: PSV missing"))?.data;
++    let u32_at = |off| crate::dxbc::u32_at(v, off);
++    let sfi = c.part(FourCC::SFI0).ok_or(ShaderError::Malformed("private import: SFI missing"))?.data;
++    let bits = u64::from_le_bytes(sfi.try_into().map_err(|_| ShaderError::Malformed("private import: wrong SFI size"))?);
++    if bits & (0x0200_0000 | 0x0400_0000) != 0 || u32_at(52)? != 4 {
++        return Err(ShaderError::Malformed("private import: dynamic heap or unexpected binding"));
++    }
++    let mut records = [[0u32; 6]; 4];
++    for (i, record) in records.iter_mut().enumerate() {
++        for (k, word) in record.iter_mut().enumerate() {
++            *word = u32_at(60 + (i*6 + k)*4)?;
++        }
++    }
++    records.sort();
++    if records != [
++        [1, 0, 0, 0, 14, 0],
++        [2, 0, 0, 0, 13, 0],
++        [3, SPACE, REGISTER, REGISTER, 2, 0],
++        [7, OUTPUT_SPACE, OUTPUT_REGISTER, OUTPUT_REGISTER, 11, 0],
++    ] {
++        return Err(ShaderError::Malformed("private import: incomplete fixed ABI"));
++    }
++    Ok(())
++}
++
++fn build(native: NativeProgram, import: bool) -> Result<ImportProbe, ShaderError> {
++    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
++    let st = structure::structure(&p)?;
++    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
++    let io = io::raise(&p, &native)?;
++    let parts = lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
++        inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
++    let l = if import { lower::lower_ntc_import_probe(&parts)? } else { lower::lower(&parts)? };
++    if seal(&l.dxil)? != usize::from(import) {
++        return Err(ShaderError::Malformed("private import: reflected count mismatch"));
++    }
++    if import {
++        seal_private_abi(&l.dxil)?;
++        let dwords = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
++        if dwords != USER_DWORDS || l.user_data.iter().any(|u| u.slot != 0 || u.root != RootType::Constants
++            || u.index != u.dword) || l.samplers != [[146, 0, 0, 0]] {
++            return Err(ShaderError::Malformed("private import: wrong constants or static sampler"));
++        }
++    }
++    Ok(ImportProbe { dxil: l.dxil, imported: import, static_samplers: l.samplers })
++}
++
++/// Builds only this authored compute probe, not any title code.
++pub fn build_probe(import: bool) -> Result<ImportProbe, ShaderError> {
++    build(probe_native(0x27, 1), import)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn exact_private_texture_binding_and_original_layout_separate() {
++        let original = build_probe(false).expect("unmodified original probe");
++        let private = build_probe(true).expect("one exact private SRV");
++        assert!(!original.imported() && private.imported());
++        assert_eq!(seal(original.dxil()).unwrap(), 0);
++        assert_eq!(seal(private.dxil()).unwrap(), 1);
++        assert_ne!(original.dxil(), private.dxil());
++        // Integration test parses the LLVM symbol table for exact SampleLevel.
++    }
++
++    #[test]
++    fn private_variant_refuses_displaced_or_wider_output() {
++        for word_tweak in [4u32, 1 << 18] {
++            let mut probe = probe_native(0x27, 1);
++            let at = probe.code.len() - 12; // first dword of the authored store
++            let word = u32::from_le_bytes(probe.code[at..at + 4].try_into().unwrap());
++            probe.code[at..at + 4].copy_from_slice(&(word | word_tweak).to_le_bytes());
++            assert!(build(probe, true).is_err());
++        }
++    }
++
++    #[test]
++    fn private_variant_refuses_offset_mip_and_other_channels() {
++        for (opcode, dmask) in [(0x37, 1), (0x26, 1), (0x27, 3)] {
++            assert!(build(probe_native(opcode, dmask), true).is_err());
++        }
++    }
++}
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 91e83b8..cb587f6 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -394,8 +394,9 @@ pub(crate) struct Shader {
+     pub root_cbvs: Vec<(u8, V)>,
+     /// Root SRVs (raw buffers) read, likewise.
+     pub root_srvs: Vec<(u8, V)>,
+-    /// Tier-3 promoted 1-DWORD descriptor-table SRVs in [`PROMOTED_TABLE_SRV_SPACE`].
+-    pub table_srvs: Vec<(u8, u8, u8, V)>,
++    /// Typed 1-DWORD table SRVs: (register space, register, shape, component type, handle).
++    /// Normal promotions only use PROMOTED_TABLE_SRV_SPACE.
++    pub table_srvs: Vec<(u32, u8, u8, u8, V)>,
+     /// Promoted table samplers in [`PROMOTED_TABLE_SRV_SPACE`].
+     pub table_samplers: Vec<(u8, bool, V)>,
+     /// Promoted table UAVs in [`PROMOTED_TABLE_SRV_SPACE`].
+@@ -700,21 +701,31 @@ impl Shader {
+     /// The handle of a Tier-3 promoted 1-DWORD descriptor-table SRV `t<slot>` in
+     /// [`PROMOTED_TABLE_SRV_SPACE`], annotated with `props`, made in the entry block.
+     pub fn table_srv_handle(&mut self, slot: u8, props: (u32, u32)) -> V {
++        self.table_srv_handle_in(PROMOTED_TABLE_SRV_SPACE, slot, props)
++    }
++
++    #[cfg(feature = "v8-private-ntc-import")]
++    pub(super) fn private_ntc_srv_handle(&mut self) -> V {
++        use super::private_ntc_import::{REGISTER, SPACE};
++        self.table_srv_handle_in(SPACE, REGISTER as u8, (2, 0x409))
++    }
++
++    fn table_srv_handle_in(&mut self, space: u32, slot: u8, props: (u32, u32)) -> V {
+         let shape = (props.0 & 0xFF) as u8;
+         let comp_type = if shape == 11 {
+             0u8
+         } else {
+             (props.1 & 0xFF) as u8
+         };
+-        if let Some(&(_, _, _, h)) = self
++        if let Some(&(_, _, _, _, h)) = self
+             .table_srvs
+             .iter()
+-            .find(|r| r.0 == slot && r.1 == shape && r.2 == comp_type)
++            .find(|r| r.0 == space && r.1 == slot && r.2 == shape && r.3 == comp_type)
+         {
+             return h;
+         }
+         let r = self.m.i32(u32::from(slot));
+-        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(0)];
++        let bind = [r, r, self.m.i32(space), self.m.i8(0)];
+         let bind = self.m.aggregate(self.t.bind, &bind);
+         let f = self.m.bool(false);
+         let block = self.entry;
+@@ -730,7 +741,7 @@ impl Shader {
+         if shape == 11 {
+             self.flags |= flags::RAW_BUFFERS;
+         }
+-        self.table_srvs.push((slot, shape, comp_type, h));
++        self.table_srvs.push((space, slot, shape, comp_type, h));
+         h
+     }
+ 
+@@ -1182,7 +1193,7 @@ impl Shader {
+                         dxil_kind: shape,
+                     });
+                 }
+-                for (slot, shape, comp_type, _) in self.table_srvs.clone() {
++                for (space, slot, shape, comp_type, _) in self.table_srvs.clone() {
+                     let id = list.len() as u32;
+                     let (u, extra, psv_kind) = if shape == 11 {
+                         (raw_u, None, 4u32)
+@@ -1217,7 +1228,7 @@ impl Shader {
+                         Some(i32c(&mut self, id)),
+                         Some(self.m.md_value(u)),
+                         Some(empty),
+-                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
++                        Some(i32c(&mut self, space)),
+                         Some(i32c(&mut self, u32::from(slot))),
+                         Some(i32c(&mut self, 1)),
+                         Some(i32c(&mut self, u32::from(shape))),
+@@ -1227,7 +1238,7 @@ impl Shader {
+                     list.push(Some(self.m.md_node(ops)));
+                     bindings.push(Binding {
+                         kind: psv_kind,
+-                        space: PROMOTED_TABLE_SRV_SPACE,
++                        space,
+                         register: u32::from(slot),
+                         dxil_kind: u32::from(shape),
+                     });
+diff --git a/crates/larp-shader/tests/private_ntc_import.rs b/crates/larp-shader/tests/private_ntc_import.rs
+new file mode 100644
+index 0000000..d072dac
+--- /dev/null
++++ b/crates/larp-shader/tests/private_ntc_import.rs
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#![cfg(feature = "v8-private-ntc-import")]
++
++use larp_shader::{Container, FourCC, emit::private_ntc_import::{REGISTER, SPACE, build_probe}};
++
++fn u32_at(src: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes(src[at..at + 4].try_into().unwrap())
++}
++
++fn bindings(dxil: &[u8]) -> Vec<[u32; 6]> {
++    let c = Container::parse(dxil).unwrap();
++    let v = c.part(FourCC::PSV0).unwrap().data;
++    assert_eq!(u32_at(v, 0), 48);
++    assert_eq!(v[28], 5); // compute stage
++    assert_eq!(u32_at(v, 56), 24);
++    let count = u32_at(v, 52) as usize;
++    (0..count).map(|i| std::array::from_fn(|w| u32_at(v, 60 + (i*6 + w)*4))).collect()
++}
++
++#[test]
++fn actual_samplelevel_translation_has_exactly_one_private_srv_range() {
++    let plain = build_probe(false).expect("normal authored sample compiles");
++    let alternate = build_probe(true).expect("private engineering sample compiles");
++    let a = bindings(plain.dxil());
++    let mut b = bindings(alternate.dxil());
++    assert!(!a.iter().any(|e| e[1] == SPACE));
++    let private: Vec<_> = b.iter().copied().filter(|e| e[1] == SPACE).collect();
++    assert_eq!(private, [[3, SPACE, REGISTER, REGISTER, 2, 0]]);
++    b.retain(|e| e[1] != SPACE && *e != [7, 1, 1, 1, 11, 0]);
++    // The two imported fixed bindings are new; all retained user/sampler
++    // bindings must come from the normal probe.
++    assert!(b.iter().all(|e| a.contains(e)));
++    for shader in [plain.dxil(), alternate.dxil()] {
++        assert!(dxil_names(shader).iter().any(|name| name == "dx.op.sampleLevel.f32"));
++    }
++    assert!(!plain.imported() && alternate.imported());
++}
++
++#[test]
++fn one_private_build_does_not_change_subsequent_ordinary_translation() {
++    let before = build_probe(false).unwrap();
++    assert!(build_probe(true).unwrap().imported());
++    let later = build_probe(false).unwrap();
++    assert_eq!(before.dxil(), later.dxil());
++}
++
++// Tests decode the actual LLVM value symbol table, not a byte-string search.
++fn dxil_records(dxil: &[u8], mut visit: impl FnMut(u64, u64, &[u64])) {
++    // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
++    let start = dxil
++        .windows(4)
++        .position(|w| w == b"BC\xc0\xde")
++        .expect("BC magic in DXIL");
++    let bc = &dxil[start + 4..];
++    struct Bits<'a> {
++        data: &'a [u8],
++        pos: usize,
++    }
++    impl Bits<'_> {
++        fn read(&mut self, n: usize) -> u64 {
++            let mut v = 0u64;
++            for i in 0..n {
++                let byte = self.data[self.pos / 8];
++                let bit = (byte >> (self.pos % 8)) & 1;
++                v |= u64::from(bit) << i;
++                self.pos += 1;
++            }
++            v
++        }
++        fn vbr(&mut self, width: usize) -> u64 {
++            let mask = (1u64 << (width - 1)) - 1;
++            let mut v = 0u64;
++            let mut shift = 0;
++            loop {
++                let chunk = self.read(width);
++                v |= (chunk & mask) << shift;
++                if chunk >> (width - 1) == 0 {
++                    return v;
++                }
++                shift += width - 1;
++            }
++        }
++        fn align32(&mut self) {
++            let rem = self.pos % 32;
++            if rem != 0 {
++                self.pos += 32 - rem;
++            }
++        }
++    }
++    let mut b = Bits { data: bc, pos: 0 };
++    let mut stack: Vec<(u64, usize)> = Vec::new();
++    while b.pos + 2 <= bc.len() * 8 {
++        let width = stack.last().map_or(2, |s| s.1);
++        let abbrev = b.read(width);
++        match abbrev {
++            0 => {
++                b.align32();
++                if stack.pop().is_none() {
++                    break;
++                }
++            }
++            1 => {
++                let id = b.vbr(8);
++                let new_width = b.vbr(4) as usize;
++                b.align32();
++                let _len_words = b.read(32);
++                stack.push((id, new_width));
++            }
++            3 => {
++                let code = b.vbr(6);
++                let n = b.vbr(6) as usize;
++                let mut ops = Vec::with_capacity(n);
++                for _ in 0..n {
++                    ops.push(b.vbr(6));
++                }
++                visit(stack.last().unwrap().0, code, &ops);
++            }
++            _ => break,
++        }
++    }
++}
++
++fn dxil_names(dxil: &[u8]) -> Vec<String> {
++    let mut names = Vec::new();
++    dxil_records(dxil, |block, code, ops| {
++        let chars = match (block, code) {
++            (14, 1) => &ops[1..], // VALUE_SYMTAB entry
++            (17, 19) => ops,      // STRUCT_NAME
++            _ => return,
++        };
++        names.push(chars.iter().map(|&c| c as u8 as char).collect());
++    });
++    names
++}
++
++// This probe uses only the explicitly emitted LLVM 3.7 record dialect.
++// Resolve relative callee IDs to VALUE_SYMTAB names; a mere symbol does
++// not prove a call. Count result-producing records exactly like the writer.
++fn called_dxil(dxil: &[u8]) -> Vec<String> {
++    use std::collections::{BTreeMap, BTreeSet};
++    let mut value = 0u64;
++    let mut symbols = BTreeMap::new();
++    let mut void_returns = BTreeSet::new();
++    let mut void_type = None;
++    let mut next_type = 0;
++    let mut calls = Vec::new();
++    dxil_records(dxil, |block, code, ops| match (block, code) {
++        (17, 1 | 19) => {} // type count and name do not allocate a type
++        (17, 2) => { void_type = Some(next_type); next_type += 1; }
++        (17, 21) => { if Some(ops[1]) == void_type { void_returns.insert(next_type); } next_type += 1; }
++        (17, _) => next_type += 1,
++        (8, 7 | 8) | (11, 3 | 4 | 6 | 7) => value += 1,
++        (14, 1) => { symbols.insert(ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect::<String>()); }
++        (12, 34) => {
++            assert_eq!(ops[1], 1 << 15, "expected explicit function type");
++            calls.push(value.checked_sub(ops[3]).expect("backward callee"));
++            value += u64::from(!void_returns.contains(&ops[2]));
++        }
++        (12, 2 | 3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46) => value += 1,
++        (12, 1 | 10 | 11 | 44) => {}
++        (12, other) => panic!("unhandled function record {other}"),
++        _ => {}
++    });
++    calls.into_iter().map(|id| symbols.get(&id).expect("callee has name").clone()).collect()
++}
++
++#[test]
++fn private_dispatch_uses_fixed_root_uav_without_direct_heap_indexing() {
++    let probe = build_probe(true).expect("private engineering sample compiles");
++    let mut actual = bindings(probe.dxil());
++    actual.sort();
++    assert_eq!(actual, [
++        [1, 0, 0, 0, 14, 0],
++        [2, 0, 0, 0, 13, 0],
++        [3, SPACE, REGISTER, REGISTER, 2, 0],
++        [7, 1, 1, 1, 11, 0],
++    ]);
++    let container = Container::parse(probe.dxil()).unwrap();
++    let features = u64::from_le_bytes(container.part(FourCC::SFI0).unwrap().data.try_into().unwrap());
++    assert_eq!(features & (0x0200_0000 | 0x0400_0000), 0);
++    assert_eq!(probe.static_samplers(), [[146, 0, 0, 0]]);
++    let calls = called_dxil(probe.dxil());
++    assert!(!calls.iter().any(|name| name == "dx.op.createHandleFromHeap"));
++    for required in ["dx.op.rawBufferStore.i32", "dx.op.sampleLevel.f32"] {
++        assert_eq!(calls.iter().filter(|name| name.as_str() == required).count(), 1);
++    }
++    assert!(!dxil_names(probe.dxil()).iter().any(|name| name == "dx.op.createHandleFromHeap"));
++}
+diff --git a/launcher/index.html b/launcher/index.html
+index 582d92b..ed63a72 100644
+--- a/launcher/index.html
++++ b/launcher/index.html
+@@ -3,7 +3,7 @@
+ <head>
+   <meta charset="UTF-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+-  <title>VODKA</title>
++  <title>Launcher</title>
+ </head>
+ <body>
+   <div id="app"></div>
+diff --git a/launcher/src-tauri/Cargo.toml b/launcher/src-tauri/Cargo.toml
+index 7d8c4d5..8fc15ce 100644
+--- a/launcher/src-tauri/Cargo.toml
++++ b/launcher/src-tauri/Cargo.toml
+@@ -7,6 +7,11 @@ edition = "2024"
+ 
+ [features]
+ r1-portable = []
++v8-ntc-preference = []
++# Explicit companion to the private renderer's source-only advisory mode.
++v8-ntc-runtime-preflight = ["v8-ntc-preference"]
++# Closed rollout candidate: this is not the normal launcher or a runnable pack.
++v8-preflight-alpha = ["r1-portable", "v8-ntc-runtime-preflight"]
+ 
+ [build-dependencies]
+ tauri-build = { version = "2", features = [] }
+diff --git a/launcher/src-tauri/src/alpha_preflight.rs b/launcher/src-tauri/src/alpha_preflight.rs
+new file mode 100644
+index 0000000..e53cb99
+--- /dev/null
++++ b/launcher/src-tauri/src/alpha_preflight.rs
+@@ -0,0 +1,79 @@
++//! Scope of the private, explicitly feature-gated Abcent preflight alpha.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use std::path::{Component, Path, PathBuf};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) struct ImagePin {
++    pub(super) bytes: u64,
++    pub(super) sha256: [u8; 32],
++}
++
++// No compiled engine was approved in this source-only stage. Never substitute
++// an inherited environment value, UI, path/name, or hash reported by a child.
++pub(super) const REVIEWED_CORE: Option<ImagePin> = None;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) enum Denial {
++    OtherAction,
++    OtherExecutable,
++    NoReviewedImage,
++    NoMeasuredImage,
++    UnexpectedImage,
++    NoLiveCustody,
++}
++
++pub(super) fn exact_path(parent: &Path) -> PathBuf {
++    parent.join("alpha-runtime").join("vodka.exe")
++}
++
++fn strict_absolute(path: &Path) -> bool {
++    path.is_absolute()
++        && !path.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir))
++}
++
++/// Selection and source hashes are necessary, not authority to execute.
++/// The actual package has neither an approved PE pin nor a bound-same-image
++/// CreateProcess custody adapter, and this function deliberately stays closed.
++pub(super) fn select(
++    play: bool,
++    parent: &Path,
++    chosen: &Path,
++    pin: Option<ImagePin>,
++    measured: Option<ImagePin>,
++) -> Result<(), Denial> {
++    if !play {
++        return Err(Denial::OtherAction);
++    }
++    if !strict_absolute(parent) || !strict_absolute(chosen)
++        || chosen.as_os_str() != exact_path(parent).as_os_str()
++    {
++        return Err(Denial::OtherExecutable);
++    }
++    let Some(pin) = pin.filter(|p| p.bytes > 0 && p.sha256 != [0; 32]) else {
++        return Err(Denial::NoReviewedImage);
++    };
++    let Some(measured) = measured else {
++        return Err(Denial::NoMeasuredImage);
++    };
++    if measured != pin {
++        return Err(Denial::UnexpectedImage);
++    }
++    Err(Denial::NoLiveCustody)
++}
++
++#[cfg(all(windows, feature = "v8-preflight-alpha"))]
++pub(crate) fn guard_play(
++    play: bool,
++    base: &Path,
++    configured: Option<&Path>,
++) -> anyhow::Result<()> {
++    let parent = base.parent().ok_or_else(|| anyhow::anyhow!("No adjacent alpha package root"))?;
++    let exact = exact_path(parent);
++    select(play, parent, configured.unwrap_or(&exact), REVIEWED_CORE, None)
++        .map_err(|why| anyhow::anyhow!(match why {
++            Denial::OtherAction => "Abcent preflight alpha does not launch setup, shaders, or driver tasks.",
++            Denial::OtherExecutable => "Use only the separately reviewed adjacent alpha-runtime/vodka.exe.",
++            Denial::NoReviewedImage | Denial::NoMeasuredImage | Denial::UnexpectedImage | Denial::NoLiveCustody =>
++                "Abcent preflight alpha: no approved engine image/custody. Play remains locked.",
++        }))
++}
+diff --git a/launcher/src-tauri/src/alpha_preflight_tests.rs b/launcher/src-tauri/src/alpha_preflight_tests.rs
+new file mode 100644
+index 0000000..99b05be
+--- /dev/null
++++ b/launcher/src-tauri/src/alpha_preflight_tests.rs
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::alpha_preflight::*;
++use std::path::Path;
++
++#[test]
++fn never_fall_back_to_legacy_exe_or_other_actions() {
++    let dir = if cfg!(windows) { Path::new(r"C:\abcent") } else { Path::new("/abcent") };
++    let expected = exact_path(dir);
++    assert_eq!(expected.file_name().unwrap(), "vodka.exe");
++    assert_eq!(expected.parent().unwrap().file_name().unwrap(), "alpha-runtime");
++    assert!(matches!(select(false, dir, &expected, None, None), Err(Denial::OtherAction)));
++    for path in [dir.join("vodka.exe"), dir.join("alpha-runtime/x/../vodka.exe"),
++        dir.join("alpha-runtime/./vodka.exe"), dir.join("alpha-runtime//vodka.exe"),
++        dir.join("alpha-runtime/VODKA.EXE"), dir.join("alpha-runtime/larp.exe"), Path::new("vodka.exe").into()] {
++        assert!(matches!(select(true, dir, &path, None, None), Err(Denial::OtherExecutable)));
++    }
++}
++
++#[test]
++fn no_pin_or_digest_echo_can_authorize_native_launch() {
++    let dir=if cfg!(windows) {Path::new(r"C:\abcent")}else{Path::new("/abcent")};
++    let exact=exact_path(dir);
++    let known=ImagePin{bytes:42,sha256:[5;32]};
++    let forged=ImagePin{bytes:42,sha256:[6;32]};
++    assert_eq!(REVIEWED_CORE,None);
++    assert!(matches!(select(true,dir,&exact,None,Some(known)),Err(Denial::NoReviewedImage)));
++    assert!(matches!(select(true,dir,&exact,Some(known),None),Err(Denial::NoMeasuredImage)));
++    assert!(matches!(select(true,dir,&exact,Some(known),Some(forged)),Err(Denial::UnexpectedImage)));
++    assert!(matches!(select(true,dir,&exact,Some(known),Some(known)),Err(Denial::NoLiveCustody)));
++    let invalid=ImagePin{bytes:42,sha256:[0;32]};
++    assert!(matches!(select(true,dir,&exact,Some(invalid),Some(invalid)),Err(Denial::NoReviewedImage)));
++}
+diff --git a/launcher/src-tauri/src/config.rs b/launcher/src-tauri/src/config.rs
+index b0c0675..d80cc92 100644
+--- a/launcher/src-tauri/src/config.rs
++++ b/launcher/src-tauri/src/config.rs
+@@ -237,6 +237,11 @@ impl Config {
+     }
+ 
+     pub fn load(base: &Path) -> Result<Self> {
++        if crate::platform::V8_PREFLIGHT_ALPHA {
++            // Observe an existing owner configuration, never migrate it or
++            // write a legacy target as a side effect of launcher startup.
++            return Ok(Self::read_saved(base)?.unwrap_or_else(|| Self::initial(base)));
++        }
+         match Self::read_saved(base)? {
+             Some(mut config) => {
+                 #[cfg(target_os = "linux")]
+diff --git a/launcher/src-tauri/src/instance.rs b/launcher/src-tauri/src/instance.rs
+index a6f8c05..afdf7e5 100644
+--- a/launcher/src-tauri/src/instance.rs
++++ b/launcher/src-tauri/src/instance.rs
+@@ -188,8 +188,33 @@ fn register(
+ }
+ 
+ pub fn enter(app: &AppHandle) -> Result<()> {
++    #[cfg(all(windows, feature = "v8-preflight-alpha"))]
++    {
++        // The shipping branded single-instance channel can forward a --play
++        // request across packages. The closed alpha keeps only a local owner
++        // lease; it neither installs nor sends through that plugin.
++        let dir = app.state::<crate::Launcher>().base.join("alpha-instance");
++        crate::ntc_preference::ordinary_directory_or_absent(&dir)
++            .context("Abcent alpha setup: unsafe instance directory")?;
++        app.manage(register(&dir, None, |_| Ok(()))?);
++        return Ok(());
++    }
++    #[cfg(not(all(windows, feature = "v8-preflight-alpha")))]
++    enter_regular(app)
++}
++
++#[cfg(not(all(windows, feature = "v8-preflight-alpha")))]
++fn enter_regular(app: &AppHandle) -> Result<()> {
+     // One per-user owner even if two portable launchers point at the same
+     // data. Only coordination files live here, never portable settings.
++    #[cfg(all(windows, feature = "v8-ntc-preference"))]
++    let dir = {
++        let dir = app.state::<crate::Launcher>().base.join("instance");
++        crate::ntc_preference::ordinary_directory_or_absent(&dir)
++            .context("Abcent setup: unsafe instance directory")?;
++        dir
++    };
++    #[cfg(not(all(windows, feature = "v8-ntc-preference")))]
+     let dir = app.path().app_local_data_dir()?.join("instance");
+     let arg = std::env::args_os().nth(1);
+     let restart = arg
+diff --git a/launcher/src-tauri/src/main.rs b/launcher/src-tauri/src/main.rs
+index d4f409b..b8da3a3 100644
+--- a/launcher/src-tauri/src/main.rs
++++ b/launcher/src-tauri/src/main.rs
+@@ -8,6 +8,12 @@ mod first_run;
+ mod hardware;
+ mod instance;
+ mod mods;
++#[cfg(any(test, all(windows, feature = "v8-ntc-preference")))]
++mod ntc_preference;
++#[cfg(any(test, all(windows, feature = "v8-preflight-alpha")))]
++mod alpha_preflight;
++#[cfg(test)]
++mod alpha_preflight_tests;
+ mod pcsetup;
+ mod platform;
+ mod process;
+@@ -63,9 +69,25 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
+     result.map_err(|error| format!("{error:#}"))
+ }
+ 
++// Only the branded launcher gets this public version. Release/core identities
++// and the disabled updater still use their original Cargo package version.
++const ABCENT_VERSION: &str = "0.0.8";
++
++const fn launcher_version(abcent: bool) -> &'static str {
++    if abcent { ABCENT_VERSION } else { updater::CURRENT_VERSION }
++}
++
++#[test]
++fn launcher_metadata_version_is_separate_from_release_version() {
++    assert_eq!(launcher_version(true), "0.0.8");
++    assert_eq!(launcher_version(false), env!("CARGO_PKG_VERSION"));
++}
++
+ #[derive(Serialize)]
+ #[serde(rename_all = "camelCase")]
+ struct Bootstrap {
++    #[cfg(all(windows, feature = "v8-preflight-alpha"))]
++    closed_preflight_alpha: bool,
+     platform: platform::Capabilities,
+     first_run: bool,
+     app_version: String,
+@@ -77,6 +99,12 @@ struct Bootstrap {
+     definitions: Vec<settings::Definition>,
+     notice: Option<String>,
+     startup_status: Option<serde_json::Value>,
++    #[cfg(all(windows, feature = "v8-ntc-preference"))]
++    ntc_texture: ntc_preference::Status,
++    #[cfg(all(windows, feature = "v8-ntc-preference"))]
++    texture_cache: ntc_preference::Status,
++    #[cfg(all(windows, feature = "v8-ntc-preference"))]
++    display_name: &'static str,
+ }
+ 
+ #[tauri::command]
+@@ -109,9 +137,11 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
+         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
+     };
+     Ok(Bootstrap {
++        #[cfg(all(windows, feature = "v8-preflight-alpha"))]
++        closed_preflight_alpha: true,
+         platform: platform::capabilities(&state.base, &config),
+         first_run: first_run && notice.is_none(),
+-        app_version: updater::CURRENT_VERSION.to_owned(),
++        app_version: launcher_version(platform::V8_NTC_PREF).to_owned(),
+         system_language: config::system_language(),
+         config,
+         config_path,
+@@ -120,6 +150,12 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
+         definitions: settings::definitions(),
+         notice,
+         startup_status: state.session.lock().unwrap().take_status(),
++        #[cfg(all(windows, feature = "v8-ntc-preference"))]
++        ntc_texture: ntc_preference::load(&state.base),
++        #[cfg(all(windows, feature = "v8-ntc-preference"))]
++        texture_cache: ntc_preference::load_cache(&state.base),
++        #[cfg(all(windows, feature = "v8-ntc-preference"))]
++        display_name: ntc_preference::V8_DISPLAY_NAME,
+     })
+ }
+ 
+@@ -292,6 +328,50 @@ fn save_config(
+     Ok(())
+ }
+ 
++#[cfg(all(windows, feature = "v8-ntc-preference"))]
++#[tauri::command]
++async fn set_ntc_texture_preference(
++    state: State<'_, Launcher>,
++    requested: bool,
++) -> Reply<ntc_preference::Status> {
++    let state = state.inner().clone();
++    async_runtime::spawn_blocking(move || {
++        let _lock = settings_write(&state.settings_io)?;
++        ntc_preference::set(&state.base, requested)
++            .map_err(|_| "Could not save the NTC preference".to_owned())
++    })
++    .await
++    .map_err(|_| "Could not save the NTC preference".to_owned())?
++}
++
++#[cfg(not(all(windows, feature = "v8-ntc-preference")))]
++#[tauri::command]
++fn set_ntc_texture_preference() -> Reply<()> {
++    Err("NTC preference is not available in this launcher".to_owned())
++}
++
++#[cfg(all(windows, feature = "v8-ntc-preference"))]
++#[tauri::command]
++async fn set_texture_cache_v2_preference(
++    state: State<'_, Launcher>,
++    requested: bool,
++) -> Reply<ntc_preference::Status> {
++    let state = state.inner().clone();
++    async_runtime::spawn_blocking(move || {
++        let _lock = settings_write(&state.settings_io)?;
++        ntc_preference::set_cache(&state.base, requested)
++            .map_err(|_| "Could not save the texture cache v2 preference".to_owned())
++    })
++    .await
++    .map_err(|_| "Could not save the texture cache v2 preference".to_owned())?
++}
++
++#[cfg(not(all(windows, feature = "v8-ntc-preference")))]
++#[tauri::command]
++fn set_texture_cache_v2_preference() -> Reply<()> {
++    Err("texture cache v2 preference is not available in this launcher".to_owned())
++}
++
+ #[tauri::command]
+ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+     let _lock = state.settings_io.lock().unwrap();
+@@ -367,6 +447,11 @@ fn launch_process(
+     kind: process::Kind,
+     changes: Values,
+ ) -> Reply<()> {
++    #[cfg(all(windows, feature = "v8-preflight-alpha"))]
++    reply(alpha_preflight::guard_play(
++        kind == process::Kind::Play, &state.base,
++        config.as_ref().map(|value| value.paths.larp_exe.as_path()),
++    ))?;
+     guarded_start(state, config, |config| {
+         reply(state.runner.start(app, &state.base, config, kind, changes))
+     })
+@@ -522,6 +607,11 @@ fn guarded_pc_checks<T>(state: &Launcher, check: impl FnOnce() -> T) -> Reply<T>
+ 
+ #[tauri::command]
+ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
++    if platform::V8_PREFLIGHT_ALPHA {
++        // No driver/profile/check subprocesses, legacy cache inspection or
++        // repair suggestions from an arbitrary path in the closed alpha.
++        return Ok(Vec::new());
++    }
+     let state = state.inner().clone();
+     async_runtime::spawn_blocking(move || {
+         guarded_pc_checks(&state, || {
+@@ -554,6 +644,9 @@ fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSou
+ 
+ #[tauri::command]
+ fn open_link(name: String) -> Reply<()> {
++    if platform::V8_NTC_PREF && name == "releases" {
++        return Err("The V8 build does not use the VODKA release updater".into());
++    }
+     reply((|| {
+         let url = COMMUNITY_LINKS
+             .iter()
+@@ -652,6 +745,33 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
+ }
+ 
+ fn setup_launcher(app: &AppHandle) -> Result<()> {
++    #[cfg(all(windows, feature = "v8-preflight-alpha"))]
++    let base = {
++        let exe = std::env::current_exe().context("Alpha setup: executable path")?;
++        let parent = exe.parent().context("Alpha setup: executable parent")?;
++        let adjacent = parent.join(platform::V8_APP_ID);
++        let base = ntc_preference::verified_adjacent_root(&adjacent, parent)
++            .context("Alpha setup: invalid private config directory")?;
++        ntc_preference::ordinary_directory_or_absent(&base.join("webview"))
++            .context("Alpha setup: unsafe WebView directory")?;
++        base
++    };
++    #[cfg(all(windows, feature = "v8-ntc-preference", not(feature = "v8-preflight-alpha")))]
++    let base = {
++        let base = app.path().app_config_dir().context("Abcent setup: config directory")?;
++        let exe = std::env::current_exe().context("Abcent setup: executable path")?;
++        let parent = exe.parent().context("Abcent setup: executable parent")?;
++        let base = ntc_preference::verified_adjacent_root(&base, parent)
++            .context("Abcent setup: invalid private config directory")?;
++        let local = app.path().app_local_data_dir().context("Abcent setup: local data directory")?;
++        let local = ntc_preference::verified_adjacent_root(&local, parent)
++            .context("Abcent setup: invalid private local data directory")?;
++        ensure!(base == local, "Abcent setup: private directory mismatch");
++        ntc_preference::ordinary_directory_or_absent(&base.join("webview"))
++            .context("Abcent setup: unsafe WebView directory")?;
++        base
++    };
++    #[cfg(not(all(windows, feature = "v8-ntc-preference")))]
+     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
+     app.manage(Launcher::new(base));
+     instance::enter(app)?;
+@@ -677,23 +797,56 @@ fn main() {
+         "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
+     ));
+     std::hint::black_box(BUILD_ID);
+-    tauri::Builder::default()
++    let builder = tauri::Builder::default()
+         .plugin(tauri_plugin_dialog::init())
+         .setup(|app| {
++            let config = app.config();
++            let branded_config = config.identifier == platform::V8_APP_ID;
++            if branded_config != platform::V8_NTC_PREF {
++                return Err(std::io::Error::other("The V8 config and Windows feature must be used together").into());
++            }
++            if branded_config && config.version.as_deref() != Some(ABCENT_VERSION) {
++                return Err(std::io::Error::other("The Abcent config has the wrong launcher version").into());
++            }
+             if let Err(error) = setup_launcher(app.handle()) {
++                if platform::V8_NTC_PREF {
++                    return Err(error.into());
++                }
+                 startup_failure(app.handle(), error);
+             }
+             Ok(())
+         })
+         .on_window_event(|window, event| {
+             if let WindowEvent::CloseRequested { api, .. } = event
+-                && (window.state::<Launcher>().runner.busy() || !updater::begin_close())
++                && (window.state::<Launcher>().runner.busy()
++                    || (!platform::V8_PREFLIGHT_ALPHA && !updater::begin_close()))
+             {
+                 api.prevent_close();
+             }
+             window_state::event(window, event);
+-        })
+-        .invoke_handler(tauri::generate_handler![
++        });
++
++    // No updater, installers, modifiers, game profile/binding writes, save
++    // migration or launch repair can be invoked in the closed source alpha.
++    // The settings these commands intentionally persist remain in the verified
++    // adjacent app root. An approved executable is still required independently.
++    #[cfg(all(windows, feature = "v8-preflight-alpha"))]
++    let builder = builder.invoke_handler(tauri::generate_handler![
++        bootstrap,
++        hardware_info,
++        check_path,
++        first_run::inspect_game_dir,
++        save_config,
++        set_ntc_texture_preference,
++        set_texture_cache_v2_preference,
++        load_settings,
++        load_bindings,
++        start_process,
++        stop_process,
++        pc_checks,
++    ]);
++    #[cfg(not(all(windows, feature = "v8-preflight-alpha")))]
++    let builder = builder.invoke_handler(tauri::generate_handler![
+             bootstrap,
+             platform::check_setup,
+             platform::install_compiler_ipc,
+@@ -702,6 +855,8 @@ fn main() {
+             check_path,
+             first_run::inspect_game_dir,
+             save_config,
++            set_ntc_texture_preference,
++            set_texture_cache_v2_preference,
+             shortcut::create_desktop_shortcut,
+             shortcut::remove_desktop_shortcut,
+             load_settings,
+@@ -740,8 +895,8 @@ fn main() {
+             save_import::commands::preview_save_import,
+             save_import::commands::import_save_slots,
+             save_import::commands::open_saves_folder,
+-        ])
+-        .run(tauri::generate_context!())
++        ]);
++    builder.run(tauri::generate_context!())
+         .expect("LARP Launcher failed to start");
+ }
+ 

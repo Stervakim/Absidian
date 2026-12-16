@@ -1,0 +1,583 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 78f2b2e..7b18308 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -356,6 +356,9 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
+ /// [`STAGED`]) fits, and the last slot is the null slot every view index at
+ /// or past it reads.
+ const UNCAPPED_VIEWS: u32 = 1 << 21;
++/// Conservative maximum of the existing legacy probe policy, not a new cap.
++#[cfg(feature = "v8-ntc-lf1024-engineering")]
++pub(crate) fn engineer_max_legacy_views() -> u32 { UNCAPPED_VIEWS }
+ 
+ // vkd3d can accept a larger heap even though replacement shaders still
+ // require the portable layout (PR #204).
+diff --git a/crates/larp-gpu/src/stable_ntc/api_diagnostic.rs b/crates/larp-gpu/src/stable_ntc/api_diagnostic.rs
+new file mode 100644
+index 0000000..be21ed5
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/api_diagnostic.rs
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Sanitized failure receipt for the private LF1024 test. Never a dispatch verdict.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct ApiReport {
++    code:u32, call:&'static str, target:&'static str,
++    phase:&'static str,
++    heap:Option<(i32,u32,u32)>,
++}
++impl ApiReport {
++    pub(super) const fn new(code:i32,call:&'static str,target:&'static str)->Self {
++        Self{code:code as u32,call,target,phase:"phase-unknown",heap:None}
++    }
++    pub(super) fn at(mut self,phase:&'static str)->Self {
++        if self.phase=="phase-unknown" { self.phase=phase; }
++        self
++    }
++    pub(super) fn target(mut self,target:&'static str)->Self { self.target=target;self }
++    pub(super) fn heap(mut self,tier:i32,public:u32,physical:u32)->Self {
++        if matches!(tier,1..=3) && public.checked_add(1)==Some(physical) {
++            self.heap=Some((tier,public,physical));
++        }
++        self
++    }
++    #[cfg(any(test,feature="v8-ntc-lf1024-engineering"))]
++    pub(super) fn json_fields(self)->String {
++        let progress=match self.phase {
++            "tail-seed-read"=>"after-seed-fence-before-sample-submit",
++            "original-read"|"generic-read"|"bc4-read"|"tail-sample-read"|"paired-read"=>"after-phase-fence",
++            "original-record"|"generic-record"|"bc4-record"|"tail-record"|"paired-record"=>"before-phase-submit",
++            _=>"unknown",
++        };
++        let heap=self.heap.map_or_else(String::new,|(tier,public,physical)|format!(
++            ",\"binding_tier\":{},\"legacy_public_descriptors\":{},\"tail_requested_descriptors\":{}",tier,public,physical));
++        format!(",\"api_phase\":\"{}\",\"api_call\":\"{}\",\"api_target\":\"{}\",\"hresult\":\"0x{:08x}\",\"phase_progress\":\"{}\"{}",
++            self.phase,self.call,self.target,self.code,progress,heap)
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test] fn exact_hresult_and_phase() {
++        let e=ApiReport::new(0x80070057u32 as i32,"CreateComputePipelineState","generic-pso")
++            .at("generic-record").at("tail-sample-read");
++        let o=e.json_fields();
++        assert_eq!(o,",\"api_phase\":\"generic-record\",\"api_call\":\"CreateComputePipelineState\",\"api_target\":\"generic-pso\",\"hresult\":\"0x80070057\",\"phase_progress\":\"before-phase-submit\"");
++    }
++    #[test] fn unknown_does_not_invent_error_or_dispatch() {
++        let o=ApiReport::new(-1,"unclassified","unclassified").json_fields();
++        assert!(o.contains("phase-unknown")&&o.contains("0xffffffff")
++            &&!o.contains("error_message")&&!o.contains("gpu_dispatched"));
++    }
++    #[test] fn known_tail_post_seed_distinct_from_sample() {
++        let e=ApiReport::new(-1,"Map","readback").target("tail-readback");
++        assert!(e.at("tail-seed-read").json_fields().contains("after-seed-fence-before-sample-submit"));
++        assert!(e.at("tail-sample-read").json_fields().contains("after-phase-fence"));
++    }
++    #[test] fn deterministic_only_exact_tail_geometry() {
++        let e=ApiReport::new(-1,"CreateDescriptorHeap","tail-private-p-plus-one");
++        assert!(e.heap(3,2_097_152,2_097_153).json_fields().contains("\"binding_tier\":3,\"legacy_public_descriptors\":2097152,\"tail_requested_descriptors\":2097153"));
++        for (t,p,n) in [(0,2,3),(4,2,3),(2,3,3),(2,u32::MAX,0)] {assert!(!e.heap(t,p,n).json_fields().contains("binding_tier"));}
++    }
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/bc4_output.rs b/crates/larp-gpu/src/stable_ntc/bc4_output.rs
+index 9a04a26..f445bfe 100644
+--- a/crates/larp-gpu/src/stable_ntc/bc4_output.rs
++++ b/crates/larp-gpu/src/stable_ntc/bc4_output.rs
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ //! Native BC4 target made from this actual same-device, fence-verified NTC output.
+ //! Stages a private immutable resource. No game descriptor or cache is updated.
+-use super::{Host,Pending,Stop,alive,committed,fence_value,fill,same_device,upload_buffer};
++use super::{Host,Pending,Stop,TagApi,alive,committed,fence_value,fill,same_device,upload_buffer};
+ use crate::mips::mip_source_view::{Link,NativeRoughness};
+ use crate::stable_ntc::{AssetScope,CONSTANT_BYTES,Exports,MAX_SHADER,Owner,Pass,ReviewedRuntime,
+     bc4_output_contract::{BlockRows,MARKERS,Qualification,TYPED_SCRATCH_MAX,output_shape},
+@@ -28,7 +28,7 @@ struct Packet{code:Box<[u8]>,constants:Box<[u8]>,groups:[u32;2]}
+ fn verified_pass(host:&Host,rt:&ReviewedRuntime<'_>,owner:Owner,generation:NonZeroU64,
+     w:u32,h:u32,bc4_shader:[u8;32])->Result<Packet,Stop>{
+     if rt.bound!=owner || identity(host,generation)?!=owner || !alive(host) || bc4_shader==[0;32]{
+-        return Err(Stop::Layout);
++        return Err(Stop::layout("bc4-provider-owner-or-pin"));
+     }
+     let mut p=Pass{dxil:std::ptr::null(),bytes:0,constant_bytes:0,groups_x:0,groups_y:0,
+         constants:[0;CONSTANT_BYTES]};
+@@ -37,12 +37,12 @@ fn verified_pass(host:&Host,rt:&ReviewedRuntime<'_>,owner:Owner,generation:NonZe
+     if status!=0 || !alive(host) || identity(host,generation)?!=owner || p.dxil.is_null()
+         || !(4..=MAX_SHADER).contains(&(p.bytes as usize))
+         || !(1..=w/4).contains(&p.groups_x) || !(1..=h/4).contains(&p.groups_y)
+-        || p.constant_bytes==0{return Err(Stop::Layout);}
+-    let constants=p.constants.get(..p.constant_bytes as usize).ok_or(Stop::Layout)?;
++        || p.constant_bytes==0{return Err(Stop::layout("bc4-provider-packet-shape"));}
++    let constants=p.constants.get(..p.constant_bytes as usize).ok_or(Stop::layout("bc4-provider-constants"))?;
+     // SAFETY: immutable bytes in the held reviewed SDK module; immediate owned copy.
+     let code=unsafe{std::slice::from_raw_parts(p.dxil,p.bytes as usize)};
+     if !code.starts_with(b"DXBC") || blake3::hash(code).as_bytes()!=&bc4_shader{
+-        return Err(Stop::Layout);
++        return Err(Stop::layout("bc4-provider-dxil-pin"));
+     }
+     Ok(Packet{code:code.into(),constants:constants.into(),groups:[p.groups_x,p.groups_y]})
+ }
+@@ -64,7 +64,7 @@ fn texture_shape(a:&D3D12_RESOURCE_DESC,b:&D3D12_RESOURCE_DESC)->bool{
+         &&a.Flags==b.Flags
+ }
+ fn tracked(r:&ID3D12Resource,owner:Owner)->Result<(),Stop>{
+-    if !same_device(&r.cast()?,owner.device){return Err(Stop::Layout);} Ok(())
++    if !same_device(&r.cast().tag_api("QueryInterface","bc4")?,owner.device){return Err(Stop::layout("bc4-resource-owner"));} Ok(())
+ }
+ fn make_root(d:&ID3D12Device)->Result<ID3D12RootSignature,Stop>{
+     let ranges=[
+@@ -85,11 +85,11 @@ fn make_root(d:&ID3D12Device)->Result<ID3D12RootSignature,Stop>{
+     let mut blob=None;
+     // SAFETY: all tables and returned byte span are valid through root creation.
+     unsafe{
+-        D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&mut blob,None)?;
+-        let b=blob.ok_or(Stop::Layout)?;
++        D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&mut blob,None).tag_api("D3D12SerializeRootSignature","bc4")?;
++        let b=blob.ok_or(Stop::layout("bc4-root-null-blob"))?;
+         let p=b.GetBufferPointer().cast::<u8>();
+-        if p.is_null() || b.GetBufferSize()==0{return Err(Stop::Layout);}
+-        Ok(d.CreateRootSignature(0,std::slice::from_raw_parts(p,b.GetBufferSize()))?)
++        if p.is_null() || b.GetBufferSize()==0{return Err(Stop::layout("bc4-root-empty-blob"));}
++        Ok(d.CreateRootSignature(0,std::slice::from_raw_parts(p,b.GetBufferSize())).tag_api("CreateRootSignature","bc4")?)
+     }
+ }
+ const READ:D3D12_RESOURCE_STATES=D3D12_RESOURCE_STATE_COPY_SOURCE;
+@@ -113,15 +113,15 @@ fn record(host:&Host,owner:Owner,rgba:&ID3D12Resource,p:&Packet,w:u32,h:u32)->Re
+     tracked(rgba,owner)?;
+     // SAFETY: exact valid native resource descriptions, retained handles, and no submission in record.
+     unsafe{
+-        if !texture_shape(&rgba.GetDesc(),&linear_desc){return Err(Stop::Layout);}
++        if !texture_shape(&rgba.GetDesc(),&linear_desc){return Err(Stop::layout("bc4-linear-rgba-resource-shape"));}
+         let footprints=|desc:&D3D12_RESOURCE_DESC|->Result<_,Stop>{
+             let mut placed=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+             let (mut n,mut row,mut len)=(0,0,0);
+             d.GetCopyableFootprints(desc,0,1,0,Some(&mut placed),Some(&mut n),Some(&mut row),Some(&mut len));
+             let f=placed.Footprint;
+             if f.Format!=desc.Format|| u64::from(f.Width)!=desc.Width || f.Height!=desc.Height
+-                || f.Depth!=1{return Err(Stop::Layout);}
+-            let rows=BlockRows::new(w,h,placed.Offset,f.RowPitch,n,row,len).ok_or(Stop::Layout)?;
++                || f.Depth!=1{return Err(Stop::layout("bc4-native-footprint-shape"));}
++            let rows=BlockRows::new(w,h,placed.Offset,f.RowPitch,n,row,len).ok_or(Stop::layout("bc4-native-footprint-rows"))?;
+             Ok((placed,rows,len))
+         };
+         let (block_fp,rows,typed_total)=footprints(&block_desc)?;
+@@ -129,11 +129,11 @@ fn record(host:&Host,owner:Owner,rgba:&ID3D12Resource,p:&Packet,w:u32,h:u32)->Re
+         // Each typed footprint follows its own exact format. The transfer shares only byte rows.
+         // Never reinterpret the source/destination texture resources in a direct copy.
+         if rows!=bc4_rows||typed_total!=bc4_total||typed_total==0||typed_total>TYPED_SCRATCH_MAX{
+-            return Err(Stop::Layout);
++            return Err(Stop::layout("bc4-typed-native-byte-layout"));
+         }
+         let bytes=typed_total;
+-        let blocks=committed(d,D3D12_HEAP_TYPE_DEFAULT,&block_desc,UAV)?;
+-        let native=committed(d,D3D12_HEAP_TYPE_DEFAULT,&bc4_desc,WRITE)?;
++        let blocks=committed(d,D3D12_HEAP_TYPE_DEFAULT,&block_desc,UAV).map_err(|e|e.target("bc4-uav-blocks"))?;
++        let native=committed(d,D3D12_HEAP_TYPE_DEFAULT,&bc4_desc,WRITE).map_err(|e|e.target("bc4-native-texture"))?;
+         let scratch=committed(d,D3D12_HEAP_TYPE_DEFAULT,&buffer(bytes),WRITE)?;
+         let alloc_size=p.constants.len().div_ceil(256)*256;
+         let constant=upload_buffer(d,alloc_size)?;
+@@ -142,14 +142,14 @@ fn record(host:&Host,owner:Owner,rgba:&ID3D12Resource,p:&Packet,w:u32,h:u32)->Re
+         let pso:ID3D12PipelineState=d.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+             pRootSignature:ManuallyDrop::new(Some(std::mem::transmute_copy(&root))),
+             CS:D3D12_SHADER_BYTECODE{pShaderBytecode:p.code.as_ptr().cast(),BytecodeLength:p.code.len()},
+-            ..Default::default()})?;
+-        let heap=|n,flags|->Result<ID3D12DescriptorHeap,Stop>{
++            ..Default::default()}).tag_api("CreateComputePipelineState","bc4-pso")?;
++        let heap=|n,flags,target|->Result<ID3D12DescriptorHeap,Stop>{
+             Ok(d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+-                NumDescriptors:n,Flags:flags,NodeMask:0})?)
++                NumDescriptors:n,Flags:flags,NodeMask:0}).tag_api("CreateDescriptorHeap",target)?)
+         };
+-        let visible=heap(2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+-        let clear=heap(1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+-        let native_srv=heap(1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
++        let visible=heap(2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,"bc4-visible-heap")?;
++        let clear=heap(1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,"bc4-clear-heap")?;
++        let native_srv=heap(1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,"bc4-cpu-srv-heap")?;
+         let cb=constant.GetGPUVirtualAddress();
+         let stride=d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+         let s=visible.GetCPUDescriptorHandleForHeapStart();
+@@ -157,10 +157,10 @@ fn record(host:&Host,owner:Owner,rgba:&ID3D12Resource,p:&Packet,w:u32,h:u32)->Re
+         let c=clear.GetCPUDescriptorHandleForHeapStart();
+         let n=native_srv.GetCPUDescriptorHandleForHeapStart();
+         if stride==0||s.ptr==0||g.ptr==0||c.ptr==0||n.ptr==0||cb==0||cb%256!=0{
+-            return Err(Stop::Layout);
++            return Err(Stop::layout("bc4-resource-heap-or-cbv"));
+         }
+-        let out=D3D12_CPU_DESCRIPTOR_HANDLE{ptr:s.ptr.checked_add(stride).ok_or(Stop::Layout)?};
+-        let gout=D3D12_GPU_DESCRIPTOR_HANDLE{ptr:g.ptr.checked_add(stride as u64).ok_or(Stop::Layout)?};
++        let out=D3D12_CPU_DESCRIPTOR_HANDLE{ptr:s.ptr.checked_add(stride).ok_or(Stop::layout("bc4-heap-cpu-offset"))?};
++        let gout=D3D12_GPU_DESCRIPTOR_HANDLE{ptr:g.ptr.checked_add(stride as u64).ok_or(Stop::layout("bc4-heap-gpu-offset"))?};
+         let srv=|format|D3D12_SHADER_RESOURCE_VIEW_DESC{Format:format,ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,
+             Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+             Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0{Texture2D:D3D12_TEX2D_SRV{MipLevels:1,..Default::default()}}};
+@@ -186,8 +186,8 @@ fn record(host:&Host,owner:Owner,rgba:&ID3D12Resource,p:&Packet,w:u32,h:u32)->Re
+         for r in [&native,&blocks,&scratch,&constant].into_iter().chain(rb.iter()).chain(seeds.iter()){
+             tracked(r,owner)?;
+         }
+-        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+-        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,&pso)?;
++        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).tag_api("CreateCommandAllocator","bc4-allocator")?;
++        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,&pso).tag_api("CreateCommandList","bc4-list")?;
+         let borrow=|r:&ID3D12Resource|ManuallyDrop::new(Some(std::mem::transmute_copy(r)));
+         let image=|r:&ID3D12Resource|D3D12_TEXTURE_COPY_LOCATION{pResource:borrow(r),
+             Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+@@ -234,8 +234,8 @@ fn record(host:&Host,owner:Owner,rgba:&ID3D12Resource,p:&Packet,w:u32,h:u32)->Re
+         transition(&native,WRITE,READ);
+         list.CopyTextureRegion(&image_buffer(&rb[4],bc4_fp),0,0,0,&image(&native),None);
+         transition(&native,READ,COMPUTE|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+-        list.Close()?;
+-        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE)?;
++        list.Close().tag_api("Close","bc4")?;
++        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE).tag_api("CreateFence","bc4-fence")?;
+         Ok(TypedWork{native,native_srv,rb,rows,bytes,_linear:rgba.clone(),_scratch:scratch,_blocks:blocks,_seeds:seeds,
+             _constant:constant,_root:root,_pso:pso,_visible:visible,_clear:clear,_allocator:allocator,list,fence})
+     }
+@@ -258,7 +258,7 @@ impl<'a,'link> Pending<'a,'link>{
+     /// Must be called outside renderer registry locks. Failure preserves BCn.
+     pub(crate) fn stage_bc4(self,generation:NonZeroU64,rt:&ReviewedRuntime<'_>,
+           approved_bc4:&ReviewedBc4Kernel)->Result<PendingBc4<'a,'link>,Stop>{
+-        if self.pass.scope!=AssetScope::TitleQualified {return Err(Stop::Layout);}
++        if self.pass.scope!=AssetScope::TitleQualified {return Err(Stop::layout("bc4-title-stage-scope"));}
+         let e=self.evidence(generation)?;
+         self.stage_bc4_scoped(generation,rt,approved_bc4,e)
+     }
+@@ -266,7 +266,7 @@ impl<'a,'link> Pending<'a,'link>{
+     #[cfg(feature = "v8-ntc-stable620-engineering")]
+     pub(crate) fn stage_bc4_off_title(self,generation:NonZeroU64,rt:&ReviewedRuntime<'_>,
+           approved_bc4:&ReviewedBc4Kernel)->Result<PendingBc4<'a,'link>,Stop>{
+-        if self.pass.scope!=AssetScope::EngineeringOnly {return Err(Stop::Layout);}
++        if self.pass.scope!=AssetScope::EngineeringOnly {return Err(Stop::layout("bc4-engineering-stage-scope"));}
+         let (e,_diagnostic)=self.engineering_evidence(generation)?;
+         self.stage_bc4_scoped(generation,rt,approved_bc4,e)
+     }
+@@ -275,10 +275,10 @@ impl<'a,'link> Pending<'a,'link>{
+             approved_bc4:&ReviewedBc4Kernel,e:super::LinearEvidence<'link>)->Result<PendingBc4<'a,'link>,Stop>{
+         let source=self.pass.original;
+         if e.scope!=self.pass.scope || !output_shape(source.width,source.height,source.mips,self.pass.mip){
+-            return Err(Stop::Layout);
++            return Err(Stop::layout("bc4-output-shape"));
+         }
+         let host=self.host;
+-        let w=self.owned.as_ref().ok_or(Stop::Layout)?;
++        let w=self.owned.as_ref().ok_or(Stop::layout("bc4-linear-owner-absent"))?;
+         let p=verified_pass(host,rt,e.owner,generation,source.width,source.height,approved_bc4.0)?;
+         let bc4=record(host,e.owner,&w._rgba,&p,source.width,source.height)?;
+         // No race through a descendant helper between creating new handles and Execute.
+@@ -297,10 +297,10 @@ impl Drop for Mapping<'_>{
+     }
+ }
+ fn mapped_copy(r:&ID3D12Resource,bytes:u64)->Result<Box<[u8]>,Stop>{
+-    let end=usize::try_from(bytes).map_err(|_|Stop::Layout)?;
++    let end=usize::try_from(bytes).map_err(|_|Stop::layout("bc4-readback-size"))?;
+     let mut data=std::ptr::null_mut();
+     // SAFETY: caller proved exact private fence and bounded READBACK width.
+-    unsafe{r.Map(0,Some(&D3D12_RANGE{Begin:0,End:end}),Some(&mut data))?;}
++    unsafe{r.Map(0,Some(&D3D12_RANGE{Begin:0,End:end}),Some(&mut data)).tag_api("Map","bc4-readback")?;}
+     let _map=Mapping(r);
+     if data.is_null(){return Err(Stop::ReadbackMismatch);}
+     // SAFETY: exact bounded allocation, paired Map is retained until copy completes.
+@@ -374,7 +374,7 @@ impl<'link> PendingBc4<'_,'link> {
+         let b=h.bc4.rb.iter().map(|r|mapped_copy(r,h.bc4.bytes)).collect::<Result<Vec<_>,_>>()?;
+         let final_bytes=h.bc4.rows.no_omission([&b[0],&b[2]],[&b[1],&b[3]],&b[4]).ok_or(Stop::ReadbackMismatch)?;
+         let (w,hg)=(pass.original.width,pass.original.height);
+-        let original=h.linear.owned.as_ref().ok_or(Stop::Layout)?;
++        let original=h.linear.owned.as_ref().ok_or(Stop::layout("bc4-linear-original-owner-absent"))?;
+         if !original.control.matches(pass.original.source,0,[w,hg]){return Err(Stop::ReadbackMismatch);}
+         let prior=Bc4::new(w,hg,original.control.encoded()).ok_or(Stop::ReadbackMismatch)?;
+         let next=Bc4::new(w,hg,&final_bytes).ok_or(Stop::ReadbackMismatch)?;
+diff --git a/crates/larp-gpu/src/stable_ntc/dispatch.rs b/crates/larp-gpu/src/stable_ntc/dispatch.rs
+index 1700e3e..99ade36 100644
+--- a/crates/larp-gpu/src/stable_ntc/dispatch.rs
++++ b/crates/larp-gpu/src/stable_ntc/dispatch.rs
+@@ -22,11 +22,38 @@ impl Drop for Slot {
+ 
+ #[derive(Debug)]
+ pub(crate) enum Stop {
+-    Busy, Host(Hold), Layout, Api(windows::core::Error), ExecuteUncertain,
++    Busy, Host(Hold), Layout, LayoutAt(super::layout_diagnostic::LayoutIssue), Api(super::api_diagnostic::ApiReport), ExecuteUncertain,
+     Wait(Wait), ReadbackMismatch,
+ }
+ impl From<windows::core::Error> for Stop {
+-    fn from(e: windows::core::Error) -> Self { Self::Api(e) }
++    fn from(e: windows::core::Error) -> Self { Self::from_api(e,"unclassified","unclassified") }
++}
++impl Stop {
++    fn from_api(e:windows::core::Error,call:&'static str,target:&'static str)->Self {
++        Self::Api(super::api_diagnostic::ApiReport::new(e.code().0,call,target))
++    }
++    pub(in crate::stable_ntc) fn layout(site:&'static str)->Self {
++        Self::LayoutAt(super::layout_diagnostic::LayoutIssue::new(site))
++    }
++    pub(in crate::stable_ntc) fn at(self,phase:&'static str)->Self {
++        match self {Self::Api(r)=>Self::Api(r.at(phase)),Self::LayoutAt(r)=>Self::LayoutAt(r.at(phase)),
++            Self::Layout=>Self::LayoutAt(super::layout_diagnostic::LayoutIssue::new("unclassified").at(phase)),
++            other=>other}
++    }
++    pub(in crate::stable_ntc) fn target(self,target:&'static str)->Self {
++        match self { Self::Api(r)=>Self::Api(r.target(target)),other=>other }
++    }
++    pub(in crate::stable_ntc) fn heap(self,tier:i32,p:u32,n:u32)->Self {
++        match self { Self::Api(r)=>Self::Api(r.heap(tier,p,n)),other=>other }
++    }
++}
++pub(in crate::stable_ntc) trait TagApi<T>{
++    fn tag_api(self,call:&'static str,target:&'static str)->Result<T,Stop>;
++}
++impl<T> TagApi<T> for windows::core::Result<T>{
++    fn tag_api(self,call:&'static str,target:&'static str)->Result<T,Stop>{
++        self.map_err(|e|Stop::from_api(e,call,target))
++    }
+ }
+ impl From<Hold> for Stop {
+     fn from(h: Hold) -> Self { Self::Host(h) }
+@@ -90,15 +117,19 @@ pub(super) fn same_device(d: &ID3D12DeviceChild, expected: usize) -> bool {
+ 
+ pub(super) fn committed(d: &ID3D12Device, kind: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC,
+              state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource, Stop> {
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    super::lf1024_limits::charge_committed(d, kind, desc)?;
+     let heap = D3D12_HEAP_PROPERTIES { Type: kind, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+     let mut out: Option<ID3D12Resource> = None;
+     // SAFETY: local descriptors and a resource output slot are valid and live.
+-    unsafe { d.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,desc,state,None,&mut out)?; }
+-    out.ok_or(Stop::Layout)
++    unsafe { d.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,desc,state,None,&mut out).tag_api("CreateCommittedResource",match kind{
++        D3D12_HEAP_TYPE_DEFAULT=>"default-resource",D3D12_HEAP_TYPE_UPLOAD=>"upload-buffer",
++        D3D12_HEAP_TYPE_READBACK=>"readback-buffer",_=>"other-resource",})?; }
++    out.ok_or(Stop::layout("committed-returned-null"))
+ }
+ 
+ pub(super) fn upload_buffer(d:&ID3D12Device,size:usize) -> Result<ID3D12Resource,Stop> {
+-    if size==0 || size>LATENT_LIMIT { return Err(Stop::Layout); }
++    if size==0 || size>LATENT_LIMIT { return Err(Stop::layout("upload-size")); }
+     committed(d,D3D12_HEAP_TYPE_UPLOAD,&D3D12_RESOURCE_DESC {
+         Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:size as u64,Height:1,DepthOrArraySize:1,
+         MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+@@ -115,9 +146,9 @@ impl Drop for WriteMap<'_> {
+ pub(super) fn fill(resource:&ID3D12Resource,size:usize,write:impl FnOnce(&mut [u8])) -> Result<(),Stop> {
+     let mut dst=std::ptr::null_mut();
+     // SAFETY: new idle owned upload resource, no CPU reads and no submitted GPU access.
+-    unsafe { resource.Map(0,Some(&D3D12_RANGE{Begin:0,End:0}),Some(&mut dst))?; }
++    unsafe { resource.Map(0,Some(&D3D12_RANGE{Begin:0,End:0}),Some(&mut dst)).tag_api("Map","generic-upload")?; }
+     let _map=WriteMap(resource,size);
+-    if dst.is_null() { return Err(Stop::Layout); }
++    if dst.is_null() { return Err(Stop::layout("upload-map-null")); }
+     // SAFETY: this buffer was created with exactly size bytes and is uniquely written here.
+     let bytes=unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(),size) };
+     bytes.fill(0);
+@@ -127,7 +158,7 @@ pub(super) fn fill(resource:&ID3D12Resource,size:usize,write:impl FnOnce(&mut [u
+ fn make_owned_upload(d:&ID3D12Device, data:&FrozenUpload, cb:&[u8]) -> Result<OwnedStage,Stop> {
+     let [w,h,layers,mips]=data.extent;
+     let count=(layers*mips) as usize;
+-    if count==0 || data.planes.len()!=count || cb.is_empty() || cb.len()>688 { return Err(Stop::Layout); }
++    if count==0 || data.planes.len()!=count || cb.is_empty() || cb.len()>688 { return Err(Stop::layout("generic-owned-payload-shape")); }
+     let desc=D3D12_RESOURCE_DESC {
+         Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:u64::from(w),Height:h,
+         DepthOrArraySize:layers as u16,MipLevels:mips as u16,Format:DXGI_FORMAT_B4G4R4A4_UNORM,
+@@ -140,7 +171,7 @@ fn make_owned_upload(d:&ID3D12Device, data:&FrozenUpload, cb:&[u8]) -> Result<Ow
+     // SAFETY: exact subresource count and typed arrays of that size on the existing device.
+     unsafe { d.GetCopyableFootprints(&desc,0,count as u32,0,Some(layouts.as_mut_ptr()),
+         Some(rows.as_mut_ptr()),Some(bytes.as_mut_ptr()),Some(&mut total)); }
+-    if total==0 || total>LATENT_LIMIT as u64 { return Err(Stop::Layout); }
++    if total==0 || total>LATENT_LIMIT as u64 { return Err(Stop::layout("generic-latent-footprint-total")); }
+     let mut end=0;
+     for (i,l) in layouts.iter().enumerate() {
+         let f=l.Footprint;
+@@ -151,11 +182,11 @@ fn make_owned_upload(d:&ID3D12Device, data:&FrozenUpload, cb:&[u8]) -> Result<Ow
+         if (f.Format,f.Width,f.Height,f.Depth)!=(desc.Format,width,height,1)
+             || rows[i]!=height || bytes[i]!=active || l.Offset%512!=0 || pitch%256!=0
+             || pitch<active || l.Offset<end || data.planes[i].len() as u64!=active*u64::from(height) {
+-            return Err(Stop::Layout);
++            return Err(Stop::layout("generic-latent-footprint-row"));
+         }
+         end=l.Offset.checked_add(u64::from(height-1)*pitch).and_then(|n|n.checked_add(active))
+-            .ok_or(Stop::Layout)?;
+-        if end>total { return Err(Stop::Layout); }
++            .ok_or(Stop::layout("generic-latent-footprint-overflow"))?;
++        if end>total { return Err(Stop::layout("generic-latent-footprint-bounds")); }
+     }
+     let latent_upload=upload_buffer(d,total as usize)?;
+     fill(&latent_upload,total as usize,|dst| {
+@@ -167,7 +198,7 @@ fn make_owned_upload(d:&ID3D12Device, data:&FrozenUpload, cb:&[u8]) -> Result<Ow
+             }
+         }
+     })?;
+-    let latents=committed(d,D3D12_HEAP_TYPE_DEFAULT,&desc,D3D12_RESOURCE_STATE_COPY_DEST)?;
++    let latents=committed(d,D3D12_HEAP_TYPE_DEFAULT,&desc,D3D12_RESOURCE_STATE_COPY_DEST).map_err(|e|e.target("generic-latent-array"))?;
+     let weights=upload_buffer(d,data.weights.len())?;
+     fill(&weights,data.weights.len(),|d|d.copy_from_slice(&data.weights))?;
+     let cb_size=cb.len().div_ceil(256)*256;
+@@ -208,11 +239,11 @@ fn make_root(d:&ID3D12Device) -> Result<ID3D12RootSignature,Stop> {
+     let mut blob=None;
+     // SAFETY: all pointed-to root descriptors and the returned blob live through creation.
+     unsafe {
+-        D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&mut blob,None)?;
+-        let b=blob.ok_or(Stop::Layout)?;
++        D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&mut blob,None).tag_api("D3D12SerializeRootSignature","generic")?;
++        let b=blob.ok_or(Stop::layout("generic-root-null-blob"))?;
+         let ptr=b.GetBufferPointer().cast::<u8>();
+-        if ptr.is_null() || b.GetBufferSize()==0 { return Err(Stop::Layout); }
+-        Ok(d.CreateRootSignature(0,std::slice::from_raw_parts(ptr,b.GetBufferSize()))?)
++        if ptr.is_null() || b.GetBufferSize()==0 { return Err(Stop::layout("generic-root-empty-blob")); }
++        Ok(d.CreateRootSignature(0,std::slice::from_raw_parts(ptr,b.GetBufferSize())).tag_api("CreateRootSignature","generic")?)
+     }
+ }
+ 
+@@ -223,10 +254,10 @@ fn record(host: &Host, pass: &PreparedDp4a<'_>, generation: NonZeroU64, control:
+     let w=(pass.original.width >> pass.mip).max(1);
+     let h=(pass.original.height >> pass.mip).max(1);
+     if !control.matches(pass.original.source,pass.mip,[w,h])
+-        || u64::from(w)*u64::from(h)*16 > MAX_BYTES { return Err(Stop::Layout); }
++        || u64::from(w)*u64::from(h)*16 > MAX_BYTES { return Err(Stop::layout("generic-original-proof-or-size")); }
+     let input=make_owned_upload(d,&pass.upload,cb)?;
+     for object in [&input.latents,&input.weights,&input.constant,&input.latent_upload] {
+-        if !same_device(&object.cast()?,pass.owner.device) { return Err(Stop::Layout); }
++        if !same_device(&object.cast().tag_api("QueryInterface","generic")?,pass.owner.device) { return Err(Stop::layout("generic-upload-resource-owner")); }
+     }
+     let desc=D3D12_RESOURCE_DESC { Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+         Width:u64::from(w),Height:h,DepthOrArraySize:1,MipLevels:1,
+@@ -242,37 +273,37 @@ fn record(host: &Host, pass: &PreparedDp4a<'_>, generation: NonZeroU64, control:
+             || weights.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || weights.Width==0
+             || weights.Width%4!=0 || weights.Width/4>u64::from(u32::MAX)
+             || constants.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || constants.Width<cb.len().div_ceil(256) as u64*256
+-            || cbv==0 || cbv%256!=0 { return Err(Stop::Layout); }
++            || cbv==0 || cbv%256!=0 { return Err(Stop::layout("generic-input-views-or-cbv")); }
+         let mut layout=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+         let (mut count,mut row,mut total)=(0,0,0);
+         d.GetCopyableFootprints(&desc,0,1,0,Some(&mut layout),Some(&mut count),Some(&mut row),Some(&mut total));
+         let f=layout.Footprint;
+-        if (f.Format,f.Width,f.Height,f.Depth)!=(desc.Format,w,h,1) { return Err(Stop::Layout); }
+-        let rows=Rows::new(w,h,layout.Offset,f.RowPitch,row,count,total).ok_or(Stop::Layout)?;
+-        let rgba=committed(d,D3D12_HEAP_TYPE_DEFAULT,&desc,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
++        if (f.Format,f.Width,f.Height,f.Depth)!=(desc.Format,w,h,1) { return Err(Stop::layout("generic-rgba-footprint")); }
++        let rows=Rows::new(w,h,layout.Offset,f.RowPitch,row,count,total).ok_or(Stop::layout("generic-rgba-readback-rows"))?;
++        let rgba=committed(d,D3D12_HEAP_TYPE_DEFAULT,&desc,D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(|e|e.target("generic-rgba-output"))?;
+         let readback=committed(d,D3D12_HEAP_TYPE_READBACK,&D3D12_RESOURCE_DESC {
+             Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:total,Height:1,DepthOrArraySize:1,MipLevels:1,
+             SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+-        },D3D12_RESOURCE_STATE_COPY_DEST)?;
++        },D3D12_RESOURCE_STATE_COPY_DEST).map_err(|e|e.target("generic-rgba-readback"))?;
+         let root=make_root(d)?;
+         let pipeline:ID3D12PipelineState=d.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+             // The descriptor borrows this root; Work retains the real reference.
+             pRootSignature:ManuallyDrop::new(Some(std::mem::transmute_copy(&root))),
+             CS:D3D12_SHADER_BYTECODE{pShaderBytecode:shader.as_ptr().cast(),BytecodeLength:shader.len()},
+             ..Default::default()
+-        })?;
++        }).tag_api("CreateComputePipelineState","generic-pipeline")?;
+         let heap_type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+         let heap:ID3D12DescriptorHeap=d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+             Type:heap_type,NumDescriptors:3,Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,NodeMask:0,
+-        })?;
++        }).tag_api("CreateDescriptorHeap","generic-heap")?;
+         let i=d.GetDescriptorHandleIncrementSize(heap_type) as usize;
+         let at=heap.GetCPUDescriptorHandleForHeapStart().ptr;
+         let gpu=heap.GetGPUDescriptorHandleForHeapStart().ptr;
+-        let last=i.checked_mul(2).ok_or(Stop::Layout)?;
++        let last=i.checked_mul(2).ok_or(Stop::layout("generic-descriptor-stride-overflow"))?;
+         if i==0 || at==0 || gpu==0 || at.checked_add(last).is_none() {
+-            return Err(Stop::Layout);
++            return Err(Stop::layout("generic-descriptor-heap-address"));
+         }
+-        let output_gpu=gpu.checked_add(last as u64).ok_or(Stop::Layout)?;
++        let output_gpu=gpu.checked_add(last as u64).ok_or(Stop::layout("generic-output-descriptor-overflow"))?;
+         let cv=|n:usize| D3D12_CPU_DESCRIPTOR_HANDLE{ptr:at+n*i};
+         d.CreateShaderResourceView(&input.latents,Some(&D3D12_SHADER_RESOURCE_VIEW_DESC{
+             Format:lat.Format,ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+@@ -288,7 +319,7 @@ fn record(host: &Host, pass: &PreparedDp4a<'_>, generation: NonZeroU64, control:
+         }),cv(1));
+         let clear_heap:ID3D12DescriptorHeap=d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+             Type:heap_type,NumDescriptors:1,Flags:D3D12_DESCRIPTOR_HEAP_FLAG_NONE,NodeMask:0,
+-        })?;
++        }).tag_api("CreateDescriptorHeap","generic-clear-heap")?;
+         let cpu_uav=clear_heap.GetCPUDescriptorHandleForHeapStart();
+         let uav=D3D12_UNORDERED_ACCESS_VIEW_DESC{
+             Format:desc.Format,ViewDimension:D3D12_UAV_DIMENSION_TEXTURE2D,
+@@ -296,8 +327,8 @@ fn record(host: &Host, pass: &PreparedDp4a<'_>, generation: NonZeroU64, control:
+         };
+         d.CreateUnorderedAccessView(&rgba,None,Some(&uav),cv(2));
+         d.CreateUnorderedAccessView(&rgba,None,Some(&uav),cpu_uav);
+-        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+-        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,&pipeline)?;
++        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).tag_api("CreateCommandAllocator","generic-allocator")?;
++        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,&pipeline).tag_api("CreateCommandList","generic-list")?;
+         list.SetDescriptorHeaps(&[Some(heap.clone())]);
+         list.SetComputeRootSignature(&root);
+         list.SetComputeRootConstantBufferView(0,cbv);
+@@ -339,8 +370,8 @@ fn record(host: &Host, pass: &PreparedDp4a<'_>, generation: NonZeroU64, control:
+         let src=D3D12_TEXTURE_COPY_LOCATION{pResource:borrow(&rgba),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+             Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+         list.CopyTextureRegion(&dst,0,0,0,&src,None);
+-        list.Close()?;
+-        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE)?;
++        list.Close().tag_api("Close","generic")?;
++        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE).tag_api("CreateFence","generic-fence")?;
+         Ok(Work{_slot:slot,_input:input,control:std::sync::Arc::new(control),_pipeline:pipeline,_root:root,_heap:heap,_clear_heap:clear_heap,_rgba:rgba,_allocator:allocator,
+             list,fence,readback,bytes:total as usize,rows})
+     }
+@@ -371,7 +402,7 @@ impl Drop for Mapping<'_> {
+ impl<'link> Pending<'_,'link> {
+     /// Poll without blocking or releasing on timeout/pending. Returned bytes are a hash only.
+     pub(crate) fn evidence(&self,generation:NonZeroU64) -> Result<LinearEvidence<'link>, Stop> {
+-        self.checked_evidence(generation, |_| false)
++        self.checked_evidence(generation, |_,_,_,_| false)
+     }
+ 
+     #[cfg(feature = "v8-ntc-stable620-engineering")]
+@@ -379,11 +410,34 @@ impl<'link> Pending<'_,'link> {
+        -> Result<(LinearEvidence<'link>,super::lab_policy::Quality),Stop> {
+         if self.pass.scope!=super::AssetScope::EngineeringOnly { return Err(Stop::ReadbackMismatch); }
+         let mut quality=super::lab_policy::Quality::default();
+-        let evidence=self.checked_evidence(generation,|delta| quality.push(delta));
++        let evidence=self.checked_evidence(generation,|_,_,_,delta| quality.push(delta));
+         evidence.map(|e|(e,quality))
+     }
+ 
+-    fn checked_evidence(&self,generation:NonZeroU64,mut observe:impl FnMut(f32)->bool)
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    pub(super) fn authored_r8_evidence(&self,generation:NonZeroU64,authored:&[u8])
++        -> Result<(LinearEvidence<'link>,super::lab_policy::Quality,super::lab_policy::Quality),Stop> {
++        use super::lf1024_policy::{WIDTH, HEIGHT, TEACHER_BYTES};
++        if self.pass.scope!=super::AssetScope::EngineeringOnly || authored.len() as u64!=TEACHER_BYTES
++            || self.pass.mip!=0 || (self.pass.original.width,self.pass.original.height,self.pass.original.mips)!=(WIDTH,HEIGHT,1) {
++            return Err(Stop::ReadbackMismatch);
++        }
++        let mut original_bc4=super::lab_policy::Quality::default();
++        let mut author_r8=super::lab_policy::Quality::default();
++        let evidence=self.checked_evidence(generation,|x,y,v,delta| {
++            let at=y*WIDTH as usize+x;
++            if let Some(&author)=authored.get(at) {
++                original_bc4.push(delta)&&author_r8.push((v*255.0-f32::from(author)).abs())
++            } else {false}
++        })?;
++        // Never allow an index/normalization diagnostic quirk to hide a row.
++        if original_bc4.samples!=WIDTH*HEIGHT || author_r8.samples!=WIDTH*HEIGHT {
++            return Err(Stop::ReadbackMismatch);
++        }
++        Ok((evidence,original_bc4,author_r8))
++    }
++
++    fn checked_evidence(&self,generation:NonZeroU64,mut observe:impl FnMut(usize,usize,f32,f32)->bool)
+        -> Result<LinearEvidence<'link>, Stop> {
+         let w=self.owned.as_ref().ok_or(Stop::ExecuteUncertain)?;
+         let verify=|| readback_gate(Submit::Signalled,1,ProbeFacts {
+@@ -394,7 +448,7 @@ impl<'link> Pending<'_,'link> {
+         verify()?;
+         let mut data=std::ptr::null_mut();
+         // SAFETY: completed exact private fence, full checked readback range, no GPU writers remain.
+-        unsafe { w.readback.Map(0,Some(&D3D12_RANGE{Begin:0,End:w.bytes}),Some(&mut data))?; }
++        unsafe { w.readback.Map(0,Some(&D3D12_RANGE{Begin:0,End:w.bytes}),Some(&mut data)).tag_api("Map","generic-readback").map_err(|e|e.at("generic-read"))?; }
+         let mapped=Mapping(&w.readback);
+         if data.is_null() { return Err(Stop::ReadbackMismatch); }
+         // SAFETY: readback allocation is exactly w.bytes, kept alive by Mapping and Work.
+@@ -415,7 +469,7 @@ impl<'link> Pending<'_,'link> {
+                 let original=reference.texel(x as u32,y as u32).ok_or(Stop::ReadbackMismatch)?;
+                 // Title stays strict for every pixel. Only EngineeringOnly's
+                 // private observer may retain a non-passing diagnostic result.
+-                let observed=observe((v-original).abs()*255.0);
++                let observed=observe(x,y,v,(v-original).abs()*255.0);
+                 if !observed && !reference.agrees(x as u32,y as u32,v,2.0/255.0) {
+                     return Err(Stop::ReadbackMismatch);
+                 }

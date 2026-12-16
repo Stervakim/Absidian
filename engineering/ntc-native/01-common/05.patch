@@ -1,0 +1,815 @@
+diff --git a/crates/larp-gpu/src/mip_lifetime_audit_facts.rs b/crates/larp-gpu/src/mip_lifetime_audit_facts.rs
+new file mode 100644
+index 0000000..505213f
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_lifetime_audit_facts.rs
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Observational reason ABI. There is deliberately no eligibility constructor.
++#[derive(Clone, Copy, Default)]
++pub(super) enum Route { #[default] Loaded, Mip }
++#[derive(Clone, Copy, Default)]
++pub(super) struct Facts {
++    pub(super) route: Route,
++    pub(super) format: u32,
++    pub(super) width: u64,
++    pub(super) height: u32,
++    pub(super) mips: u16,
++    pub(super) has_hosted: bool,
++    pub(super) shape: bool,
++    pub(super) no_write_flags: bool,
++    pub(super) full_mips: bool,
++    pub(super) open_changes: bool,
++    pub(super) loaded_bytes_complete: bool,
++    pub(super) objects_live: bool,
++    pub(super) source: bool,
++    pub(super) typed_srv: bool,
++    pub(super) exact_slot_srv: bool,
++    pub(super) conflict: bool,
++    pub(super) submitted: bool,
++    pub(super) escaped: bool,
++    pub(super) engine_live: bool,
++}
++
++const NO_HOSTED: u32 = 1 << 0;
++const BC4_UNORM_RESOURCE_NOT_NATIVE: u32 = 1 << 1;
++const INCOMPATIBLE_SHAPE_LAYOUT: u32 = 1 << 2;
++const NON_READ_ONLY_FLAGS: u32 = 1 << 3;
++const HOST_LAYOUT_MIPS_DIFFER: u32 = 1 << 4;
++const MULTIMIP_OUTSIDE_CURRENT_PROVIDER: u32 = 1 << 5;
++const LOADED_ORIGINAL_INCOMPLETE: u32 = 1 << 6;
++const EXACT_SOURCE_MISSING: u32 = 1 << 7;
++const LOADED_DIRECT_OBJECT_PATH: u32 = 1 << 8;
++const MIP_CAN_STREAM_WRITE_REPLACE: u32 = 1 << 9;
++const NATIVE_OBJECT_ESCAPED: u32 = 1 << 10;
++const NATIVE_OBJECT_CURRENTLY_LIVE: u32 = 1 << 11;
++const OPEN_MIP_CHANGES: u32 = 1 << 12;
++const TYPED_BC4_SRV_MISSING: u32 = 1 << 13;
++const EXACT_DESCRIPTOR_SRV_MISSING: u32 = 1 << 14;
++const SOURCE_VIEW_CONFLICT: u32 = 1 << 15;
++const EXECUTE_NOT_OBSERVED: u32 = 1 << 16;
++const NOT_ENGINE_LIVE: u32 = 1 << 17;
++// Required even when static/instantaneous metadata look ideal:
++// role, actual same-resource sampler, immutable lifetime, qualified owned NTEX.
++const MISSING_LINKED_CERTIFICATES: u32 = 0x003c_0000;
++
++impl Facts {
++    pub(super) fn reasons(self) -> u32 {
++        let mut r = MISSING_LINKED_CERTIFICATES; // invariant; zero is impossible
++        if !self.has_hosted { r |= NO_HOSTED; }
++        if self.format != 80 { r |= BC4_UNORM_RESOURCE_NOT_NATIVE; }
++        if !self.shape { r |= INCOMPATIBLE_SHAPE_LAYOUT; }
++        if !self.no_write_flags { r |= NON_READ_ONLY_FLAGS; }
++        if !self.full_mips { r |= HOST_LAYOUT_MIPS_DIFFER; }
++        if self.mips > 1 { r |= MULTIMIP_OUTSIDE_CURRENT_PROVIDER; }
++        match self.route {
++            Route::Loaded => {
++                r |= LOADED_DIRECT_OBJECT_PATH;
++                if !self.loaded_bytes_complete { r |= LOADED_ORIGINAL_INCOMPLETE; }
++                if self.objects_live { r |= NATIVE_OBJECT_CURRENTLY_LIVE; }
++            }
++            Route::Mip => { r |= MIP_CAN_STREAM_WRITE_REPLACE; }
++        }
++        if !self.source { r |= EXACT_SOURCE_MISSING; }
++        if self.escaped { r |= NATIVE_OBJECT_ESCAPED; }
++        if self.open_changes { r |= OPEN_MIP_CHANGES; }
++        if !self.typed_srv { r |= TYPED_BC4_SRV_MISSING; }
++        if !self.exact_slot_srv { r |= EXACT_DESCRIPTOR_SRV_MISSING; }
++        if self.conflict { r |= SOURCE_VIEW_CONFLICT; }
++        if !self.submitted { r |= EXECUTE_NOT_OBSERVED; }
++        if !self.engine_live { r |= NOT_ENGINE_LIVE; }
++        r
++    }
++
++    /// Input metadata resembles the current original; no readiness or authority.
++    pub(super) fn exact_original(self) -> bool {
++        const NOT_EXACT: u32 = NO_HOSTED | BC4_UNORM_RESOURCE_NOT_NATIVE | INCOMPATIBLE_SHAPE_LAYOUT
++            | NON_READ_ONLY_FLAGS | HOST_LAYOUT_MIPS_DIFFER | MULTIMIP_OUTSIDE_CURRENT_PROVIDER
++            | LOADED_ORIGINAL_INCOMPLETE | EXACT_SOURCE_MISSING | TYPED_BC4_SRV_MISSING
++            | EXACT_DESCRIPTOR_SRV_MISSING | SOURCE_VIEW_CONFLICT;
++        self.reasons() & NOT_EXACT == 0
++    }
++
++    pub(super) fn row(self, snapshot: u64, ordinal: usize) -> String {
++        let route = match self.route { Route::Loaded => "loaded", Route::Mip => "mip" };
++        format!(
++            r#"{{"type":"row","snapshot":{snapshot},"ordinal":{ordinal},"route":"{route}","format":{},"width":{},"height":{},"mips":{},"reasons":{}}}"#,
++            self.format, self.width, self.height, self.mips, self.reasons()
++        )
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Counts {
++    pub(super) live: usize,
++    loaded: usize,
++    mip: usize,
++    exact_original: usize,
++}
++impl Counts {
++    pub(super) fn observe(&mut self, f: Facts) {
++        self.live += 1;
++        match f.route { Route::Loaded => self.loaded += 1, Route::Mip => self.mip += 1 }
++        self.exact_original += usize::from(f.exact_original());
++    }
++
++    pub(super) fn summary(&self, snapshot: u64, scanned: usize) -> String {
++        format!(
++            r#"{{"type":"end","snapshot":{snapshot},"scanned":{scanned},"live":{},"loaded":{},"mip":{},"exact_original":{},"eligible":0}}"#,
++            self.live, self.loaded, self.mip, self.exact_original
++        )
++    }
++}
++
++#[cfg(test)]
++#[path = "mip_lifetime_audit_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/mip_lifetime_audit_tests.rs b/crates/larp-gpu/src/mip_lifetime_audit_tests.rs
+new file mode 100644
+index 0000000..326b02d
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_lifetime_audit_tests.rs
+@@ -0,0 +1,60 @@
++use super::*;
++fn fully_observed() -> Facts {
++    Facts {
++        route: Route::Loaded,
++        format: 80, width: 512, height: 256, mips: 1, has_hosted: true,
++        shape: true, no_write_flags: true, full_mips: true, loaded_bytes_complete: true,
++        source: true, typed_srv: true, exact_slot_srv: true,
++        submitted: true, engine_live: true, ..Facts::default()
++    }
++}
++#[test]
++fn no_escape_yet_is_never_an_immutable_certificate() {
++    let v = fully_observed();
++    assert_eq!(v.reasons(), LOADED_DIRECT_OBJECT_PATH | MISSING_LINKED_CERTIFICATES);
++    assert_eq!(Facts {escaped: true, objects_live: true, ..v}.reasons(),
++        v.reasons() | NATIVE_OBJECT_ESCAPED | NATIVE_OBJECT_CURRENTLY_LIVE);
++    assert_eq!(Facts {escaped: true, ..v}.reasons(), v.reasons() | NATIVE_OBJECT_ESCAPED);
++}
++#[test]
++fn ordinary_mip_not_exposed_via_at_handle_but_is_mutable() {
++    let v = Facts {route:Route::Mip, open_changes:true, ..fully_observed()};
++    let result=v.reasons();
++    assert_ne!(result & MIP_CAN_STREAM_WRITE_REPLACE,0);
++    assert_ne!(result & OPEN_MIP_CHANGES,0);
++    assert_eq!(result & LOADED_DIRECT_OBJECT_PATH,0);
++    assert_eq!(result & MISSING_LINKED_CERTIFICATES, MISSING_LINKED_CERTIFICATES);
++}
++#[test]
++fn stable_output_does_not_make_multimip_or_reinterpreted_view_eligible() {
++    let v=Facts{format:79, mips:10, exact_slot_srv:false, engine_live:false,..fully_observed()};
++    let r=v.reasons();
++    assert_ne!(r & BC4_UNORM_RESOURCE_NOT_NATIVE,0);
++    assert_ne!(r & MULTIMIP_OUTSIDE_CURRENT_PROVIDER,0);
++    assert_ne!(r & EXACT_DESCRIPTOR_SRV_MISSING,0);
++    assert_ne!(r & NOT_ENGINE_LIVE,0);
++    assert_eq!(r & TYPED_BC4_SRV_MISSING,0);
++    assert_eq!(r & EXECUTE_NOT_OBSERVED,0);
++}
++#[test]
++fn missing_conflicting_and_unfinished_facts_separate() {
++    let n=Facts{conflict:true, ..Facts::default()}.reasons();
++    for bit in [
++        NO_HOSTED, INCOMPATIBLE_SHAPE_LAYOUT, NON_READ_ONLY_FLAGS, HOST_LAYOUT_MIPS_DIFFER,
++        LOADED_ORIGINAL_INCOMPLETE, EXACT_SOURCE_MISSING, TYPED_BC4_SRV_MISSING,
++        SOURCE_VIEW_CONFLICT, EXECUTE_NOT_OBSERVED, NOT_ENGINE_LIVE,
++    ] {assert_ne!(n & bit,0, "missing reason {bit:#x}");}
++}
++#[test]
++fn no_record_cap_or_pointer_like_identity_in_accounting() {
++    let mut counts=Counts::default();
++    for idx in 0..10_009 { if idx%5 != 0 { counts.observe(fully_observed()); } }
++    assert_eq!(counts.live,8007);
++    assert_eq!(counts.loaded,8007);
++    assert_eq!(counts.mip,0);
++    assert_eq!(counts.exact_original,8007);
++    assert_eq!(fully_observed().row(2, 8007),
++        r#"{"type":"row","snapshot":2,"ordinal":8007,"route":"loaded","format":80,"width":512,"height":256,"mips":1,"reasons":3932416}"#);
++    assert_eq!(counts.summary(2,10_009),
++        r#"{"type":"end","snapshot":2,"scanned":10009,"live":8007,"loaded":8007,"mip":0,"exact_original":8007,"eligible":0}"#);
++}
+diff --git a/crates/larp-gpu/src/mip_loaded_route.rs b/crates/larp-gpu/src/mip_loaded_route.rs
+new file mode 100644
+index 0000000..b97de7e
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_loaded_route.rs
+@@ -0,0 +1,197 @@
++//! Disabled renderer publication: owns the exact original pair, never accepts a candidate.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use std::sync::Arc;
++
++pub(super) struct OriginalPublication<'a, H, L, U, R> {
++    hosted: &'a Arc<H>,
++    landing: &'a Arc<L>,
++    upload: U,
++    readback: R,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum OriginalDisposition {
++    Preserve,
++    DetachOnlyObsoleteLanding,
++    PublishOriginal,
++}
++
++impl<'a, H, L, U, R> OriginalPublication<'a, H, L, U, R> {
++    pub(super) fn new(hosted: &'a Arc<H>, landing: &'a Arc<L>, upload: U, readback: R) -> Self {
++        Self { hosted, landing, upload, readback }
++    }
++
++    pub(super) fn owns_landing(&self, live: &Arc<L>) -> bool { Arc::ptr_eq(live, self.landing) }
++
++    pub(super) fn owns_hosted(&self, live: Option<&Arc<H>>) -> bool {
++        live.is_some_and(|h| Arc::ptr_eq(h, self.hosted))
++    }
++
++    /// The decision is independent of CPU diagnostics and does not consult the
++    /// NTC request. Only the exact stale, still-empty landing may be retired.
++    pub(super) fn disposition(
++        &self, live_hosted: Option<&Arc<H>>, live_landing: &Arc<L>, readback_unavailable: bool,
++    ) -> OriginalDisposition {
++        if !self.owns_landing(live_landing) {
++            OriginalDisposition::Preserve
++        } else if self.owns_hosted(live_hosted) {
++            OriginalDisposition::PublishOriginal
++        } else if readback_unavailable {
++            OriginalDisposition::DetachOnlyObsoleteLanding
++        } else {
++            OriginalDisposition::Preserve
++        }
++    }
++
++    /// The caller already resolved the current handle generation under its
++    /// registry lock. Hold that lock until consuming the returned pair.
++    pub(super) fn take(self, live_hosted: Option<&Arc<H>>, live_landing: &Arc<L>) -> Option<(U, R)> {
++        if self.owns_hosted(live_hosted) && self.owns_landing(live_landing) {
++            Some((self.upload, self.readback))
++        } else {
++            None
++        }
++    }
++}
++
++pub(super) fn already_waited<L>(waited: Option<&Arc<L>>, live: &Arc<L>) -> bool {
++    waited.is_some_and(|prior| Arc::ptr_eq(prior, live))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn loaded_source_rechecks_original_and_pending_landing_before_marking() {
++        use super::super::Readback;
++        let hosted = Arc::new(1);
++        let id = Arc::new(77);
++        let owner = (0, id.clone(), hosted.clone());
++        let upload = Readback::Upload((), None);
++        let current = |o: Option<&(u32, Arc<i32>, Arc<i32>)>, pending| upload.source_owner(o, pending, &id, &hosted);
++        assert!(current(Some(&owner), false));
++        assert!(!current(Some(&owner), true));
++        assert!(!current(None, false));
++        assert!(!current(Some(&(0, Arc::new(77), hosted.clone())), false));
++        assert!(!current(Some(&(0, id.clone(), Arc::new(1))), false));
++        assert!(!current(Some(&(1, id.clone(), hosted.clone())), false));
++    }
++
++    #[test]
++    fn loaded_source_rejects_incomplete_missing_and_superseded_card_owners() {
++        use super::super::Readback;
++        let hosted = Arc::new(1);
++        let id = Arc::new(77);
++        let owner = (0, id.clone(), hosted.clone());
++        let current = |r: &Readback<_, ()>| r.source_owner(Some(&owner), false, &id, &hosted);
++        assert!(!current(&Readback::Unavailable));
++        let mut partial = Readback::Upload((), Some(vec![0].into_boxed_slice()));
++        assert!(!current(&partial));
++        partial.submitted(&hosted);
++        assert!(!current(&partial));
++        let mut full = Readback::Upload((), None);
++        full.submitted(&hosted);
++        assert!(current(&full));
++        full.submitted(&Arc::new(1));
++        assert!(!current(&full));
++    }
++
++    #[test]
++    fn moves_the_original_owners_together() {
++        let h = Arc::new(1);
++        let l = Arc::new(2);
++        let upload = Box::new([1u8, 2]);
++        let readback = Box::new([3u8, 4]);
++        let ids = (upload.as_ptr(), readback.as_ptr());
++        let (u, r) = OriginalPublication::new(&h, &l, upload, readback)
++            .take(Some(&h.clone()), &l.clone()).unwrap();
++        assert_eq!((u.as_ptr(), r.as_ptr()), ids);
++    }
++
++    #[test]
++    fn late_foreign_landing_does_not_detach_or_replace_the_original() {
++        use super::super::Readback;
++        let hosted = Arc::new(1);
++        let landed = Arc::new(2);
++        let another_landing = Arc::new(2);
++        let original = OriginalPublication::new(&hosted, &landed, (), ());
++        let mut current = Readback::<i32, ()>::Upload((), Some(vec![7].into_boxed_slice()));
++        current.submitted(&hosted);
++        assert_eq!(
++            original.disposition(Some(&hosted), &another_landing, false),
++            OriginalDisposition::Preserve,
++        );
++        assert_eq!(
++            original.disposition(Some(&hosted), &another_landing, true),
++            OriginalDisposition::Preserve,
++        );
++        assert!(current.on_card(&hosted));
++        assert!(original.take(Some(&hosted), &another_landing).is_none());
++    }
++
++    #[test]
++    fn late_wrong_host_preserves_card_and_detaches_only_exact_empty_landing() {
++        use super::super::Readback;
++        let hosted = Arc::new(1);
++        let another_host = Arc::new(1);
++        let landed = Arc::new(2);
++        let original = OriginalPublication::new(&hosted, &landed, (), ());
++        let current = Readback::<i32, ()>::Card(another_host.clone(), None);
++        assert_eq!(original.disposition(Some(&another_host), &landed, false),
++            OriginalDisposition::Preserve);
++        assert_eq!(original.disposition(Some(&another_host), &landed, true),
++            OriginalDisposition::DetachOnlyObsoleteLanding);
++        assert_eq!(original.disposition(None, &landed, false),
++            OriginalDisposition::Preserve);
++        assert!(current.on_card(&another_host));
++        assert!(!current.on_card(&hosted));
++        assert!(original.take(Some(&another_host), &landed).is_none());
++    }
++
++    #[test]
++    fn advisory_cannot_upgrade_stale_or_cancel_owned_original_publication() {
++        use super::super::mip_ntc_admission::{choose, Input, OriginalPhase, Reason, Source};
++        let hosted = Arc::new(1);
++        let landing = Arc::new(2);
++        let pending = OriginalPublication::new(&hosted, &landing, 3, 4);
++        let diagnostic = choose(true, || None).unwrap();
++        assert_eq!(diagnostic.classify(Input::Stale), Reason::Stale);
++        assert_eq!(diagnostic.classify(Input::Original(OriginalPhase::Complete(
++            Source { format: 80, width: 512, height: 256, mips: 10 }
++        ))), Reason::ProviderUnavailable);
++        assert_eq!(pending.disposition(Some(&hosted), &landing, true),
++            OriginalDisposition::PublishOriginal);
++        assert_eq!(pending.take(Some(&hosted), &landing), Some((3,4)));
++    }
++
++    #[test]
++    fn late_landing_and_obsolete_host_refuse_even_with_equal_values() {
++        let h = Arc::new(1);
++        let l = Arc::new(2);
++        let same_value_host = Arc::new(1);
++        let same_value_landing = Arc::new(2);
++        assert!(OriginalPublication::new(&h, &l, (), ()).take(Some(&h), &same_value_landing).is_none());
++        assert!(OriginalPublication::new(&h, &l, (), ()).take(Some(&same_value_host), &l).is_none());
++        assert!(OriginalPublication::new(&h, &l, (), ()).take(None, &l).is_none());
++    }
++}
++
++// Detached request/observation checks only, no production call site.
++#[cfg(test)]
++#[path = "mip_route_policy.rs"]
++mod policy;
++
++#[cfg(test)]
++pub(super) trait OriginalCheck<H, U> {
++    fn complete(&self, hosted: &Arc<H>, upload: &U, mip: u16, slice: u16) -> bool;
++}
++
++#[cfg(test)]
++pub(super) fn complete_footprints<F: PartialEq>(
++    levels: u16, mip: u16, slice: u16, upload: &[(u32, F)], readback: &[(u32, F)],
++) -> bool {
++    (1..=16).contains(&levels) && mip < levels && slice == 0
++        && upload.len() == usize::from(levels) && upload == readback
++        && upload.iter().enumerate().all(|(i, (sub, _))| *sub == i as u32)
++}
+diff --git a/crates/larp-gpu/src/mip_native_custody.rs b/crates/larp-gpu/src/mip_native_custody.rs
+new file mode 100644
+index 0000000..a30bf31
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_native_custody.rs
+@@ -0,0 +1,35 @@
++//! Ownership checks shared by actual loaded readback and streamed uploads.
++//! No candidate publication, device calls, sampling or fence authority.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use std::sync::Arc;
++
++#[inline]
++pub(super) fn exact_shown<H>(
++    current: Option<&Arc<H>>, executed: &Arc<H>, detile_pending: bool,
++) -> bool {
++    !detile_pending && current.is_some_and(|h| Arc::ptr_eq(h, executed))
++}
++
++/// record_in has already checked the generation encoded in the handle.
++/// Never compare descriptions, addresses or the id alone, and never let a
++/// returned worker replace content from a new owner. A read may land before
++/// the caller has finished issuing the rest of the original change.
++#[inline]
++pub(super) fn exact_change<S, H>(
++    live_id: u64,
++    outstanding: u32,
++    found_in_store: bool,
++    live_shape: Option<&Arc<S>>,
++    live_hosted: Option<&Arc<H>>,
++    issued_id: u64,
++    issued_shape: &Arc<S>,
++    issued_hosted: &Arc<H>,
++) -> bool {
++    live_id == issued_id && outstanding != 0 && !found_in_store
++        && live_shape.is_some_and(|s| Arc::ptr_eq(s, issued_shape))
++        && live_hosted.is_some_and(|h| Arc::ptr_eq(h, issued_hosted))
++}
++
++#[cfg(test)]
++#[path = "mip_native_custody_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/mip_native_custody_tests.rs b/crates/larp-gpu/src/mip_native_custody_tests.rs
+new file mode 100644
+index 0000000..36975df
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_native_custody_tests.rs
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::*;
++use std::cell::Cell;
++
++#[test]
++fn page_number_or_like_for_like_texture_is_not_the_owner() {
++    let source=Arc::new(4);
++    let same_value_other=Arc::new(4);
++    assert!(!exact_shown(Some(&source),&same_value_other,false));
++    assert!(!exact_shown(None,&source,false));
++    assert!(!exact_shown(Some(&source),&source,true)); // original detile pending
++    assert!(exact_shown(Some(&source.clone()),&source,false));
++}
++
++#[test]
++fn a_transfer_needs_the_current_open_change_and_both_owned_objects() {
++    let shape=Arc::new(8);
++    let host=Arc::new(9);
++    let other_shape=Arc::new(8);
++    let other_host=Arc::new(9);
++    // The title can still be issuing other reads (not yet "issued").
++    let check=|id,open,found,s,h| {
++        exact_change(id,open,found,s,h,7,&shape,&host)
++    };
++    assert!(check(7,1,false,Some(&shape),Some(&host)));
++    assert!(check(7,3,false,Some(&shape),Some(&host)));
++    assert!(!check(8,1,false,Some(&shape),Some(&host)));
++    assert!(!check(7,0,false,Some(&shape),Some(&host)));
++    assert!(!check(7,1,true,Some(&shape),Some(&host)));
++    assert!(!check(7,1,false,Some(&other_shape),Some(&host)));
++    assert!(!check(7,1,false,Some(&shape),Some(&other_host)));
++    assert!(!check(7,1,false,None,Some(&host)));
++    assert!(!check(7,1,false,Some(&shape),None));
++}
++
++#[test]
++fn late_copy_cannot_replace_the_readback_owner_or_steal_an_upload() {
++    use super::super::Readback;
++    let original=Arc::new(1);
++    let replacement=Arc::new(1);
++    let unrelated=Arc::new(1);
++    let mut image=Readback::Upload(Box::new(123u32),None);
++    assert!(!image.exact_submit(Some(&original),&unrelated,false));
++    assert!(matches!(image,Readback::Upload(_,None)));
++    assert!(!image.exact_submit(Some(&original),&original,true));
++    assert!(image.exact_submit(Some(&original),&original,false));
++    assert!(image.on_card(&original));
++    assert!(!image.exact_submit(Some(&replacement),&original,false));
++    assert!(image.on_card(&original));
++    assert!(image.exact_submit(Some(&replacement),&replacement,false));
++    assert!(image.on_card(&replacement));
++    assert!(matches!(image,Readback::Card(_,None)));
++}
++
++#[test]
++fn a_partial_or_failed_detile_must_not_earn_full_submission_evidence() {
++    use super::super::Readback;
++    let owner=Arc::new(1);
++    let mut partial=Readback::Upload((),Some(vec![0u32].into_boxed_slice()));
++    assert!(!partial.exact_submit(Some(&owner),&owner,false));
++    assert!(partial.on_card(&owner)); // preserve existing partial-read path
++    assert!(matches!(partial,Readback::Card(_,Some(_))));
++    assert!(!partial.exact_submit(Some(&owner),&owner,false));
++    let mut unavailable=Readback::<i32,()>::Unavailable;
++    assert!(!unavailable.exact_submit(Some(&owner),&owner,false));
++    assert!(!unavailable.on_card(&owner));
++}
++
++#[test]
++fn rejected_work_can_be_disposed_after_the_registry_unlock() {
++    struct GpuScratch<'a>(&'a Cell<u32>);
++    impl Drop for GpuScratch<'_> {
++        fn drop(&mut self) { self.0.set(self.0.get()+1); }
++    }
++    let dropped=Cell::new(0);
++    let putative=Arc::new(9);
++    let live=Arc::new(9);
++    let pending=Some(GpuScratch(&dropped));
++    let rejected = (|| {
++        if !exact_change(7,1,false,Some(&live),Some(&live),7,&live,&putative) {
++            return false; // ownership was not consumed; matches the native lock path
++        }
++        true
++    })();
++    assert!(!rejected);
++    assert_eq!(dropped.get(),0);
++    drop(pending);
++    assert_eq!(dropped.get(),1);
++}
+diff --git a/crates/larp-gpu/src/mip_ntc_admission.rs b/crates/larp-gpu/src/mip_ntc_admission.rs
+new file mode 100644
+index 0000000..2885841
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_ntc_admission.rs
+@@ -0,0 +1,101 @@
++//! Metadata-only admission for the opt-in loaded-texture path. No decoded candidate or bind authority.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use std::ffi::OsStr;
++
++pub(super) fn requested(value: Option<&OsStr>) -> bool {
++    value == Some(OsStr::new("1"))
++}
++
++pub(super) struct ShapeBits {
++    pub(super) only_2d: bool,
++    pub(super) one_slice: bool,
++    pub(super) sample_count_one: bool,
++    pub(super) read_only: bool,
++    pub(super) bcn: bool,
++    pub(super) consistent: bool,
++    pub(super) width: u32,
++    pub(super) height: u32,
++    pub(super) mips: u16,
++}
++
++/// A possible BCn control, *not* NTC format, sampler, material or quality eligibility.
++pub(super) fn plausible(s: &ShapeBits) -> bool {
++    let edge = s.width.max(s.height);
++    s.only_2d && s.one_slice && s.sample_count_one && s.read_only && s.bcn && s.consistent
++        && (1..=16_384).contains(&s.width) && (1..=16_384).contains(&s.height)
++        && (1..=32 - edge.leading_zeros()).contains(&u32::from(s.mips))
++}
++
++/// Copies only descriptive facts. No addresses, D3D interfaces, descriptor/DLL/cache paths,
++/// transient bytes, or authorization can cross this CPU advisory interface.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) struct Source {
++    pub(super) format: i32,
++    pub(super) width: u32,
++    pub(super) height: u32,
++    pub(super) mips: u16,
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum OriginalPhase {
++    Deferred,
++    Incomplete,
++    Complete(Source), // original inline upload pieces only, never terminal fence/sample
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Input {
++    MissingOriginal,
++    Stale,
++    NotApplicable,
++    Original(OriginalPhase),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(usize)]
++pub(super) enum Reason {
++    MissingOriginal,
++    Stale,
++    NotApplicable,
++    WaitingForOriginal,
++    IncompleteOriginal,
++    ProviderUnavailable,
++    ProviderRejectedTexture,
++    AwaitingRendererEvidence,
++}
++pub(super) const N_REASONS: usize = Reason::AwaitingRendererEvidence as usize + 1;
++
++/// Deliberately only negative/pending states. A later real provider must be separately
++/// compiled and approved alongside native custody; there is no registration or loader.
++#[derive(Clone, Copy)]
++#[allow(dead_code)] // Graph boundary, not a provider in the shipped variant.
++pub(super) enum CandidateState { LocalRejected, Pending }
++
++pub(super) trait CandidateSource {
++    fn consider(&self, source: Source) -> CandidateState;
++}
++
++pub(super) struct Gate<'a> {
++    provider: Option<&'a dyn CandidateSource>,
++}
++
++pub(super) fn choose<'a>(on: bool, provider: impl FnOnce() -> Option<&'a dyn CandidateSource>) -> Option<Gate<'a>> {
++    on.then(|| Gate { provider: provider() })
++}
++
++impl Gate<'_> {
++    pub(super) fn classify(&self, input: Input) -> Reason {
++        match input {
++            Input::MissingOriginal => Reason::MissingOriginal,
++            Input::Stale => Reason::Stale,
++            Input::NotApplicable => Reason::NotApplicable,
++            Input::Original(OriginalPhase::Deferred) => Reason::WaitingForOriginal,
++            Input::Original(OriginalPhase::Incomplete) => Reason::IncompleteOriginal,
++            Input::Original(OriginalPhase::Complete(source)) => match self.provider.map(|p| p.consider(source)) {
++                None => Reason::ProviderUnavailable,
++                Some(CandidateState::LocalRejected) => Reason::ProviderRejectedTexture,
++                Some(CandidateState::Pending) => Reason::AwaitingRendererEvidence,
++            },
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/mip_ntc_admission_tests.rs b/crates/larp-gpu/src/mip_ntc_admission_tests.rs
+new file mode 100644
+index 0000000..fbd40e2
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_ntc_admission_tests.rs
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::mip_ntc_admission::*;
++use std::cell::Cell;
++use std::ffi::OsStr;
++
++const EXACT: ShapeBits = ShapeBits {
++    only_2d: true, one_slice: true, sample_count_one: true, read_only: true, bcn: true,
++    consistent: true, width: 512, height: 256, mips: 10,
++};
++const SOURCE: Source = Source { format: 80, width: 512, height: 256, mips: 10 };
++
++struct Provider(Cell<u64>);
++impl CandidateSource for Provider {
++    fn consider(&self, source: Source) -> CandidateState {
++        self.0.set(self.0.get()+1);
++        if source.width == 512 { CandidateState::LocalRejected } else { CandidateState::Pending }
++    }
++}
++
++#[test]
++fn request_is_exact_default_off_with_no_activation_for_partial_values() {
++    assert_eq!(N_REASONS, 8);
++    assert!(!requested(None));
++    for v in ["0","true","on","enabled","01"," 1","1 ","1;cache=on","bcn",""] {
++        assert!(!requested(Some(OsStr::new(v))),"{v:?}");
++    }
++    assert!(requested(Some(OsStr::new("1"))));
++}
++
++#[test]
++fn boot_off_and_missing_provider_do_not_touch_an_external_source() {
++    let calls=Cell::new(0);
++    let resolve=||{calls.set(calls.get()+1);None};
++    assert!(choose(false,resolve).is_none());
++    assert_eq!(calls.get(),0);
++    let gate=choose(true,resolve).unwrap();
++    assert_eq!(calls.get(),1);
++    assert_eq!(gate.classify(Input::Original(OriginalPhase::Complete(SOURCE))), Reason::ProviderUnavailable);
++    assert_eq!(gate.classify(Input::Original(OriginalPhase::Deferred)), Reason::WaitingForOriginal);
++    assert_eq!(gate.classify(Input::Original(OriginalPhase::Incomplete)), Reason::IncompleteOriginal);
++    assert_eq!(gate.classify(Input::MissingOriginal), Reason::MissingOriginal);
++    assert_eq!(gate.classify(Input::NotApplicable), Reason::NotApplicable);
++    assert_eq!(gate.classify(Input::Stale), Reason::Stale);
++}
++
++#[test]
++fn only_native_looking_cpu_complete_source_is_considered_and_failure_is_local() {
++    let provider=Provider(Cell::new(0));
++    let g=choose(true,||Some(&provider)).unwrap();
++    for input in [Input::MissingOriginal,Input::NotApplicable,Input::Stale,
++                  Input::Original(OriginalPhase::Deferred),Input::Original(OriginalPhase::Incomplete)] {
++        let _=g.classify(input);
++    }
++    assert_eq!(provider.0.get(),0);
++    assert_eq!(g.classify(Input::Original(OriginalPhase::Complete(SOURCE))),Reason::ProviderRejectedTexture);
++    let other=Source { width: 1024, ..SOURCE };
++    assert_eq!(g.classify(Input::Original(OriginalPhase::Complete(other))),Reason::AwaitingRendererEvidence);
++    assert_eq!(provider.0.get(),2);
++}
++
++#[test]
++fn unknown_or_invalid_shape_never_reaches_probe() {
++    assert!(plausible(&EXACT));
++    for bad in [ShapeBits { only_2d: false, ..EXACT },ShapeBits { one_slice: false, ..EXACT },
++                ShapeBits { sample_count_one: false, ..EXACT },ShapeBits { read_only: false, ..EXACT },
++                ShapeBits { bcn: false, ..EXACT },ShapeBits { consistent: false, ..EXACT },
++                ShapeBits {width: 0,..EXACT},ShapeBits {height:0,..EXACT},ShapeBits {mips:0,..EXACT},
++                ShapeBits {mips:11,..EXACT}] {
++        assert!(!plausible(&bad));
++    }
++}
+diff --git a/crates/larp-gpu/src/mip_ntc_preflight.rs b/crates/larp-gpu/src/mip_ntc_preflight.rs
+new file mode 100644
+index 0000000..aaa8926
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_ntc_preflight.rs
+@@ -0,0 +1,94 @@
++//! Lives at the real loaded handle's insertion. This observer is not descriptor selection.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use super::{Hosted, Mips, Readback, mip_ntc_admission as admission, record_ref};
++use larp_formats::texture::Dimension;
++use std::sync::Arc;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use windows::Win32::Graphics::Direct3D12::*;
++
++pub(super) const REQUEST: &str = "ABCENT_NTC_PREFLIGHT_V1";
++static SELECTED: OnceLock<bool> = OnceLock::new();
++#[derive(Clone, Copy, Debug)]
++#[repr(usize)]
++pub(super) enum Stage { Placement, DeferredUpload }
++static COUNTS: [[AtomicU64; admission::N_REASONS]; 2] =
++    [const { [const { AtomicU64::new(0) }; admission::N_REASONS] }; 2];
++
++pub(super) fn select_for_install() -> bool {
++    *SELECTED.get_or_init(|| {
++        let on = admission::requested(std::env::var_os(REQUEST).as_deref());
++        if on {
++            tracing::info!(
++                request = "hybrid", effective = "original", actual_sample = "unknown",
++                cache_v2_connected = false, scope = "loaded-texture-placement", reason = "provider-unavailable",
++                "Abcent texture preflight: advisory only"
++            );
++        }
++        on
++    })
++}
++
++pub(super) fn enabled() -> bool { SELECTED.get().copied() == Some(true) }
++
++/// Called inside the existing registry transaction only by the chosen opt-in hook.
++/// Copy just observations after authenticating the slot/generation and exact original
++/// Arc. No provider, locks, I/O, new COM calls, or selector edits are made here.
++pub(super) fn observe_locked(
++    mips: &Mips,
++    handle: u64,
++    expected: Option<&Arc<Hosted>>,
++    bytes: usize,
++) -> admission::Input {
++    use admission::{Input, OriginalPhase as Phase, ShapeBits, Source};
++    let Ok(r) = record_ref(mips, handle) else { return Input::Stale };
++    let Some(loading) = &r.loaded else { return Input::Stale };
++    if bytes == 0 { return Input::MissingOriginal; }
++    let Some((_, shape, actual)) = &r.shown else { return Input::MissingOriginal };
++    if !expected.is_some_and(|h| Arc::ptr_eq(h, actual)) { return Input::Stale; }
++
++    let desc = actual.desc(); // metadata accessor; never call texture(), footprints(), or Host
++    let layout = shape.layout();
++    let resource_family = desc.Format.0;
++    let flags = desc.Flags;
++    let shape_only = ShapeBits {
++        only_2d: desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && layout.desc.dimension == Dimension::Tex2d,
++        one_slice: desc.DepthOrArraySize == 1 && layout.slices == 1 && layout.desc.depth == 1,
++        sample_count_one: desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0 && layout.desc.samples == 1,
++        read_only: flags == D3D12_RESOURCE_FLAG_NONE,
++        bcn: matches!(resource_family, 70..=84 | 94..=99) && layout.desc.block == 4,
++        consistent: desc.Width == u64::from(layout.desc.width)
++            && desc.Height == layout.desc.height
++            && u32::from(desc.MipLevels) == layout.desc.mips,
++        width: layout.desc.width, height: desc.Height, mips: desc.MipLevels,
++    };
++    if !admission::plausible(&shape_only) { return Input::NotApplicable; }
++    if u64::try_from(bytes).ok().is_none_or(|n| n < layout.size) {
++        return Input::Original(Phase::Incomplete);
++    }
++
++    match &loading.readback {
++        Readback::Unavailable if loading.landing.is_some() => Input::Original(Phase::Deferred),
++        Readback::Upload(_, None) if loading.landing.is_none() => Input::Original(Phase::Complete(Source {
++            format: resource_family, width: shape_only.width, height: shape_only.height, mips: shape_only.mips,
++        })),
++        Readback::Card(..) => Input::Stale, // not observable at this insertion; don't reinterpret submit as sample
++        _ => Input::Original(Phase::Incomplete),
++    }
++}
++
++/// Outside registry lock. The real provider remains deliberately absent. No
++/// per-material record, cache access, loader, descriptor choice, or event receipt.
++pub(super) fn note(stage: Stage, input: admission::Input) {
++    let Some(gate) = admission::choose(enabled(), || None) else { return };
++    let reason = gate.classify(input);
++    let count = COUNTS[stage as usize][reason as usize].fetch_update(Relaxed, Relaxed, |n| n.checked_add(1));
++    if let Ok(before) = count
++        && (before == 0 || (before + 1) % 4096 == 0)
++    {
++        tracing::info!(
++            ?stage, ?reason, seen_stage_observations_with_reason = before+1, effective = "original",
++            actual_sample = "unknown", "Abcent: loaded-texture preflight, not coverage"
++        );
++    }
++}

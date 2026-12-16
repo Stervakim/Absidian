@@ -1,0 +1,685 @@
+diff --git a/crates/larp-gpu/src/stable_ntc/engineering.rs b/crates/larp-gpu/src/stable_ntc/engineering.rs
+index f16dcbe..10b356b 100644
+--- a/crates/larp-gpu/src/stable_ntc/engineering.rs
++++ b/crates/larp-gpu/src/stable_ntc/engineering.rs
+@@ -9,6 +9,8 @@ use larp_formats::texture::{Desc,Dimension,Layout,Swizzle};
+ use crate::mips::mip_source_view::{self,Link};
+ use super::{
+     AssetScope,Host,Owner,ReviewedInput,ReviewedRuntime,Hold,identity,
++    api_diagnostic::ApiReport,
++    layout_diagnostic::{LayoutIssue,Progress},
+     dispatch::{alive,committed,fence_value,fill,same_device,Stop,upload_buffer},
+     dispatch_proof::{Submit,Wait,armed_submit,retire},
+     engineering_policy::{BundlePin,Reject,SDK,bundle,claim_once,matches_original_rows,matches_reviewed},
+@@ -20,11 +22,31 @@ const LIMIT:Duration=Duration::from_secs(15);
+ const MAX_ORIGINAL_COPY:u64=4<<20;
+ #[derive(Debug)]
+ pub(crate) enum Denial {
+-    Bundle(Reject), Pin, AlreadyUsed, OffTitle, Device, Layout, OriginalMismatch, Timeout, RuntimeReview,
+-    Uncertain, Native(Hold), Stage(Stop), Api(windows::core::Error),
++    Bundle(Reject), Pin, AlreadyUsed, OffTitle, Device, LayoutAt(LayoutIssue), OriginalMismatch, Timeout, RuntimeReview,
++    Uncertain, Native(Hold), Stage(Stop), Api(ApiReport),
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    Budget,
+ }
+ impl From<windows::core::Error> for Denial {
+-    fn from(e:windows::core::Error)->Self { Self::Api(e) }
++    fn from(e:windows::core::Error)->Self { Self::from_api(e,"unclassified","unclassified") }
++}
++impl Denial {
++    fn from_api(e:windows::core::Error,call:&'static str,target:&'static str)->Self {
++        Self::Api(ApiReport::new(e.code().0,call,target))
++    }
++    fn layout(site:&'static str)->Self {Self::LayoutAt(LayoutIssue::new(site))}
++    fn at(self,phase:&'static str)->Self {
++        match self {Self::Api(r)=>Self::Api(r.at(phase)),Self::Stage(e)=>Self::Stage(e.at(phase)),
++            Self::LayoutAt(r)=>Self::LayoutAt(r.at(phase)),other=>other}
++    }
++    #[cfg(feature="v8-ntc-lf1024-engineering")]
++    pub(super) fn layout_report(&self)->Option<LayoutIssue> {
++        match self {Self::LayoutAt(r)|Self::Stage(Stop::LayoutAt(r))=>Some(*r),_=>None}
++    }
++    #[cfg(feature="v8-ntc-lf1024-engineering")]
++    pub(super) fn api_report(&self)->Option<ApiReport> {
++        match self {Self::Api(r)|Self::Stage(Stop::Api(r))=>Some(*r),_=>None}
++    }
+ }
+ impl From<Stop> for Denial {
+     fn from(e:Stop)->Self { Self::Stage(e) }
+@@ -120,7 +142,7 @@ fn original_record(host:&Host,owner:Owner,a:&ReviewedEngineeringBundle<'_>)->Res
+             || total==0 || total>MAX_ORIGINAL_COPY || active*u64::from(rows)!=a.original.len() as u64
+             || layout.Offset.checked_add(u64::from(rows-1)*u64::from(f.RowPitch))
+                 .and_then(|n|n.checked_add(active)).is_none_or(|end|end>total) {
+-            return Err(Denial::Layout);
++            return Err(Denial::layout("original-copy-footprint"));
+         }
+         let upload=upload_buffer(d,total as usize)?;
+         fill(&upload,total as usize,|dst|{
+@@ -141,17 +163,17 @@ fn original_record(host:&Host,owner:Owner,a:&ReviewedEngineeringBundle<'_>)->Res
+         let srv:ID3D12DescriptorHeap=d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+             Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:1,
+             Flags:D3D12_DESCRIPTOR_HEAP_FLAG_NONE,NodeMask:0,
+-        })?;
++        }).map_err(|e|Denial::from_api(e,"CreateDescriptorHeap","original-srv"))?;
+         let slot=srv.GetCPUDescriptorHandleForHeapStart();
+-        if slot.ptr==0 { return Err(Denial::Layout); }
++        if slot.ptr==0 {return Err(Denial::layout("original-cpu-view-null"));}
+         d.CreateShaderResourceView(&texture,Some(&D3D12_SHADER_RESOURCE_VIEW_DESC{
+             Format:DXGI_FORMAT_BC4_UNORM,ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,
+             Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+             Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0{Texture2D:D3D12_TEX2D_SRV{
+                 MipLevels:1,..Default::default()}},
+         }),slot);
+-        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+-        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None)?;
++        let allocator:ID3D12CommandAllocator=d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e|Denial::from_api(e,"CreateCommandAllocator","original-allocator"))?;
++        let list:ID3D12GraphicsCommandList=d.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None).map_err(|e|Denial::from_api(e,"CreateCommandList","original-list"))?;
+         // Local descriptors borrow their resource pointers; OriginalWork keeps ownership.
+         let borrow=|r:&ID3D12Resource|ManuallyDrop::new(Some(std::mem::transmute_copy(r)));
+         let image=D3D12_TEXTURE_COPY_LOCATION{pResource:borrow(&texture),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+@@ -167,8 +189,8 @@ fn original_record(host:&Host,owner:Owner,a:&ReviewedEngineeringBundle<'_>)->Res
+         transition(D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE);
+         list.CopyTextureRegion(&buffer(&readback),0,0,0,&image,None);
+         transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+-        list.Close()?;
+-        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE)?;
++        list.Close().map_err(|e|Denial::from_api(e,"Close","original"))?;
++        let fence:ID3D12Fence=d.CreateFence(0,D3D12_FENCE_FLAG_NONE).map_err(|e|Denial::from_api(e,"CreateFence","original-fence"))?;
+         Ok(OriginalWork{_texture:texture,_srv:srv,_upload:upload,_allocator:allocator,
+             list,fence,readback,layout,rows,active,bytes:total as usize})
+     }
+@@ -182,24 +204,24 @@ impl OriginalGpuWitness<'_> {
+ }
+ fn finish_original<'a>(
+     live:&SentOriginal<'_>, owner:Owner,generation:NonZeroU64,
+-    a:&ReviewedEngineeringBundle<'_>,link:&'a Link,
++    a:&ReviewedEngineeringBundle<'_>,link:&'a Link,timer:&StageTimer<'_>,
+ )->Result<OriginalGpuWitness<'a>,Denial> {
+     let work=live.work.as_ref().ok_or(Denial::Uncertain)?;
+-    let start=Instant::now();
+     loop {
++        if !timer.open() {return Err(Denial::Timeout);}
+         if !alive(live.host) || identity(live.host,generation)?!=owner { return Err(Denial::Device); }
+         match fence_value(&work.fence) {
+             1=>break,
+-            0 if start.elapsed()<LIMIT=>std::thread::sleep(Duration::from_millis(2)),
++            0 if timer.open()=>std::thread::sleep(Duration::from_millis(2)),
+             0=>return Err(Denial::Timeout),
+             _=>return Err(Denial::Uncertain),
+         }
+     }
+     let mut mapped=std::ptr::null_mut();
+     // SAFETY: completed exact private fence and checked active readback footprint.
+-    unsafe { work.readback.Map(0,Some(&D3D12_RANGE{Begin:0,End:work.bytes}),Some(&mut mapped))?; }
++    unsafe { work.readback.Map(0,Some(&D3D12_RANGE{Begin:0,End:work.bytes}),Some(&mut mapped)).map_err(|e|Denial::from_api(e,"Map","original-readback"))?; }
+     let map=ReadMap(&work.readback);
+-    if mapped.is_null() { return Err(Denial::Layout); }
++    if mapped.is_null() {return Err(Denial::layout("original-map-null"));}
+     // SAFETY: map is live, of the full allocation; comparison validates bounds for each row.
+     let bytes=unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(),work.bytes) };
+     let matches=matches_original_rows(a.pin.width,a.pin.height,work.layout.Offset,
+@@ -209,6 +231,7 @@ fn finish_original<'a>(
+     if !alive(live.host) || identity(live.host,generation)?!=owner || fence_value(&work.fence)!=1 {
+         return Err(Denial::Device);
+     }
++    if !timer.open() {return Err(Denial::Timeout);}
+     Ok(OriginalGpuWitness{link})
+ }
+ 
+@@ -219,6 +242,8 @@ pub(crate) struct EngineeringReceipt {
+     pub(crate) linear_readback:[u8;32],
+     pub(crate) sdk:u32,
+     pub(super) quality:super::lab_policy::Quality,
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    pub(super) authored_r8_quality:Option<super::lab_policy::Quality>,
+ }
+ 
+ /// Shader review is owned by caller and cannot be inferred from this run's GPU data.
+@@ -230,6 +255,9 @@ pub(crate) struct SamplerRecipe<'pin>{
+ pub(super) struct TailRecipe<'pin> {
+     pub(super) bc4: &'pin super::dispatch::bc4_output::ReviewedBc4Kernel,
+     pub(super) shader: &'pin super::sampler::tail_record::ReviewedTailShader,
++    pub(super) clock: &'pin super::lf1024_limits::HardStop,
++    pub(super) budget: &'pin super::lf1024_limits::RunBudget,
++    pub(super) teacher: &'pin [u8],
+ }
+ enum SamplerPlan<'pin> {
+     Existing(SamplerRecipe<'pin>),
+@@ -263,7 +291,7 @@ impl Host {
+         &self,generation:NonZeroU64,sdk:&ReviewedRuntime<'_>,a:&ReviewedEngineeringBundle<'_>,
+         still_reviewed:impl Fn()->bool,
+     )->Result<EngineeringReceipt,Denial> {
+-        self.compose_stable620_lab_impl(generation,sdk,a,still_reviewed,None).map(|p|p.0)
++        self.compose_stable620_lab_impl(generation,sdk,a,still_reviewed,None,&mut Progress::default()).map(|p|p.0)
+     }
+ 
+     /// Separate audited caller may run the actual off-title native sample.
+@@ -272,7 +300,7 @@ impl Host {
+         &self,generation:NonZeroU64,sdk:&ReviewedRuntime<'_>,a:&ReviewedEngineeringBundle<'_>,
+         still_reviewed:impl Fn()->bool,recipe:SamplerRecipe<'_>,
+     )->Result<(EngineeringReceipt,OffTitleSamples),Denial>{
+-        let (r,s)=self.compose_stable620_lab_impl(generation,sdk,a,still_reviewed,Some(SamplerPlan::Existing(recipe)))?;
++        let (r,s)=self.compose_stable620_lab_impl(generation,sdk,a,still_reviewed,Some(SamplerPlan::Existing(recipe)),&mut Progress::default())?;
+         let Some(Observed::Existing(s))=s else { return Err(Denial::RuntimeReview); };
+         Ok((r,s))
+     }
+@@ -280,7 +308,7 @@ impl Host {
+     #[cfg(feature = "v8-ntc-lf1024-engineering")]
+     pub(super) fn compose_lf1024_a_once(
+         &self, generation: NonZeroU64, sdk: &ReviewedRuntime<'_>, a: &ReviewedEngineeringBundle<'_>,
+-        still_reviewed: impl Fn() -> bool, recipe: TailRecipe<'_>,
++        still_reviewed: impl Fn() -> bool, recipe: TailRecipe<'_>, progress:&mut Progress,
+     ) -> Result<(EngineeringReceipt,OffTitleTail),Denial> {
+         if !self.is_private_off_title || !still_reviewed()
+             || !super::lf1024_policy::exact_shape(a.pin.width, a.pin.height, 1, 0, 0)
+@@ -288,39 +316,63 @@ impl Host {
+             || a.pin.ntex_len as u64 != super::lf1024_policy::NTEX_BYTES {
+             return Err(Denial::Pin);
+         }
+-        let (r,s)=self.compose_stable620_lab_impl(generation,sdk,a,still_reviewed,Some(SamplerPlan::Tail(recipe)))?;
++        let (r,s)=self.compose_stable620_lab_impl(generation,sdk,a,still_reviewed,Some(SamplerPlan::Tail(recipe)),progress)?;
+         let Some(Observed::Tail(s))=s else { return Err(Denial::RuntimeReview); };
+         Ok((r,s))
+     }
+ 
+     fn compose_stable620_lab_impl(
+         &self,generation:NonZeroU64,sdk:&ReviewedRuntime<'_>,a:&ReviewedEngineeringBundle<'_>,
+-        still_reviewed:impl Fn()->bool,sample:Option<SamplerPlan<'_>>,
++        still_reviewed:impl Fn()->bool,sample:Option<SamplerPlan<'_>>,progress:&mut Progress,
+     )->Result<(EngineeringReceipt,Option<Observed>),Denial>{
+         if !self.is_private_off_title { return Err(Denial::OffTitle); }
+-        if !still_reviewed() { return Err(Denial::RuntimeReview); }
++        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++        let run=if let Some(SamplerPlan::Tail(r))=sample.as_ref() {Some((r.clock,r.budget,r.teacher))}else{None};
++        let checkpoint=|| {
++            #[cfg(feature = "v8-ntc-lf1024-engineering")]
++            if let Some((clock,budget,_))=run {
++                if !clock.within_global(){return Err(Denial::Timeout);}
++                if !budget.current(self,generation){return Err(Denial::Budget);}
++            }
++            if !still_reviewed(){return Err(Denial::RuntimeReview);}
++            Ok(())
++        };
++        let timer=|| StageTimer {
++            local:Instant::now(),
++            lifetime:std::marker::PhantomData,
++            #[cfg(feature = "v8-ntc-lf1024-engineering")]
++            detached:run.map(|(clock,_,_)|(clock,clock.stage())),
++        };
++        checkpoint()?;
++        let first=timer();
+         let owner=identity(self,generation)?;
+         if !alive(self) || owner!=sdk.bound { return Err(Denial::Device); }
+         if !claim_once(&USED) { return Err(Denial::AlreadyUsed); }
+         let layout=Layout::new(&Desc{dimension:Dimension::Tex2d,width:a.pin.width,height:a.pin.height,
+             depth:1,mips:1,element_bytes:8,block:4,samples:1,swizzle:Swizzle::LINEAR})
+-            .map_err(|_|Denial::Layout)?;
+-        let n=usize::try_from(layout.size).map_err(|_|Denial::Layout)?;
+-        if n>MAX_ORIGINAL_COPY as usize { return Err(Denial::Layout); }
++            .map_err(|_|Denial::layout("original-source-layout").at("original-record"))?;
++        let n=usize::try_from(layout.size).map_err(|_|Denial::layout("original-source-layout-size").at("original-record"))?;
++        if n>MAX_ORIGINAL_COPY as usize {return Err(Denial::layout("original-source-memory-cap").at("original-record"));}
+         let mut cpu=vec![0u8;n];
+         layout.tile(&mut cpu,0,0,a.original,a.pin.width as usize/4*8,a.original.len())
+-            .map_err(|_|Denial::Layout)?;
++            .map_err(|_|Denial::layout("original-source-tile").at("original-record"))?;
+         let link=Arc::new(Link::default());
+-        link.source(mip_source_view::capture(&layout,&cpu,80).map_err(|_|Denial::Layout)?);
+-        let work=Box::new(original_record(self,owner,a)?);
++        link.source(mip_source_view::capture(&layout,&cpu,80)
++            .map_err(|_|Denial::layout("original-canonical-source").at("original-record"))?);
++        let work=Box::new(original_record(self,owner,a).map_err(|e|e.at("original-record"))?);
+         // SRV facts are from exactly the private native descriptor created above.
+         link.view(80,[80,4,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,0,0,1,0,0,0,0]);
+         if !alive(self) || identity(self,generation)?!=owner { return Err(Denial::Device); }
++        if !first.open(){return Err(Denial::Timeout);}
++        checkpoint()?;
+         let work=armed_submit(work,|w|self.run_own_over_picture(&w.list,&w.fence,1))
+             .map_err(|_|Denial::Uncertain)?;
+         let native=SentOriginal{host:self,work:Some(work)};
+-        let witness=finish_original(&native,owner,generation,a,&link)?;
++        let witness=finish_original(&native,owner,generation,a,&link,&first).map_err(|e|e.at("original-read"))?;
++        checkpoint()?;
++        let linear_timer=timer();
+         if !link.attach_engineering_upload(&witness) { return Err(Denial::OriginalMismatch); }
++        progress.original();
+         let exact=link.stable_roughness_input().ok_or(Denial::OriginalMismatch)?;
+         let control=link.stable_bc4_control(&layout,&cpu,0).ok_or(Denial::OriginalMismatch)?;
+         let input=ReviewedInput{scope:AssetScope::EngineeringOnly,native_source:exact.source,
+@@ -329,50 +381,70 @@ impl Host {
+             lf1024_a: matches!(sample.as_ref(), Some(SamplerPlan::Tail(_))),
+         };
+         let pass=self.prepare_stable_ntc_roughness(generation,sdk,&link,&input,0)?;
+-        if !still_reviewed() { return Err(Denial::RuntimeReview); }
+-        let pending=self.submit_stable_roughness_probe(generation,&pass,control)?;
+-        let start=Instant::now();
++        if !linear_timer.open(){return Err(Denial::Timeout);}
++        checkpoint()?;
++        let pending=self.submit_stable_roughness_probe(generation,&pass,control).map_err(|e|e.at("generic-record"))?;
+         let linear=loop {
+-            match pending.engineering_evidence(generation) {
+-                Ok((e,quality)) if e.owner==owner && e.scope==AssetScope::EngineeringOnly
++            if !linear_timer.open(){return Err(Denial::Timeout);}
++            #[cfg(feature = "v8-ntc-lf1024-engineering")]
++            let measured=if let Some((_,_,teacher))=run {
++                pending.authored_r8_evidence(generation,teacher).map(|(e,q,r8)|(e,q,Some(r8)))
++            } else {pending.engineering_evidence(generation).map(|(e,q)|(e,q,None))};
++            #[cfg(not(feature = "v8-ntc-lf1024-engineering"))]
++            let measured=pending.engineering_evidence(generation).map(|(e,q)|(e,q,()));
++            match measured {
++                Ok((e,quality,authored)) if e.owner==owner && e.scope==AssetScope::EngineeringOnly
+                     && std::ptr::eq(e.link,link.as_ref()) && e.mip==0
+-                    && e.source_identity==exact.source && e.ntex_identity==a.pin.ntex && still_reviewed() =>
++                    && e.source_identity==exact.source && e.ntex_identity==a.pin.ntex => {
++                    if !linear_timer.open(){return Err(Denial::Timeout);}
++                    checkpoint()?;
++                    #[cfg(not(feature = "v8-ntc-lf1024-engineering"))]
++                    let _=authored;
+                     break EngineeringReceipt{source_digest:a.pin.source,ntex_digest:a.pin.ntex,
+-                        linear_readback:e.readback_hash,sdk:SDK,quality},
++                        linear_readback:e.readback_hash,sdk:SDK,quality,
++                        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++                        authored_r8_quality:authored,
++                    };
++                }
+                 Ok(_)=>return Err(Denial::OriginalMismatch),
+-                Err(Stop::Wait(Wait::Pending)) if start.elapsed()<LIMIT =>
++                Err(Stop::Wait(Wait::Pending)) if linear_timer.open() =>
+                     std::thread::sleep(Duration::from_millis(2)),
+                 Err(Stop::Wait(Wait::Pending))=>return Err(Denial::Timeout),
+-                Err(e)=>return Err(e.into()),
++                Err(e)=>return Err(e.at("generic-read").into()),
+             }
+         };
++        progress.generic();
+         let observed=if let Some(recipe)=sample {
+-            if !still_reviewed(){return Err(Denial::RuntimeReview);}
++            checkpoint()?;
++            let typed_timer=timer();
+             let bc4 = match &recipe {
+                 SamplerPlan::Existing(r) => r.bc4,
+                 #[cfg(feature = "v8-ntc-lf1024-engineering")]
+                 SamplerPlan::Tail(r) => r.bc4,
+             };
+-            let compressed=pending.stage_bc4_off_title(generation,sdk,bc4)?;
+-            let t=Instant::now();
++            let compressed=pending.stage_bc4_off_title(generation,sdk,bc4).map_err(|e|e.at("bc4-record"))?;
+             let ready=Arc::new(loop {
++                if !typed_timer.open(){return Err(Denial::Timeout);}
+                 match compressed.ready(generation,&link) {
+                     Ok(r)=>break r,
+-                    Err(Stop::Wait(Wait::Pending)) if t.elapsed()<LIMIT =>
++                    Err(Stop::Wait(Wait::Pending)) if typed_timer.open() =>
+                         std::thread::sleep(Duration::from_millis(2)),
+                     Err(Stop::Wait(Wait::Pending))=>return Err(Denial::Timeout),
+-                    Err(e)=>return Err(e.into()),
++                    Err(e)=>return Err(e.at("bc4-read").into()),
+                 }
+             });
+-            if !still_reviewed(){return Err(Denial::RuntimeReview);}
++            if !typed_timer.open(){return Err(Denial::Timeout);}
++            checkpoint()?;
++            progress.typed_bc4();
++            let pair_timer=timer();
+             let original=&native.work.as_ref().ok_or(Denial::OriginalMismatch)?._texture;
+             // SAFETY in both branches: independently byte-checked exact original
+             // stays held in NON_PIXEL_SHADER_RESOURCE, with no new writers,
+             // same Link, exact verified completed typed BC4 and native owner.
+             let report = match recipe {
+                 SamplerPlan::Existing(recipe) => {
+-                    let sampled=unsafe{self.submit_paired_sampler(generation,&link,original,&ready,recipe.shader)}?;
+-                    let observed = wait_sample(|| sampled.evidence(generation))?;
++                    let sampled=unsafe{self.submit_paired_sampler(generation,&link,original,&ready,recipe.shader)}.map_err(|e|e.at("paired-record"))?;
++                    let observed = wait_sample(&pair_timer,&checkpoint,|| sampled.evidence(generation)).map_err(|e|e.at("paired-read"))?;
+                     Observed::Existing(OffTitleSamples { rows: observed.samples, readback_hash: observed.readback_hash,
+                         passed_independent_control: observed.samples.valid(), passed_bc4_quality: ready.strict_bc4_quality })
+                 }
+@@ -380,25 +452,44 @@ impl Host {
+                 SamplerPlan::Tail(recipe) => {
+                     let sampled=unsafe{super::sampler::tail_record::begin(
+                         self, generation, &link, original, &ready, recipe.shader,
+-                    )}?;
+-                    let point=wait_sample(|| sampled.evidence(generation))?;
++                    )}.map_err(|e|e.at("tail-record"))?;
++                    let point=wait_sample(&pair_timer,&checkpoint,|| sampled.evidence(generation))?;
+                     Observed::Tail(OffTitleTail { point, typed_bc4_quality:ready.strict_bc4_quality,
+                         typed_bc4_hash:ready.compressed_hash })
+                 }
+             };
+-            if !still_reviewed(){return Err(Denial::RuntimeReview);}
++            checkpoint()?;
+             Some(report)
+         }else{None};
+         Ok((linear,observed))
+     }
+ }
+ 
+-fn wait_sample<T>(mut sample: impl FnMut() -> Result<T, Stop>) -> Result<T, Denial> {
+-    let t = Instant::now();
++struct StageTimer<'c> {
++    local:Instant,
++    lifetime:std::marker::PhantomData<&'c ()>,
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    detached:Option<(&'c super::lf1024_limits::HardStop,u64)>,
++}
++impl StageTimer<'_> {
++    fn open(&self)->bool {
++        if self.local.elapsed()>=LIMIT {return false;}
++        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++        if let Some((clock,stage))=self.detached {return clock.within_stage(stage);}
++        true
++    }
++}
++fn wait_sample<T>(timer:&StageTimer<'_>,checkpoint:impl Fn()->Result<(),Denial>,
++    mut sample:impl FnMut()->Result<T,Stop>) -> Result<T,Denial> {
+     loop {
++        if !timer.open(){return Err(Denial::Timeout);}
++        // Exact paired-tail may transition from completed seed copy to the
++        // main sample in this poll. Check custody/budgets before that transition.
++        checkpoint()?;
+         match sample() {
+-            Ok(r) => return Ok(r),
+-            Err(Stop::Wait(Wait::Pending)) if t.elapsed() < LIMIT =>
++            Ok(r) if timer.open() => return Ok(r),
++            Ok(_) => return Err(Denial::Timeout),
++            Err(Stop::Wait(Wait::Pending)) if timer.open() =>
+                 std::thread::sleep(Duration::from_millis(2)),
+             Err(Stop::Wait(Wait::Pending)) => return Err(Denial::Timeout),
+             Err(e) => return Err(e.into()),
+diff --git a/crates/larp-gpu/src/stable_ntc/lab.rs b/crates/larp-gpu/src/stable_ntc/lab.rs
+index 6c32665..4902875 100644
+--- a/crates/larp-gpu/src/stable_ntc/lab.rs
++++ b/crates/larp-gpu/src/stable_ntc/lab.rs
+@@ -187,12 +187,14 @@ fn denied(e:Denial)->Stop{
+     Stop(match e{
+         Denial::Bundle(_)=>"asset-spec",Denial::Pin=>"asset-pin",Denial::AlreadyUsed=>"one-shot-consumed",
+         Denial::OffTitle=>"not-isolated-host",Denial::Device=>"device-removed-or-owner",
+-        Denial::Layout=>"native-layout",Denial::OriginalMismatch=>"original-bc4-copy",
++        Denial::LayoutAt(_)=>"native-layout",Denial::OriginalMismatch=>"original-bc4-copy",
++        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++        Denial::Budget=>"lf1024-co-resident-memory-budget",
+         Denial::Timeout=>"gpu-fence-timeout",Denial::Uncertain=>"gpu-submit-uncertain",Denial::RuntimeReview=>"runtime-custody-drift",
+         Denial::Native(e)=>return native(e),Denial::Stage(e)=>match e{
+             super::dispatch::Stop::Busy=>"stable-queue-busy",
+             super::dispatch::Stop::Host(e)=>return native(e),
+-            super::dispatch::Stop::Layout=>"stable-resource-layout",
++            super::dispatch::Stop::Layout|super::dispatch::Stop::LayoutAt(_)=>"stable-resource-layout",
+             super::dispatch::Stop::Api(_)=>"stable-d3d12-api",
+             super::dispatch::Stop::ExecuteUncertain=>"stable-execute-signal-uncertain",
+             super::dispatch::Stop::ReadbackMismatch=>"stable-readback-custody-or-sentinel",
+@@ -208,11 +210,13 @@ fn denied(e:Denial)->Stop{
+         Denial::Api(_)=>"native-d3d12-api",
+     })
+ }
+-struct InputFiles { original: (u64, &'static str), ntex: (u64, &'static str) }
++struct InputFiles { original: (u64, &'static str), ntex: (u64, &'static str),
++    teacher:Option<(u64,&'static str)> }
+ fn with_held_runtime<R>(
+     luid: u64,
+     files: InputFiles,
+-    observe: impl FnOnce(&Host, &ReviewedRuntime<'_>, NonZeroU64, &[u8], &[u8],
++    within_deadline:impl Fn()->bool,
++    observe: impl FnOnce(&Host, &ReviewedRuntime<'_>, NonZeroU64, &[u8], &[u8],Option<&[u8]>,
+         &dyn Fn() -> Result<(),Stop>) -> Result<R,Stop>,
+ ) -> Result<R,Stop> {
+     if std::env::vars_os().any(|(key,_)|{
+@@ -221,13 +225,17 @@ fn with_held_runtime<R>(
+         [b"LARP_".as_slice(), b"VKD3D",b"D3D12_",b"DXGI_",b"SL_",b"NVSDK_",b"NVAPI_",b"NV_"]
+             .iter().any(|prefix|k.starts_with(prefix))
+     }) {return Err(Stop("unexpected-runtime-overrides"));}
+-    let scope=Scope::acquire()?;
++    if !within_deadline(){return Err(Stop("lf1024-run-deadline"));}
++    let scope=Scope::acquire(files.teacher.is_some())?;
+     let core=Pinned::acquire(scope.core(),CORE_BYTES,CORE_SHA)?;
+     let vendor=Pinned::acquire(scope.vendor(),VENDOR_BYTES,VENDOR_SHA)?;
+     let mut ntex=Pinned::acquire(scope.ntex(),files.ntex.0,files.ntex.1)?;
+     let mut original=Pinned::acquire(scope.original(),files.original.0,files.original.1)?;
+     let ntex_bytes=ntex.read_input()?;
+     let original_bytes=original.read_input()?;
++    let mut teacher=files.teacher.map(|(n,h)|Pinned::acquire(scope.teacher(),n,h)).transpose()?;
++    let teacher_bytes=teacher.as_mut().map(Pinned::read_input).transpose()?;
++    if !within_deadline(){return Err(Stop("lf1024-run-deadline"));}
+     // The existing Steamline signature verifier is cache-only when a
+     // publisher is specified. We require both exact bytes and Microsoft Corp.
+     crate::streamline::verify_signed_by(&core.path,"Microsoft Corporation").map_err(|_|Stop("core-signer"))?;
+@@ -239,6 +247,7 @@ fn with_held_runtime<R>(
+     }
+     if Module::named(CORE).is_ok() {return Err(Stop("core-loaded-before-admission"));}
+     if Module::named(LIB).is_ok() {return Err(Stop("libntc-loaded-before-admission"));}
++    if !within_deadline(){return Err(Stop("lf1024-run-deadline"));}
+     let host=open_stable620_engineering_host(luid).map_err(denied)?;
+     let generation=NonZeroU64::MIN; // one freshly created dedicated Host, never recovers/reuses an epoch.
+     let owner=identity(host,generation).map_err(native)?;
+@@ -256,6 +265,8 @@ fn with_held_runtime<R>(
+     let still_reviewed=||{
+         loaded.recheck(&scope,&core,&vendor,host)?;
+         ntex.at(&ntex.path)?; original.at(&original.path)?;
++        if let Some(t)=&teacher{t.at(&t.path)?;}
++        if !within_deadline(){return Err(Stop("lf1024-run-deadline"));}
+         Ok::<(),Stop>(())
+     };
+     still_reviewed()?;
+@@ -263,13 +274,13 @@ fn with_held_runtime<R>(
+     // SAFETY: both DLLs and owning capsule are held and verified; interface/semantic ABI
+     // and GenericInt8 are additionally checked by the existing C++ boundary.
+     let rt=unsafe{ReviewedRuntime::from_reviewed_loaded(&loaded,host,generation,620,exports)}.map_err(native)?;
+-    observe(host,&rt,generation,&original_bytes,&ntex_bytes,&still_reviewed)
++    observe(host,&rt,generation,&original_bytes,&ntex_bytes,teacher_bytes.as_deref(),&still_reviewed)
+ }
+ fn runtime_run(mode:LabMode)->Result<(i32,String),Stop>{
+     let pins=Pins::parse(mode,option_env!("ABCENT_STABLE620_LAB_LUID"),option_env!("ABCENT_STABLE620_LAB_DXIL"))
+         .ok_or(Stop("not-reviewed-build-pins"))?;
+-    with_held_runtime(pins.luid, InputFiles{original:(ORIGINAL_BYTES,ORIGINAL_SHA),ntex:(NTEX_BYTES,NTEX_SHA)},
+-        |host, rt, generation, original_bytes, ntex_bytes, still_reviewed| {
++    with_held_runtime(pins.luid, InputFiles{original:(ORIGINAL_BYTES,ORIGINAL_SHA),ntex:(NTEX_BYTES,NTEX_SHA),teacher:None},
++        ||true, |host, rt, generation, original_bytes, ntex_bytes, _teacher, still_reviewed| {
+     let shape=Shape{width:WIDTH,height:HEIGHT,mips:1,mip:0,slot:0};
+     let info=describe(host,rt,generation,ntex_bytes,&shape,abcent_ntc620_describe)?;
+     let observed=blake3::Hash::from_bytes(info.hash);
+@@ -311,20 +322,27 @@ pub fn private_stable620_lab(mode:LabMode)->(i32,String){
+ }
+ 
+ #[cfg(feature = "v8-ntc-lf1024-engineering")]
+-fn tail_runtime_run(mode: super::lf1024_policy::TailMode) -> Result<(i32,String),Stop> {
++fn tail_runtime_run(mode:super::lf1024_policy::TailMode,
++    failure:&mut Option<super::api_diagnostic::ApiReport>,
++    layout:&mut Option<super::layout_diagnostic::LayoutIssue>,
++    progress:&mut super::layout_diagnostic::Progress)->Result<(i32,String),Stop> {
+     use super::{
+         engineering::TailRecipe,
+         dispatch::bc4_output::ReviewedBc4Kernel,
+         lf1024_policy as profile,
+         sampler::tail_record::ReviewedTailShader,
++        lf1024_limits::{HardStop,RunBudget},
+     };
+     // Compile-bound pins only. No shell/CLI/file/environment can make a
+     // Describe PE acquire Run authority. Reject BEFORE Scope or device.
+     let p=profile::parse(mode,option_env!("ABCENT_STABLE620_LF1024_LUID"),
+         option_env!("ABCENT_STABLE620_LF1024_GENERIC_DXIL"), option_env!("ABCENT_STABLE620_LF1024_BC4_DXIL"),
+         option_env!("ABCENT_STABLE620_LF1024_TAIL_DXIL")).ok_or(Stop("lf1024-unreviewed-build-pins"))?;
+-    let files=InputFiles{original:(profile::ORIGINAL_BYTES,profile::ORIGINAL_SHA),ntex:(profile::NTEX_BYTES,profile::NTEX_SHA)};
+-    with_held_runtime(p.luid,files,|host,rt,generation,original,ntex,still_reviewed|{
++    let clock=p.shaders.map(|_|HardStop::start()).transpose().map_err(|_|Stop("lf1024-watchdog-start"))?;
++    let files=InputFiles{original:(profile::ORIGINAL_BYTES,profile::ORIGINAL_SHA),ntex:(profile::NTEX_BYTES,profile::NTEX_SHA),
++        teacher:p.shaders.map(|_|(profile::TEACHER_BYTES,profile::TEACHER_SHA))};
++    with_held_runtime(p.luid,files,||clock.as_ref().is_none_or(HardStop::within_global),
++        |host,rt,generation,original,ntex,teacher,still_reviewed|{
+         let shape=Shape{width:profile::WIDTH,height:profile::HEIGHT,mips:1,mip:0,slot:0};
+         let generic=describe(host,rt,generation,ntex,&shape,abcent_ntc620_lf1024_describe)?;
+         still_reviewed()?;
+@@ -344,6 +362,13 @@ fn tail_runtime_run(mode: super::lf1024_policy::TailMode) -> Result<(i32,String)
+         if (generic.hash,bc4.hash,tail)!=(pins.generic,pins.bc4,pins.tail) {
+             return Err(Stop("lf1024-reviewed-shader-digest-mismatch"));
+         }
++        let clock=clock.as_ref().ok_or(Stop("lf1024-watchdog-absent"))?;
++        let teacher=teacher.ok_or(Stop("lf1024-authored-r8-absent"))?;
++        still_reviewed()?;
++        let budget=RunBudget::enter(host,generation).map_err(|e|{
++            if let super::dispatch::Stop::LayoutAt(site)=e.at("lab-budget") {*layout=Some(site);}
++            Stop("lf1024-co-resident-memory-budget")
++        })?;
+         let pin=BundlePin{width:profile::WIDTH,height:profile::HEIGHT,source_len:profile::ORIGINAL_BYTES as usize,
+             ntex_len:profile::NTEX_BYTES as usize,source:*blake3::hash(original).as_bytes(),
+             ntex:*blake3::hash(ntex).as_bytes(),shader:pins.generic};
+@@ -354,32 +379,50 @@ fn tail_runtime_run(mode: super::lf1024_policy::TailMode) -> Result<(i32,String)
+             .map_err(denied)?;
+         let kernel=unsafe{ReviewedBc4Kernel::after_audited_hash(pins.bc4)}
+             .ok_or(Stop("lf1024-bc4-build-pin"))?;
+-        // Ask the real ordinary clamp selector on the already-held private
+-        // hardware host, not a guessed cap or a new game device.
+-        crate::descriptor::host::probe_view_limit();
++        // This fixed-table engineering shader has no view-heap direct
++        // indexing. Do not query, publish or allocate any ordinary view
++        // capacity for it; the existing larger DXGI guard still covers it.
+         still_reviewed()?;
+-        if larp_shader::emit::view_heap_limit()==0 { return Err(Stop("lf1024-no-legacy-visible-layout")); }
++        if !budget.current(host,generation){return Err(Stop("lf1024-co-resident-memory-budget"));}
+         let shader=ReviewedTailShader::after_compiled_pin(pins.tail)
+-            .map_err(|_|Stop("lf1024-tail-digest-after-cap-query"))?;
++            .map_err(|_|Stop("lf1024-tail-digest-before-pair"))?;
+         let (linear, pair)=host.compose_lf1024_a_once(generation,rt,&assets,
+-            ||still_reviewed().is_ok(),TailRecipe{bc4:&kernel,shader:&shader}).map_err(denied)?;
++            ||still_reviewed().is_ok(),TailRecipe{bc4:&kernel,shader:&shader,clock,budget:&budget,teacher},progress)
++            .map_err(|e|{*failure=e.api_report();*layout=e.layout_report();denied(e)})?;
+         still_reviewed()?;
++        if !budget.current(host,generation){return Err(Stop("lf1024-co-resident-memory-budget"));}
++        let (envelope,charges)=budget.reporting().ok_or(Stop("lf1024-allocation-ledger"))?;
+         let quality=linear.quality.strict(profile::WIDTH*profile::HEIGHT);
+-        let pass=quality && pair.typed_bc4_quality && pair.point.within_two;
++        let author=linear.authored_r8_quality.ok_or(Stop("lf1024-authored-r8-unmeasured"))?;
++        let author_ok=author.strict(profile::WIDTH*profile::HEIGHT);
++        let pass=quality && author_ok && pair.typed_bc4_quality && pair.point.within_two;
+         Ok((if pass{0}else{79},format!(concat!("{{\"scope\":\"stable620-lf1024-a-off-title\",",
+             "\"event\":\"same-host-paired-private-tail\",\"width\":1024,\"height\":1024,\"mips\":1,",
+             "\"generic_blake3\":\"{}\",\"bc4_blake3\":\"{}\",\"tail_blake3\":\"{}\",",
+             "\"native_bc4_blake3\":\"{}\",\"original_bc4_copy_exact\":true,\"linear_rgba_blake3\":\"{}\",",
+             "\"linear_samples\":{},\"linear_over_two\":{},\"linear_strict\":{},\"bc4_strict\":{},",
+             "\"point_original\":{},\"point_candidate\":{},\"point_independent\":{},\"point_within_two\":{},",
++            "\"point_witness_blake3\":\"{}\",\"authored_r8_samples\":{},\"authored_r8_over_two\":{},",
++            "\"authored_r8_max_milli\":{},\"authored_r8_strict\":{},\"guard_each_segment_bytes\":{},",
++            "\"allocation_info_charged_default_bytes\":{},\"allocation_info_charged_upload_bytes\":{},",
++            "\"allocation_info_charged_readback_bytes\":{},\"elapsed_ms\":{},",
+             "\"gpu_dispatched\":true,\"game_allowed\":false,\"cache_v2_effective\":false}}"),
+             hex(generic.hash),hex(bc4.hash),hex(tail),hex(pair.typed_bc4_hash),hex(linear.linear_readback),
+             linear.quality.samples,linear.quality.above_two,quality,pair.typed_bc4_quality,
+-            pair.point.original,pair.point.candidate,pair.point.independent,pair.point.within_two)))
++            pair.point.original,pair.point.candidate,pair.point.independent,pair.point.within_two,hex(pair.point.readback_hash),
++            author.samples,author.above_two,author.max_milli,author_ok,envelope,charges[0],charges[1],charges[2],
++            clock.elapsed_report())))
+     })
+ }
+ #[cfg(feature = "v8-ntc-lf1024-engineering")]
+ pub fn private_stable620_tail_lab(mode: super::lf1024_policy::TailMode) -> (i32,String) {
+-    tail_runtime_run(mode).unwrap_or_else(|e|(78,format!(
+-        "{{\"scope\":\"stable620-lf1024-a-off-title\",\"event\":\"blocked\",\"reason\":\"{}\",\"game_allowed\":false,\"cache_v2_effective\":false}}",e.0)))
++    let mut failure=None;
++    let mut layout=None;
++    let mut progress=super::layout_diagnostic::Progress::default();
++    tail_runtime_run(mode,&mut failure,&mut layout,&mut progress).unwrap_or_else(|e|{
++        let api=failure.map_or_else(String::new,super::api_diagnostic::ApiReport::json_fields);
++        let guard=layout.map_or_else(String::new,|l:super::layout_diagnostic::LayoutIssue|l.json_fields(progress));
++        (78,format!(
++            "{{\"scope\":\"stable620-lf1024-a-off-title\",\"event\":\"blocked\",\"reason\":\"{}\"{}{},\"game_allowed\":false,\"cache_v2_effective\":false}}",e.0,api,guard))
++    })
+ }
+diff --git a/crates/larp-gpu/src/stable_ntc/lab_scope.rs b/crates/larp-gpu/src/stable_ntc/lab_scope.rs
+index 356cd96..562a9d8 100644
+--- a/crates/larp-gpu/src/stable_ntc/lab_scope.rs
++++ b/crates/larp-gpu/src/stable_ntc/lab_scope.rs
+@@ -127,7 +127,7 @@ pub(super) struct Scope{
+     _parents:Vec<File>,_d3d:File,_cwd:File,_exe:File,_once:File,
+ }
+ impl Scope{
+-    pub(super) fn acquire()->Result<Self,Stop> {
++    pub(super) fn acquire(teacher:bool)->Result<Self,Stop> {
+         let exe=std::env::current_exe().map_err(|_|Stop("current-exe"))?;
+         let root=exe.parent().ok_or(Stop("capsule-root"))?.to_path_buf();
+         if !local(&root) || exe.file_name()!=Some(OsStr::new(EXE)) ||
+@@ -150,8 +150,10 @@ impl Scope{
+            !same_location(&cwd,&resolved_path(&wd).map_err(|_|Stop("cwd"))?) {
+             return Err(Stop("not-private-cwd"));
+         }
+-        exact(&root,&[(EXE,false),(LIB,false),("roughness.ntc",false),("original.bc4",false),
+-                      (CORE_DIR,true),(CWD,true)])?;
++        let mut allowed=vec![(EXE,false),(LIB,false),("roughness.ntc",false),("original.bc4",false),
++                      (CORE_DIR,true),(CWD,true)];
++        if teacher {allowed.push(("authored.r8",false));}
++        exact(&root,&allowed)?;
+         exact(&d3d,&[(CORE,false)])?; exact(&cwd,&[])?;
+         let image=open(&exe,false)?;
+         let once=OpenOptions::new().write(true).create_new(true).share_mode(0).custom_flags(NO_FOLLOW)
+@@ -162,6 +164,7 @@ impl Scope{
+     pub(super) fn vendor(&self)->PathBuf{self.root.join(LIB)}
+     pub(super) fn ntex(&self)->PathBuf{self.root.join("roughness.ntc")}
+     pub(super) fn original(&self)->PathBuf{self.root.join("original.bc4")}
++    pub(super) fn teacher(&self)->PathBuf{self.root.join("authored.r8")}
+     pub(super) fn check_dirs(&self)->Result<(),Stop>{
+         if id(&open(&self.cwd,true)?)?!=id(&self._cwd)? || id(&open(&self.d3d,true)?)?!=id(&self._d3d)?
+             || id(&open(&self.root,true)?)?!=id(self._parents.last().ok_or(Stop("capsule-root"))?)?{
+diff --git a/crates/larp-gpu/src/stable_ntc/layout_diagnostic.rs b/crates/larp-gpu/src/stable_ntc/layout_diagnostic.rs
+new file mode 100644
+index 0000000..98090db
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/layout_diagnostic.rs
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Static failure fields and monotonic progress from actually observed fences.
++//! No pointers, resources, paths, input bytes, OS strings, or dispatch inference.
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub(crate) struct LayoutIssue {
++    phase:&'static str,
++    site:&'static str,
++}
++impl LayoutIssue {
++    pub(super) const fn new(site:&'static str)->Self {Self{phase:"phase-unknown",site}}
++    pub(super) fn at(mut self,phase:&'static str)->Self {
++        if self.phase=="phase-unknown" {self.phase=phase;}
++        self
++    }
++    #[cfg(any(test,feature="v8-ntc-lf1024-engineering"))]
++    pub(super) fn json_fields(self,passed:Progress)->String {
++        format!(",\"layout_phase\":\"{}\",\"layout_check\":\"{}\",\"observed_proof_through\":\"{}\"",
++            self.phase,self.site,passed.label())
++    }
++}
++/// Ordered observations for this exact private run, not authorization or
++/// a declaration of 2/255 quality. Every promotion occurs after its separate
++/// same-owner/fence evidence and the existing custody checkpoint.
++#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
++pub(super) enum Progress {#[default] None, FencedOriginal, GenericReadback, TypedBc4}
++impl Progress {
++    pub(super) fn original(&mut self) {
++        if *self==Self::None {*self=Self::FencedOriginal;}
++    }
++    pub(super) fn generic(&mut self) {
++        if *self==Self::FencedOriginal {*self=Self::GenericReadback;}
++    }
++    pub(super) fn typed_bc4(&mut self) {
++        if *self==Self::GenericReadback {*self=Self::TypedBc4;}
++    }
++    #[cfg(any(test,feature="v8-ntc-lf1024-engineering"))]
++    fn label(self)->&'static str {
++        match self {Self::None=>"none",Self::FencedOriginal=>"original-fenced-byte-copy",
++            Self::GenericReadback=>"generic-validated-readback",Self::TypedBc4=>"typed-bc4-ready"}
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test] fn exact_phase_site_and_previous_proof() {
++        let mut p=Progress::default();p.original();p.generic();p.typed_bc4();
++        let e=LayoutIssue::new("pair-actual-count").at("tail-record").at("tail-sample-read");
++        assert_eq!(e.json_fields(p),",\"layout_phase\":\"tail-record\",\"layout_check\":\"pair-actual-count\",\"observed_proof_through\":\"typed-bc4-ready\"");
++    }
++    #[test] fn cannot_promote_unobserved_or_out_of_order_stages() {
++        let mut p=Progress::default();p.typed_bc4();p.generic();assert_eq!(p,Progress::None);
++        p.original();p.typed_bc4();assert_eq!(p,Progress::FencedOriginal);
++        p.generic();p.original();assert_eq!(p,Progress::GenericReadback);
++        p.typed_bc4();p.generic();assert_eq!(p,Progress::TypedBc4);
++    }
++    #[test] fn layout_does_not_invent_api_quality_or_submission() {
++        let json=LayoutIssue::new("unclassified").json_fields(Progress::None);
++        for unknown in ["hresult","quality","submitted","gpu_dispatched"] {assert!(!json.contains(unknown));}
++        assert!(json.contains("phase-unknown")&&json.contains("\"observed_proof_through\":\"none\""));
++    }
++}

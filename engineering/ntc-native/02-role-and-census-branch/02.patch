@@ -1,0 +1,128 @@
+diff --git a/crates/larp-gpu/src/stable_ntc/census_tests.rs b/crates/larp-gpu/src/stable_ntc/census_tests.rs
+new file mode 100644
+index 0000000..c5fbc0b
+--- /dev/null
++++ b/crates/larp-gpu/src/stable_ntc/census_tests.rs
+@@ -0,0 +1,25 @@
++use super::*;
++fn proven() -> Facts { Facts {
++    resource: Resource::ExactOneMipLinearBc4, access: Access::StaticPointClampR0,
++    lifetime: Lifetime::DedicatedReadOnly, provenance: Provenance::IndependentLinearRoughness,
++    binding: Binding::CurrentExactFinalPso,
++}}
++#[test] fn only_complete_read_can_be_counted() {
++    let mut c=Census::new();
++    assert_eq!(c.observe(proven()),ResultCode::ObservedOnly);
++    assert_eq!(c.observe(proven()),ResultCode::Limit);
++}
++#[test] fn format_is_not_role_and_unknown_is_not_inferred() {
++    let mut c=Census::new();
++    assert_eq!(c.observe(Facts {provenance:Provenance::Unknown,..proven()}),ResultCode::UnknownRole);
++    assert_eq!(c.observe(Facts {resource:Resource::OtherOrUnknown,..proven()}),ResultCode::UnsupportedView);
++    assert_eq!(c.observe(proven()),ResultCode::ObservedOnly);
++}
++#[test] fn no_dynamic_index_unknown_writer_or_stale_binding() {
++    let mut c=Census::new();
++    for f in [
++        Facts {access:Access::OtherOrUnknown,..proven()},
++        Facts {lifetime:Lifetime::SharedOrUnknown,..proven()},
++        Facts {binding:Binding::StaleOrUnknown,..proven()},
++    ] {assert_ne!(c.observe(f),ResultCode::ObservedOnly);}
++}
+diff --git a/crates/larp-gpu/src/stable_ntc/publication.rs b/crates/larp-gpu/src/stable_ntc/publication.rs
+index 427e9a0..4182bb8 100644
+--- a/crates/larp-gpu/src/stable_ntc/publication.rs
++++ b/crates/larp-gpu/src/stable_ntc/publication.rs
+@@ -63,7 +63,10 @@ impl Publication{
+         let Some(link)=hosted.source_view.as_ref() else{return false;};
+         if !native_sampler.can_join_title(host,generation,link,original,&ready){return false;}
+         let Some(before)=hosted.ntc_original_ref() else{return false;};
+-        if !ready.title_quality_current(host, generation, link) {return false;}
++        // An unknown downstream shader could amplify a tiny error. Require
++        // exact native BC4 and the current view, in addition to sampler
++        // evidence, strict prior quality and immutable use.
++        if !ready.title_exact_bc4_current(host, generation, link) {return false;}
+         let Ok(owner)=identity(host,generation) else{return false;};
+         let (Ok(original_child),Ok(sample_child))=(original.cast(),sampler_fence.cast()) else{return false;};
+         if !same_resource(before,original) || !ready.distinct_from_title_original(original)
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index f7cea73..ba31017 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -437,6 +437,10 @@ pub(crate) struct Hosted {
+     /// never set on loaded, address-backed or relocated resources.
+     #[cfg(feature = "v8-ntc-stable-int8")]
+     pub(crate) ordinary_snapshot: Option<Box<crate::mips::mip_frozen_original::State<crate::mips::mip_source_view::Source>>>,
++    /// Complete original BC4 rows, privately witnessed on one physical
++    /// ordinary mip owner; not sampled/GPU-valid/author-tagged.
++    #[cfg(feature = "v8-private-ntc-capture-provenance")]
++    pub(crate) stream_capture: Option<Box<crate::mips::mip_source_view::capture_selector::StreamOriginal>>,
+     /// The host's description of it.
+     desc: D3D12_RESOURCE_DESC,
+     /// The title's description it is made from ([`Shape`]'s).
+@@ -694,6 +698,8 @@ impl Hosted {
+             ntc_publication: Default::default(),
+             #[cfg(feature = "v8-ntc-stable-int8")]
+             ordinary_snapshot: None,
++            #[cfg(feature = "v8-private-ntc-capture-provenance")]
++            stream_capture: None,
+             desc,
+             title,
+             made: OnceLock::new(),
+@@ -730,6 +736,19 @@ impl Hosted {
+             }
+             made
+         };
++        #[cfg(feature = "v8-private-ntc-capture-provenance")]
++        let made = {
++            let mut made=made;
++            let d=made.desc();
++            if crate::mips::mip_source_view::capture_selector::enabled()
++                && shape.levels() == (0,0) && matches!(d.Format.0,79|80)
++                && d.DepthOrArraySize==1 && d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                && d.SampleDesc.Count==1 && d.SampleDesc.Quality==0 && d.Flags.0==0
++                && u32::from(d.MipLevels)==shape.layout().desc.mips {
++                made.stream_capture=Some(Box::default());
++            }
++            made
++        };
+         Some(Arc::new(made))
+     }
+ 
+@@ -776,6 +795,8 @@ impl Hosted {
+             ntc_publication: Default::default(),
+             #[cfg(feature = "v8-ntc-stable-int8")]
+             ordinary_snapshot: None,
++            #[cfg(feature = "v8-private-ntc-capture-provenance")]
++            stream_capture: None,
+             desc: self.desc,
+             title: self.title,
+             made,
+@@ -822,6 +843,8 @@ impl Hosted {
+         // Called under some registry locks: only atomic invalidation here.
+         // The private BC4 keeps its references until ordinary Hosted/Kept
+         // retirement. No native calls or drops while a lock is held.
++        #[cfg(feature = "v8-private-ntc-capture-provenance")]
++        if let Some(p) = self.stream_capture.as_ref() { p.invalidate(); }
+         #[cfg(feature = "v8-ntc-stable-int8")]
+         {
+             self.ntc_publication.invalidate();
+@@ -832,10 +855,15 @@ impl Hosted {
+     /// MIPS writes go to the successor of a normal COW change. The optional
+     /// proof admits one independently captured upload only; later writes
+     /// preserve original renderer behavior but revoke future recording rights.
+-    #[cfg(feature = "v8-ntc-stable-int8")]
++    #[cfg(any(feature = "v8-ntc-stable-int8",feature = "v8-private-ntc-capture-provenance"))]
+     pub(crate) fn ntc_mip_write_queued(&self) {
+-        self.ntc_publication.invalidate();
+-        if let Some(p) = self.ordinary_snapshot.as_ref() { let _ = p.initial_write(); }
++        #[cfg(feature = "v8-private-ntc-capture-provenance")]
++        if let Some(p) = self.stream_capture.as_ref() {p.later_queued_write();}
++        #[cfg(feature = "v8-ntc-stable-int8")]
++        {
++            self.ntc_publication.invalidate();
++            if let Some(p) = self.ordinary_snapshot.as_ref() { let _ = p.initial_write(); }
++        }
+     }
+ 
+     /// Its first drain's copy is behind every list: what is in it now is

@@ -1,0 +1,900 @@
+diff --git a/launcher/src/persistence.ts b/launcher/src/persistence.ts
+index 01c1c24..0171318 100644
+--- a/launcher/src/persistence.ts
++++ b/launcher/src/persistence.ts
+@@ -1,10 +1,12 @@
++import { isClosedAlpha } from './alpha-ui'
+ import { segmentedTitleControls, titleSwitchOff } from './controls'
+ import { flashSaved, setNotice, updateSyncPill } from './feedback'
++import { isAbcentBrand } from './brand.ts'
+ import { t } from './i18n'
+ import { el, formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
+ import { vendor } from './runtimePlan'
+ import { state } from './state'
+-import { type LinuxOptions, type Values } from './types'
++import { type Language, type LinuxOptions, type Values } from './types'
+ import { views } from './views'
+ import { invoke } from '@tauri-apps/api/core'
+ 
+@@ -22,7 +24,7 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
+   if (!hasStatus || !retry) setNotice(error, true)
+ }
+ 
+-type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
++type ConfigEdit = { key: 'language', value: Language } | { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
+ 
+ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
+   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
+@@ -38,7 +40,9 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
+     snapshot.paths.gameDir = state.config.paths.gameDir
+     if (state.config.linux) snapshot.linux = structuredClone(state.config.linux)
+     snapshot.rememberWindowState = state.config.rememberWindowState
+-    if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
++    if (isAbcentBrand()) snapshot.language = state.config.language
++    if (edit?.key === 'language') snapshot.language = edit.value
++    else if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
+     else if (edit?.key === 'linux') snapshot.linux = edit.value
+     else if (edit) {
+       snapshot.paths[edit.key] = edit.value
+@@ -48,7 +52,8 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
+       }
+     }
+     await invoke<void>('save_config', { config: snapshot })
+-    if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
++    if (edit?.key === 'language') state.config.language = edit.value
++    else if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
+     else if (edit?.key === 'linux') state.config.linux = snapshot.linux
+     else if (edit) {
+       state.config.paths[edit.key] = edit.value
+@@ -79,6 +84,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
+   const keys = Object.keys(batch)
+   if (!keys.length) return state.settingsQueue
+   state.pendingSettingWrites = {}
++  if (isClosedAlpha()) return state.settingsQueue
+ 
+   if (!state.config.paths.dataDir) {
+     reportSaveFailure(t('Set the data folder in Settings → Folders to save settings.ini.'))
+@@ -118,6 +124,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
+ }
+ 
+ function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
++  if (isClosedAlpha()) return
+   if (state.config?.linux && Object.hasOwn(state.config.linux.pins, key)) return
+   state.settingsRequest++ // Invalidate older reads and writes even while this edit is debounced.
+   if (nextValue === 'default') delete state.values[key]
+diff --git a/launcher/src/shell.css b/launcher/src/shell.css
+index a3c6a9f..a79aea5 100644
+--- a/launcher/src/shell.css
++++ b/launcher/src/shell.css
+@@ -210,6 +210,12 @@ select:disabled {
+   color: var(--fg);
+ }
+ 
++.wordmark-v8 .wordmark-name {
++  font-size: 19px;
++  line-height: 1.05;
++  text-transform: none;
++}
++
+ .wordmark-by {
+   align-self: flex-start;
+   padding-block: 2px;
+@@ -1973,3 +1979,53 @@ html[dir="rtl"] .quick-pair .select-wrap:has(#quick-upscaler-mode) { width: 280p
+   margin: 0;
+   background: var(--raise);
+ }
++
++/* Abcent ornament and visible, distinct keyboard focus. */
++:root[data-brand="abcent"] .wordmark-v8 {
++  border-inline-start: 2px solid var(--accent);
++  padding-inline-start: 10px;
++}
++:root[data-brand="abcent"] .wordmark-v8 .wordmark-name {
++  font-style: normal;
++  font-size: clamp(15px, 2vw, 25px);
++}
++.abcent-about {
++  color: var(--fg-muted);
++  border: 1px solid var(--border-strong);
++  background: var(--surface);
++  padding: 7px;
++  border-radius: 6px;
++  overflow-wrap: anywhere;
++  font-size: 11px;
++}
++.abcent-about summary {
++  color: var(--fg);
++  cursor: pointer;
++}
++.abcent-about p { margin-block: 8px 0; }
++.abcent-about code { color: var(--fg); font-size: inherit; }
++:root[data-brand="abcent"] :is(button, input, select, summary, [tabindex]):focus-visible,
++:root[data-brand="abcent"] .switch input:focus-visible + .switch-track {
++  outline-color: var(--abcent-focus, var(--accent));
++}
++:root[data-brand="abcent"][data-theme="ember"] :is(button, input, select):disabled {
++  opacity: 1;
++  color: var(--fg-subtle);
++}
++:root[data-brand="abcent"][data-theme="ember"] .switch input:disabled {
++  opacity: 0; /* The existing painted track is the visible switch. */
++}
++:root[data-brand="abcent"][data-theme="ember"] .switch input:disabled + .switch-track {
++  opacity: 1;
++  border-color: var(--border-strong);
++  background: var(--surface);
++}
++
++/* User preference; the applied texture route is displayed independently. */
++.ntc-mode-choices { display: flex; flex-wrap: wrap; gap: 4px; max-inline-size: 100%; }
++.ntc-mode-choices > .btn { min-block-size: 30px; }
++.ntc-mode-choices > .btn[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--accent); color: var(--fg); background: var(--surface-hover); }
++.ntc-mode-choices > .btn[aria-disabled="true"] { cursor: default; }
++@media (forced-colors: active) {
++  .ntc-mode-choices > .btn[aria-pressed="true"] { border: 1px solid Highlight; }
++}
+diff --git a/launcher/src/shell.ts b/launcher/src/shell.ts
+index 749cad8..856869f 100644
+--- a/launcher/src/shell.ts
++++ b/launcher/src/shell.ts
+@@ -1,3 +1,5 @@
++import { alphaLinksNote, isClosedAlpha } from './alpha-ui'
++import { isAbcentBrand } from './brand.ts'
+ import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
+ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
+ import { applyGraphicsPreset } from './graphics-presets'
+@@ -5,7 +7,7 @@ import { setPlayWhenDone } from './preparation'
+ import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
+ import { icons, pathsReady } from './controls'
+ import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
+-import { setLanguage, t } from './i18n'
++import { getLanguage, prepareLanguage, setLanguage, t } from './i18n'
+ import { updateCrashCard } from './pages/crash-card'
+ import { refreshBindings } from './pages/keybinds'
+ import { logsPage, renderLogActions, runLogAction } from './pages/logs'
+@@ -32,7 +34,7 @@ import {
+ } from './pages/system'
+ import {
+   CORE_TOKEN_KEYS,
+-  PALETTE_PRESETS,
++  visiblePalettePresets,
+   THEME_TOKENS,
+   applyThemeToDocument,
+   buildThemeForPreset,
+@@ -211,7 +213,7 @@ function drawPaletteDrawer(): void {
+   const custom = hasCustomTokenOverrides(state.config.theme)
+   const resolved = resolveEffectiveTokens(state.config.theme)
+ 
+-  const presetsHtml = PALETTE_PRESETS.map(preset => {
++  const presetsHtml = visiblePalettePresets().map(preset => {
+     const isPressed = preset.id === activePreset && !custom
+     return `
+       <button type="button" class="preset-card" id="preset-${preset.id}" data-preset="${preset.id}" aria-pressed="${isPressed}">
+@@ -602,6 +604,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
+       await invoke<void>('open_logs')
+       break
+     case 'open-link':
++      if (isClosedAlpha()) {
++        setNotice(t(alphaLinksNote))
++        break
++      }
+       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
+       break
+     case 'setup-recheck':
+@@ -659,7 +665,20 @@ async function syncWindowMaxState(): Promise<void> {
+   }
+ }
+ 
++let languagePending = false
++
++function abcentLanguageSwitch(): string {
++  return `<div data-abcent-language-switch role="group" aria-label="${tx('Launcher Language')}">
++    ${([['en', 'English'], ['ru', 'Русский']] as const).map(([code, label]) =>
++      `<button type="button" data-abcent-language="${code}" lang="${code}" aria-pressed="${getLanguage() === code}" aria-disabled="${languagePending}">${label}</button>`).join('')}
++  </div>`
++}
++
+ function mountShell(): void {
++  const title = esc(state.boot?.displayName ?? 'VODKA')
++  const abcent = isAbcentBrand()
++  const branded = abcent ? ' wordmark-v8' : ''
++  const name = abcent ? 'Abcent' : title
+   state.tab = normalizeTab(state.tab)
+   app.innerHTML = `
+     <div class="app-frame" id="app-frame">
+@@ -673,10 +692,11 @@ function mountShell(): void {
+ 
+       <div class="shell">
+         <aside class="rail" aria-label="${tx('Launcher navigation')}">
+-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
+-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
+-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
++          <div class="wordmark${branded}" data-tauri-drag-region aria-label="${title}">
++            <span class="wordmark-name" data-tauri-drag-region>${name}</span>
++            <span class="wordmark-by" data-tauri-drag-region>${abcent ? title : tx('by skuza')}</span>
+           </div>
++          ${abcent ? abcentLanguageSwitch() : ''}
+           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
+             ${Object.entries(pages).map(
+               ([id, item]) => `
+@@ -692,7 +712,14 @@ function mountShell(): void {
+             ).join('')}
+           </nav>
+           <div class="rail-footer">
+-            <div class="rail-links">
++            ${abcent ? `<details class="abcent-about">
++              <summary>${tx('About & licenses')}</summary>
++              <p>${tx('Changes and design: Abcent team')}</p>
++              <p>${tx('Original project and contributors:')} <strong>VODKA / skuza-oss</strong></p>
++              ${isClosedAlpha() ? `<p id="alpha-links-note">${tx(alphaLinksNote)}</p>` : ''}
++              <p><code>https://github.com/skuza-oss/vodka</code><br><code>GPL-3.0-or-later</code></p>
++              <p>${tx('Original copyright and third-party notices remain in the corresponding source (LICENSE and third-party).')}</p>
++            </details>` : `<div class="rail-links">
+               <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
+                 <span class="rail-link-icon">${icons.fluxer}</span>
+                 <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
+@@ -701,7 +728,7 @@ function mountShell(): void {
+                 <span class="rail-link-icon">${icons.kofi}</span>
+                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+               </button>
+-            </div>
++            </div>`}
+             ${updateMenu()}
+           </div>
+         </aside>
+@@ -744,7 +771,7 @@ function mountShell(): void {
+     setPlayWhenDone((event.target as HTMLInputElement).checked)
+     updateChrome()
+   }
+-  el('update-menu')!.addEventListener('beforetoggle', drawUpdateUi)
++  el('update-menu')?.addEventListener('beforetoggle', drawUpdateUi)
+   for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
+     menu.onclick = event => {
+       const button = (event.target as Element).closest('button')
+@@ -760,12 +787,47 @@ function mountShell(): void {
+   }
+ }
+ 
+-async function changeLanguage(value: string): Promise<void> {
++async function changeLanguage(value: string, trigger?: HTMLElement): Promise<void> {
++  if (isAbcentBrand()) {
++    const sync = () => {
++      const dropdown = el<HTMLSelectElement>('launcher-language')
++      if (dropdown) dropdown.value = state.config.language
++      for (const button of app.querySelectorAll('[data-abcent-language]')) {
++        button.setAttribute('aria-disabled', String(languagePending))
++      }
++    }
++    if (languagePending || state.updateInstalling || state.config.language === value) {
++      sync()
++      return
++    }
++    languagePending = true
++    sync()
++    try {
++      const ready = await prepareLanguage(value, state.boot.systemLanguage)
++      await saveConfig(undefined, { key: 'language', value: ready.preference }, () => changeLanguage(value, trigger))
++      const active = document.activeElement as HTMLElement | null
++      const code = active?.dataset.abcentLanguage
++      const focus = code ? `[data-abcent-language="${code}"]` :
++        active?.id ? `#${CSS.escape(active.id)}` : null
++      ready.apply()
++      languagePending = false
++      redrawLanguage(focus)
++    } finally {
++      languagePending = false
++      sync()
++    }
++    return
++  }
+   const revision = state.updateRevision
+-  const scroll = el('canvas')?.scrollTop ?? 0
+   const preference = await setLanguage(value, state.boot.systemLanguage)
+   if (!preference || revision !== state.updateRevision) return
+   state.config.language = preference
++  redrawLanguage('#launcher-language')
++  void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
++}
++
++function redrawLanguage(focus: string | null): void {
++  const scroll = el('canvas')?.scrollTop ?? 0
+   state.saveFlashText = ''
+   if (state.notice && !state.notice.error) state.notice = undefined
+   state.paletteOpen = false
+@@ -775,8 +837,7 @@ async function changeLanguage(value: string): Promise<void> {
+   void syncWindowMaxState()
+   const canvas = el('canvas')
+   if (canvas) canvas.scrollTop = scroll
+-  el('launcher-language')?.focus({ preventScroll: true })
+-  void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
++  if (focus) app.querySelector<HTMLElement>(focus)?.focus({ preventScroll: true })
+ }
+ 
+ connectViews({
+diff --git a/launcher/src/state.ts b/launcher/src/state.ts
+index 29c3bfe..edd4821 100644
+--- a/launcher/src/state.ts
++++ b/launcher/src/state.ts
+@@ -60,6 +60,8 @@ class LauncherState {
+   pendingSettingWrites: Values = {}
+   settingFlushTimer: number | undefined
+   savingCount = 0
++  ntcTextureSaving = false
++  textureCacheSaving = false
+   saveError: { message: string; retry?: () => Promise<void> } | undefined
+   saveFlashText = ''
+   saveFlashTimer: number | undefined
+diff --git a/launcher/src/theme.css b/launcher/src/theme.css
+index f92f877..1f5cb4f 100644
+--- a/launcher/src/theme.css
++++ b/launcher/src/theme.css
+@@ -130,3 +130,22 @@
+   --warn: #b8b8b8;
+   --danger: #ffffff;
+ }
++
++/* Abcent presentation of the existing default preset; other saved themes survive. */
++:root[data-brand="abcent"][data-theme="ember"] {
++  --bg: #170D13;
++  --bg-elevated: #26151F;
++  --surface: #2D1924;
++  --surface-hover: #402637;
++  --border: #634253;
++  --border-strong: #A76D65;
++  --fg: #F7EDE3;
++  --fg-muted: #CDB9B6;
++  --fg-subtle: #C1A6B3;
++  --accent: #D89A65;
++  --accent-fg: #170D13;
++  --ok: #8FE1B5;
++  --warn: #FFD289;
++  --danger: #FFAAA9;
++  --abcent-focus: #F6BF8B;
++}
+diff --git a/launcher/src/types.ts b/launcher/src/types.ts
+index c1dd09a..a26dd51 100644
+--- a/launcher/src/types.ts
++++ b/launcher/src/types.ts
+@@ -89,7 +89,7 @@ export interface LinuxOptions {
+ }
+ 
+ export interface PlatformFacts {
+-  updateMode: 'automatic' | 'manual'
++  updateMode: 'automatic' | 'manual' | 'disabled'
+   archive: string
+   profile: boolean
+   agility: boolean
+@@ -131,8 +131,12 @@ export interface Definition {
+ }
+ 
+ export interface Bootstrap {
++  closedPreflightAlpha?: boolean
+   platform: PlatformFacts
+   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
++  ntcTexture?: unknown
++  textureCache?: unknown
++  displayName?: string
+   firstRun: boolean
+   appVersion: string
+   systemLanguage: string | null
+diff --git a/launcher/src/updates.ts b/launcher/src/updates.ts
+index 77b7cd1..b4f426e 100644
+--- a/launcher/src/updates.ts
++++ b/launcher/src/updates.ts
+@@ -32,6 +32,7 @@ function releaseSummary(info: UpdateInfo): string {
+ }
+ 
+ function updateMenu(): string {
++  if (state.boot.platform?.updateMode === 'disabled') return ''
+   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
+       aria-label="${tx('VODKA version')}"></button>
+     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
+@@ -50,7 +51,7 @@ function drawUpdateUi(): void {
+   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
+   if (close) close.disabled = updateLocksClose()
+   const info = state.updateInfo
+-  const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
++  const available = (state.boot.platform?.updateMode ?? 'automatic') === 'automatic' && info?.updateAvailable ? info : null
+   const version = state.boot.appVersion
+   const rail = el<HTMLButtonElement>('rail-update-btn')
+   if (rail) {
+@@ -134,7 +135,7 @@ function showCheckResult(text: string, error = false, pending = false): void {
+ }
+ 
+ async function checkForUpdates(manual: boolean): Promise<void> {
+-  if (state.boot?.platform?.updateMode === 'manual') return
++  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+   if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
+   state.updateChecking = true
+   if (manual) showCheckResult(t('Checking…'), false, true)
+@@ -161,7 +162,7 @@ function guardRepeat(event: KeyboardEvent): void {
+ }
+ 
+ function showUpdate(): void {
+-  if (state.boot?.platform?.updateMode === 'manual') return
++  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+   const info = state.updateInfo
+   if (!info?.updateAvailable || state.updateChecking || updateBusy() || document.querySelector('dialog.version-picker')) return
+   const dialog = document.createElement('dialog')
+@@ -215,7 +216,7 @@ function updateLocksClose(): boolean {
+ // Fetch only on request. Keep the selected tag local to this dialog, separate
+ // from the latest-version banner and any in-flight startup update check.
+ async function showPreviousVersions(): Promise<void> {
+-  if (state.boot?.platform?.updateMode === 'manual') return
++  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+   if (updateBusy() || document.querySelector('dialog.version-picker')) return
+   const dialog = document.createElement('dialog')
+   dialog.className = 'version-picker'
+@@ -279,7 +280,7 @@ async function showPreviousVersions(): Promise<void> {
+ }
+ 
+ async function installUpdate(version?: string): Promise<void> {
+-  if (state.boot?.platform?.updateMode === 'manual') return
++  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+   if (state.updateInstalling) return
+   if (state.modsBusy || state.setupBusy) {
+     setNotice(t('Wait for the current task to finish before updating.'), true)
+diff --git a/launcher/tests/abcent-brand.test.mjs b/launcher/tests/abcent-brand.test.mjs
+new file mode 100644
+index 0000000..b20d8ba
+--- /dev/null
++++ b/launcher/tests/abcent-brand.test.mjs
+@@ -0,0 +1,32 @@
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import test from 'node:test'
++import { selectAbcentBrand, isAbcentBrand, brandTemplate } from '../src/brand.ts'
++
++test('only the exact Abcent native display identity controls the brand', () => {
++  for (const name of [undefined, 'Vodka', 'AppCenter', 'Abcent v 0.0.7', 'Abcent v 0.0.8 ']) {
++    selectAbcentBrand(name)
++    assert.equal(isAbcentBrand(), false)
++    assert.equal(brandTemplate('VODKA core'), 'VODKA core')
++  }
++  selectAbcentBrand('Abcent v 0.0.8')
++  assert.equal(brandTemplate('Ядро VODKA: {0}'), 'Ядро Abcent: {0}')
++  assert.equal(brandTemplate('VODKA core'), 'Abcent core')
++  assert.equal(brandTemplate('vodka.exe'), 'vodka.exe')
++  selectAbcentBrand(undefined)
++})
++test('display attribution stays accessible without renaming native files or licenses', () => {
++  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
++  assert.match(read('../src/shell.ts'), /Changes and design: Abcent team/)
++  assert.match(read('../src/shell.ts'), /https:\/\/github\.com\/skuza-oss\/vodka/)
++  assert.match(read('../src/shell.ts'), /GPL-3\.0-or-later/)
++  assert.match(read('../src-tauri/tauri.v8-ntc.conf.json'), /Abcent v 0\.0\.8/)
++  assert.equal(JSON.parse(read('../src-tauri/tauri.v8-ntc.conf.json')).identifier, 'app.skuza.vodka.v8-ntc')
++})
++test('new palette exposes the pinned colors and the active route reads separately', () => {
++  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
++  for (const token of ['#170D13', '#2D1924', '#D89A65', '#F7EDE3'])
++    assert.match(read('../src/theme.css'),new RegExp(token,'i'))
++  assert.match(read('../src/pages/settings-ntc.ts'), /Active texture route/)
++  assert.match(read('../src/pages/settings-ntc.ts'), /Requested texture mode/)
++})
+diff --git a/launcher/tests/launcher-source.mjs b/launcher/tests/launcher-source.mjs
+index e060800..4644399 100644
+--- a/launcher/tests/launcher-source.mjs
++++ b/launcher/tests/launcher-source.mjs
+@@ -11,8 +11,10 @@ export const modules = readdirSync(root, { recursive: true })
+ export const statements = modules.flatMap(file => [...file.statements])
+ 
+ // The VM fixtures supply both mutable state and redraw callbacks on their global object.
++const closedAlphaPredicate = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'isClosedAlpha').getText().replace(/^export /, '')
++
+ export function launcherScript(source) {
+-  return ts.transpileModule('const state = globalThis, views = globalThis\n' + source, {
++  return ts.transpileModule(`const state = globalThis, views = globalThis\n${closedAlphaPredicate}\nconst isAbcentBrand = () => state.boot?.displayName === 'Abcent v 0.0.8'\n` + source, {
+     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+   }).outputText
+ }
+diff --git a/launcher/tests/localization.test.mjs b/launcher/tests/localization.test.mjs
+index 5ad78c7..3614b67 100644
+--- a/launcher/tests/localization.test.mjs
++++ b/launcher/tests/localization.test.mjs
+@@ -684,10 +684,33 @@ test('aircraft bindings match F10 defaults and have translated controls', async
+ 
+ test('catalogs cover launcher controls, messages and runtime descriptions', async () => {
+   const required = requiredMessages()
++  // This scoped preview translates its new brand-only copy into Russian.
++  // The existing legacy catalogs keep their mandatory coverage; branded
++  // previews in other languages deliberately use the English source labels.
++  const abcentPreview = new Set([
++    'Abcent', 'About & licenses', 'Changes and design: Abcent team',
++    'Original project and contributors:',
++    'Original copyright and third-party notices remain in the corresponding source (LICENSE and third-party).',
++    'Burgundy and cognac styling (saved as Ember)', 'NVIDIA NTC textures',
++    'Texture status is unavailable. NTC activation is not confirmed.',
++    'Requested preference', 'Active texture route', 'Original BCn',
++    'Texture cache v2 (DirectStorage)',
++    'Texture cache v2 status is unavailable.',
++    'Requested texture cache v2 mode',
++    'Active texture cache v2',
++    'Preference on. The v2 cache backend is not integrated.',
++    'Texture cache v2 preference is not readable.',
++    'Texture cache v2 preference off.',
++    'The existing cache and NTC preference are unchanged.',
++    'Could not save the Texture cache v2 preference',
++    'Texture cache v2 preference saved',
++    'Requested texture mode', 'Without NTC', 'With NTC', 'BCn (original)',
++    'With NTC requests eligible textures only. The NTC renderer is not linked in this build.',
++  ])
+   const tokens = text => (text.match(/\{\d+\}|<\/?[a-z]+>/gi) ?? []).sort()
+   for (const code of languages) {
+     const catalog = (await import('../src/locales/' + code + '.ts')).default
+-    assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
++    assert.deepEqual(required.filter(key => (code === 'ru' || !abcentPreview.has(key)) && (!Object.hasOwn(catalog, key) || !catalog[key].trim())), [], code)
+     for (const [source, text] of Object.entries(catalog)) {
+       assert.deepEqual(tokens(text), tokens(source), code + ' ' + source)
+     }
+diff --git a/launcher/tests/quick-play.test.mjs b/launcher/tests/quick-play.test.mjs
+index 92edcfe..fa9dc7e 100644
+--- a/launcher/tests/quick-play.test.mjs
++++ b/launcher/tests/quick-play.test.mjs
+@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
+ import test from 'node:test'
+ import { Script } from 'node:vm'
+ import ts from 'typescript'
++import { selectAbcentBrand } from '../src/brand.ts'
+ import { launcherScript, statements } from './launcher-source.mjs'
+ 
+ const names = ['main', 'listenForProcessStatus', 'handleProcessStatus', 'showProcessResult', 'refineFailureNotice']
+@@ -23,6 +24,7 @@ async function open(startupStatus, duringLoad = []) {
+     async setLanguage() {
+       for (const payload of duringLoad) listeners.get('process-status')({ payload })
+     },
++    selectAbcentBrand, document: { title: '' },
+     tab: 'Play', telemetry: {}, window: { addEventListener() {}, setTimeout() {} },
+     mountShell() {}, wireEvents() {}, applyThemeToDocument() {}, applyUiScale() {},
+     renderPane() { mounted = true }, syncWindowMaxState() {}, drawUpdateUi() {},
+diff --git a/launcher/tests/rollback.test.mjs b/launcher/tests/rollback.test.mjs
+index b528ac7..87ce346 100644
+--- a/launcher/tests/rollback.test.mjs
++++ b/launcher/tests/rollback.test.mjs
+@@ -335,3 +335,29 @@ test('Later survives reload only for that release and manual checks always give
+   await offline
+   assert.equal(result.textContent, 'offline')
+ })
++
++test('language writes commit only on acknowledgement and do not leak into queued writes on failure', async () => {
++  for (const success of [true, false]) {
++    const s = fixture()
++    s.boot.displayName = 'Abcent v 0.0.8'
++    s.config.language = 'ru'
++    const changing = s.saveConfig(undefined, { key: 'language', value: 'en' })
++    const following = s.saveConfig()
++    await tick()
++    assert.equal(s.config.language, 'ru')
++    assert.equal(s.requests[0].args.config.language, 'en')
++    if (success) {
++      s.requests[0].resolve()
++      await changing
++    } else {
++      s.requests[0].reject('fixture failure')
++      await assert.rejects(changing, /fixture failure/)
++    }
++    await tick()
++    assert.equal(s.config.language, success ? 'en' : 'ru')
++    assert.equal(s.requests[1].args.config.language, s.config.language)
++    assert.equal(s.requests[1].args.config.paths.larpExe, core)
++    s.requests[1].resolve()
++    await following
++  }
++})
+diff --git a/launcher/tests/settings-sections.test.mjs b/launcher/tests/settings-sections.test.mjs
+index 9e1992f..c540406 100644
+--- a/launcher/tests/settings-sections.test.mjs
++++ b/launcher/tests/settings-sections.test.mjs
+@@ -145,7 +145,7 @@ test('Clear removes one colliding slot and saves once, preserving unrelated keys
+ })
+ 
+ function resetFixture() {
+-  const names = ['changedSettings', 'resetActiveSettingsTab', 'isFieldModified', 'isTitleModified', 'isLaunchModified', 'settingValue']
++  const names = ['changedSettings', 'isAlphaReadOnlySetting', 'resetActiveSettingsTab', 'isFieldModified', 'isTitleModified', 'isLaunchModified', 'settingValue']
+   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+   const calls = []
+   const state = {
+diff --git a/launcher/tests/v8-ntc-preference.test.mjs b/launcher/tests/v8-ntc-preference.test.mjs
+new file mode 100644
+index 0000000..f24ed6c
+--- /dev/null
++++ b/launcher/tests/v8-ntc-preference.test.mjs
+@@ -0,0 +1,167 @@
++import assert from 'node:assert/strict'
++import { registerHooks } from 'node:module'
++import test from 'node:test'
++import { runInNewContext } from 'node:vm'
++import ts from 'typescript'
++import { launcherScript, statements } from './launcher-source.mjs'
++
++registerHooks({
++  resolve(specifier, context, next) {
++    return next(specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier) ? specifier + '.ts' : specifier, context)
++  },
++})
++const names = ['parseNtcTextureStatus', 'renderNtcTextureRow', 'setNtcTexturePreference']
++const code = statements
++  .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
++  .map(node => node.getText().replace(/^export /, ''))
++assert.equal(code.length, names.length)
++const status = (requested, reason = requested ? 'backend-not-integrated' : 'disabled') => ({
++  schema: 'vodka-v8-ntc-preference-status-v1', requested, effective: 'bcn', reason,
++})
++
++function app(initial = status(false)) {
++  const calls = [], failures = [], flashes = []
++  const fixture = {
++    boot: { ntcTexture: initial }, configQueue: Promise.resolve(), savingCount: 0,
++    ntcTextureSaving: false, updateInstalling: false, tab: 'Settings',
++    el: () => ({ focus() {}, setAttribute() {} }), document: { activeElement: null, body: {} },
++    t: String, tx: String, updateSyncPill() {}, refreshSettingsViewPreservingFocus() {},
++    renderSwitch: (_kind, key, _label, checked, disabled) =>
++      `<input data-launcher="${key}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}>`,
++    flashSaved: label => flashes.push(label), reportSaveFailure: label => failures.push(label),
++    answer: ({ requested }) => status(requested),
++    invoke(command, args) {
++      calls.push([command, structuredClone(args)])
++      return Promise.resolve(fixture.answer(args))
++    },
++  }
++  runInNewContext(launcherScript(code.join('\n')), fixture)
++  return { fixture, calls, failures, flashes }
++}
++
++test('absent/unknown/forged status cannot advertise NTC support', () => {
++  const { fixture: f } = app()
++  for (const bad of [undefined, null, {}, status(false, 'unknown'), status(true, 'disabled'),
++    status(false, 'backend-not-integrated'), status(null, 'disabled'),
++    { ...status(true), effective: 'ntc' }, { ...status(true), path: 'a' },
++    { ...status(true), requested: 'true' }]) {
++    assert.equal(f.parseNtcTextureStatus(bad), undefined)
++    f.boot.ntcTexture = bad
++    assert.equal(f.renderNtcTextureRow(), '')
++  }
++})
++
++test('the two choices express only the desired mode and rendering never writes it', () => {
++  const { fixture: f, calls } = app()
++  assert.match(f.renderNtcTextureRow(), /NTC.*BCn/s)
++  assert.match(f.renderNtcTextureRow(), /id="launcher-ntcTexture-off"[^>]*aria-pressed="true"/)
++  f.boot.ntcTexture = status(true)
++  assert.match(f.renderNtcTextureRow(), /id="launcher-ntcTexture-on"[^>]*aria-pressed="true"/)
++  assert.match(f.renderNtcTextureRow(), /not integrated.*BCn/s)
++  f.boot.ntcTexture = status(null, 'preference-unavailable')
++  assert.equal((f.renderNtcTextureRow().match(/aria-disabled="true"/g) ?? []).length, 2)
++  assert.match(f.renderNtcTextureRow(), /not readable/)
++  assert.doesNotMatch(f.renderNtcTextureRow(), /aria-pressed="true"/)
++  assert.deepEqual(calls, [])
++})
++
++test('auto-save waits for a verified native reply; no second write or optimistic activation', async () => {
++  const { fixture: f, calls, flashes } = app()
++  const pending = Promise.withResolvers()
++  f.answer = () => pending.promise
++  const working = f.setNtcTexturePreference(true)
++  assert.equal(f.boot.ntcTexture.requested, false)
++  assert.equal((f.renderNtcTextureRow().match(/aria-disabled="true"/g) ?? []).length, 2)
++  await f.setNtcTexturePreference(true)
++  assert.deepEqual(calls, [['set_ntc_texture_preference', { requested: true }]])
++  pending.resolve(status(true))
++  await working
++  assert.equal(f.boot.ntcTexture.requested, true)
++  assert.equal(f.boot.ntcTexture.effective, 'bcn')
++  assert.deepEqual(flashes, ['NTC preference saved'])
++  f.answer = args => status(args.requested)
++  await f.setNtcTexturePreference(false)
++  assert.equal(f.boot.ntcTexture.requested, false)
++  assert.equal(calls.length, 2)
++})
++
++test('invalid acknowledgement or I/O error keeps last committed choice', async () => {
++  const { fixture: f, calls, failures, flashes } = app()
++  f.answer = () => ({ ...status(true), effective: 'ntc' })
++  await assert.rejects(f.setNtcTexturePreference(true))
++  f.invoke = async () => { throw new Error('D:/secret/local.txt') }
++  await assert.rejects(f.setNtcTexturePreference(true))
++  assert.equal(f.boot.ntcTexture.requested, false)
++  assert.equal(f.boot.ntcTexture.effective, 'bcn')
++  assert.deepEqual(flashes, [])
++  assert.equal(failures.length, 2)
++  assert.ok(failures.every(failure => !String(failure).includes('secret')))
++  assert.equal(calls.length, 1)
++  assert.doesNotMatch(f.renderNtcTextureRow(), /aria-disabled="true"/)
++})
++
++test('unreadable, default no-op and update-frozen preferences make no native call', async () => {
++  const { fixture: f, calls } = app()
++  await f.setNtcTexturePreference(false)
++  f.boot.ntcTexture = status(null, 'preference-unavailable')
++  await f.setNtcTexturePreference(true)
++  f.boot.ntcTexture = status(false)
++  f.updateInstalling = true
++  await f.setNtcTexturePreference(true)
++  assert.deepEqual(calls, [])
++})
++
++test('only branded config declares Abcent native and launcher metadata; V7 release identity is unchanged', async () => {
++  const { readFileSync } = await import('node:fs')
++  const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
++  const base = JSON.parse(read('../src-tauri/tauri.conf.json'))
++  const overlay = JSON.parse(read('../src-tauri/tauri.v8-ntc.conf.json'))
++  assert.equal(overlay.app.windows[0].title, 'Abcent v 0.0.8')
++  assert.equal(overlay.productName, overlay.app.windows[0].title)
++  assert.equal(overlay.identifier, 'app.skuza.vodka.v8-ntc')
++  assert.notEqual(overlay.identifier, base.identifier)
++  assert.equal(overlay.app.windows[0].label, base.app.windows[0].label)
++  assert.equal(overlay.version, '0.0.8')
++  assert.equal(overlay.app.appDirectoriesOverride, overlay.identifier)
++  assert.match(overlay.app.appDirectoriesOverride, /^[a-z0-9.-]+$/)
++  assert.equal(base.app.appDirectoriesOverride, undefined)
++  const startup = read('../src-tauri/src/main.rs')
++  assert.ok(startup.includes('verified_adjacent_root(&base, parent)'))
++  assert.ok(startup.includes('verified_adjacent_root(&local, parent)'))
++  assert.ok(startup.includes('ordinary_directory_or_absent(&base.join("webview"))'))
++  assert.ok(startup.indexOf('verified_adjacent_root(&local, parent)') < startup.indexOf('app.manage(Launcher::new(base))'))
++  assert.ok(read('../src-tauri/src/instance.rs').includes('app.state::<crate::Launcher>().base.join("instance")'))
++  assert.equal(overlay.productName, 'Abcent v ' + overlay.version)
++  assert.equal(base.version, '0.7.3')
++  assert.ok(!Object.hasOwn(overlay, 'mainBinaryName'))
++  assert.match(read('../src-tauri/Cargo.toml'), /^version = "0\.7\.3"$/m)
++  const native = read('../src-tauri/src/main.rs')
++  assert.ok(native.includes(`const ABCENT_VERSION: &str = "${overlay.version}";`))
++  assert.ok(native.includes('app_version: launcher_version(platform::V8_NTC_PREF).to_owned()'))
++  assert.ok(native.includes('branded_config && config.version.as_deref() != Some(ABCENT_VERSION)'))
++  assert.ok(native.includes('if abcent { ABCENT_VERSION } else { updater::CURRENT_VERSION }'))
++  assert.ok(read('../src-tauri/src/updater.rs').includes('CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");'))
++  assert.match(read('../src/shell.css'), /\.wordmark-v8 \.wordmark-name \{[^}]*text-transform: none;/)
++  for (const command of ['check_update', 'previous_releases', 'install_update']) {
++    const body = read('../src-tauri/src/main.rs').split(`fn ${command}(`)[1]?.split('{')[1]
++    assert.ok(body?.trimStart().startsWith('platform::authorize_update()?;'), command)
++  }
++})
++
++test('sandboxed branded build hides update menu and never invokes the old updater', async () => {
++  const methods = new Set(['updateMenu', 'checkForUpdates', 'showPreviousVersions', 'showUpdate', 'installUpdate'])
++  const code = statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
++  assert.equal(code.length, methods.size)
++  const context = {
++    boot: { platform: { updateMode: 'disabled' } },
++    invoke() { assert.fail('an upstream update IPC must not be sent') },
++  }
++  runInNewContext(launcherScript(code.map(node => node.getText()).join('\n')), context)
++  assert.equal(context.updateMenu(), '')
++  const shell = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'mountShell')
++  assert.ok(shell.getText().includes("el('update-menu')?.addEventListener"))
++  await context.checkForUpdates(true)
++  await context.showPreviousVersions()
++  await context.installUpdate('0.7.5')
++  assert.equal(context.showUpdate(), undefined)
++})
+diff --git a/launcher/tests/v8-texture-cache-preference.test.mjs b/launcher/tests/v8-texture-cache-preference.test.mjs
+new file mode 100644
+index 0000000..03c674a
+--- /dev/null
++++ b/launcher/tests/v8-texture-cache-preference.test.mjs
+@@ -0,0 +1,113 @@
++import assert from 'node:assert/strict'
++import { registerHooks } from 'node:module'
++import test from 'node:test'
++import { runInNewContext } from 'node:vm'
++import ts from 'typescript'
++import { launcherScript, statements } from './launcher-source.mjs'
++
++registerHooks({
++  resolve(specifier, context, next) {
++    return next(specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier) ? specifier + '.ts' : specifier, context)
++  },
++})
++const names = ['parseTextureCacheStatus', 'renderTextureCacheRow', 'setTextureCachePreference']
++const code = statements
++  .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
++  .map(node => node.getText().replace(/^export /, ''))
++assert.equal(code.length, names.length)
++const status = (requested, reason = requested ? 'backend-not-integrated' : 'disabled') => ({
++  schema: 'abcent-v8-texture-cache-v2-status-v1', requested, effective: 'off', reason,
++})
++
++function app(initial = status(false)) {
++  const calls = [], failures = [], flashes = []
++  const fixture = {
++    boot: { textureCache: initial, displayName: 'Abcent v 0.0.8', ntcTexture: Object.freeze({ requested: true }) }, configQueue: Promise.resolve(), savingCount: 0,
++    textureCacheSaving: false, updateInstalling: false, tab: 'Settings',
++    el: () => ({ focus() {}, setAttribute() {} }), document: { activeElement: null, body: {} },
++    t: String, tx: String, updateSyncPill() {}, refreshSettingsViewPreservingFocus() {},
++    renderSwitch: (_kind, key, _label, checked, disabled) =>
++      `<input data-launcher="${key}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}>`,
++    flashSaved: label => flashes.push(label), reportSaveFailure: label => failures.push(label),
++    answer: ({ requested }) => status(requested),
++    invoke(command, args) {
++      calls.push([command, structuredClone(args)])
++      return Promise.resolve(fixture.answer(args))
++    },
++  }
++  runInNewContext(launcherScript(code.join('\n')), fixture)
++  return { fixture, calls, failures, flashes }
++}
++
++test('absent/unknown/forged status cannot advertise texture cache v2 activation', () => {
++  const { fixture: f } = app()
++  for (const bad of [undefined, null, {}, status(false, 'unknown'), status(true, 'disabled'),
++    status(false, 'backend-not-integrated'), status(null, 'disabled'),
++    { ...status(true), effective: 'ntc' }, { ...status(true), path: 'a' },
++    { ...status(true), requested: 'true' }]) {
++    assert.equal(f.parseTextureCacheStatus(bad), undefined)
++    f.boot.textureCache = bad
++    assert.match(f.renderTextureCacheRow(), /status is unavailable/)
++  }
++})
++
++test('the two choices express only the desired mode and rendering never writes it', () => {
++  const { fixture: f, calls } = app()
++  assert.match(f.renderTextureCacheRow(), /Active texture cache v2.*Off/s)
++  assert.match(f.renderTextureCacheRow(), /id="launcher-textureCache-off"[^>]*aria-pressed="true"/)
++  f.boot.textureCache = status(true)
++  assert.match(f.renderTextureCacheRow(), /id="launcher-textureCache-on"[^>]*aria-pressed="true"/)
++  assert.match(f.renderTextureCacheRow(), /not integrated.*Off/s)
++  f.boot.textureCache = status(null, 'preference-unavailable')
++  assert.equal((f.renderTextureCacheRow().match(/aria-disabled="true"/g) ?? []).length, 2)
++  assert.match(f.renderTextureCacheRow(), /not readable/)
++  assert.doesNotMatch(f.renderTextureCacheRow(), /aria-pressed="true"/)
++  assert.deepEqual(calls, [])
++})
++
++test('auto-save waits for a verified native reply; no second write or optimistic activation', async () => {
++  const { fixture: f, calls, flashes } = app()
++  const pending = Promise.withResolvers()
++  f.answer = () => pending.promise
++  const working = f.setTextureCachePreference(true)
++  assert.equal(f.boot.textureCache.requested, false)
++  assert.equal((f.renderTextureCacheRow().match(/aria-disabled="true"/g) ?? []).length, 2)
++  await f.setTextureCachePreference(true)
++  assert.deepEqual(calls, [['set_texture_cache_v2_preference', { requested: true }]])
++  pending.resolve(status(true))
++  await working
++  assert.equal(f.boot.textureCache.requested, true)
++  assert.equal(f.boot.textureCache.effective, 'off')
++  assert.deepEqual(flashes, ['Texture cache v2 preference saved'])
++  f.answer = args => status(args.requested)
++  await f.setTextureCachePreference(false)
++  assert.equal(f.boot.textureCache.requested, false)
++  assert.equal(calls.length, 2)
++  assert.equal(f.boot.ntcTexture.requested, true)
++})
++
++test('invalid acknowledgement or I/O error keeps last committed choice', async () => {
++  const { fixture: f, calls, failures, flashes } = app()
++  f.answer = () => ({ ...status(true), effective: 'ntc' })
++  await assert.rejects(f.setTextureCachePreference(true))
++  f.invoke = async () => { throw new Error('D:/secret/local.txt') }
++  await assert.rejects(f.setTextureCachePreference(true))
++  assert.equal(f.boot.textureCache.requested, false)
++  assert.equal(f.boot.textureCache.effective, 'off')
++  assert.deepEqual(flashes, [])
++  assert.equal(failures.length, 2)
++  assert.ok(failures.every(failure => !String(failure).includes('secret')))
++  assert.equal(calls.length, 1)
++  assert.doesNotMatch(f.renderTextureCacheRow(), /aria-disabled="true"/)
++})
++
++test('unreadable, default no-op and update-frozen preferences make no native call', async () => {
++  const { fixture: f, calls } = app()
++  await f.setTextureCachePreference(false)
++  f.boot.textureCache = status(null, 'preference-unavailable')
++  await f.setTextureCachePreference(true)
++  f.boot.textureCache = status(false)
++  f.updateInstalling = true
++  await f.setTextureCachePreference(true)
++  assert.deepEqual(calls, [])
++})
+diff --git a/launcher/tsconfig.json b/launcher/tsconfig.json
+index 89675d5..3fd4da5 100644
+--- a/launcher/tsconfig.json
++++ b/launcher/tsconfig.json
+@@ -3,6 +3,7 @@
+     "target": "ES2022",
+     "module": "ESNext",
+     "moduleResolution": "Bundler",
++    "allowImportingTsExtensions": true,
+     "lib": ["ES2022", "DOM", "DOM.Iterable", "ESNext.Disposable"],
+     "strict": true,
+     "noEmit": true,

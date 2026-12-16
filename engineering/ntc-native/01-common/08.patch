@@ -1,0 +1,961 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index bd5f5e3..eb64f19 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -244,6 +244,68 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use crate::descriptor::View;
+ use crate::texevents::{Hosted, Shape};
+ 
++#[cfg(any(test, feature = "v8-texture-route-seam"))]
++#[path = "mip_cpu_route.rs"]
++mod mip_cpu_route;
++
++#[cfg(any(test, feature = "v8-texture-route-seam"))]
++#[path = "mip_loaded_route.rs"]
++mod mip_loaded_route;
++
++#[cfg(any(test, feature = "v8-ntc-runtime-preflight"))]
++#[path = "mip_ntc_admission.rs"]
++mod mip_ntc_admission;
++
++#[cfg(test)]
++#[path = "mip_ntc_admission_tests.rs"]
++mod mip_ntc_admission_tests;
++
++#[cfg(feature = "v8-ntc-runtime-preflight")]
++#[path = "mip_ntc_preflight.rs"]
++mod mip_ntc_preflight;
++
++/// Read only the existing advisory launcher handoff, before any title/cache initialization.
++#[cfg(feature = "v8-ntc-stable-int8")]
++pub(crate) fn private_ntc_early_request() -> bool {
++    mip_ntc_admission::requested(std::env::var_os(mip_ntc_preflight::REQUEST).as_deref())
++}
++
++#[cfg(feature = "v8-ntc-source-view")]
++#[path = "mip_source_view.rs"]
++pub(crate) mod mip_source_view;
++
++#[cfg(feature = "v8-ntc-source-view")]
++#[path = "mip_source_bridge.rs"]
++mod mip_source_bridge;
++
++#[cfg(feature = "v8-ntc-source-view")]
++pub(crate) use mip_source_bridge::{source_srv, unresolved_srv};
++
++#[path = "mip_native_custody.rs"]
++mod mip_native_custody;
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[path = "mip_frozen_original.rs"]
++pub(crate) mod mip_frozen_original;
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++pub(crate) fn observed_ordinary_input(link: &mip_source_view::Link) -> bool {
++    let facts = link.lifetime_facts();
++    facts.one_mip_slot && facts.executed && !facts.escaped && !facts.conflict
++}
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++pub(crate) fn observe_ordinary_snapshot() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    mip_ntc_preflight::enabled() && *ON.get_or_init(||
++        std::env::var_os("ABCENT_NTC_OWNED_MIP_SNAPSHOT_V1").is_some_and(|v| v == "metadata-v1"))
++}
++
++
++#[cfg(feature = "v8-ntc-native-custody")]
++#[path = "mip_lifetime_audit.rs"]
++mod mip_lifetime_audit;
++
+ /// The bit every handle has set and no address has.
+ pub const HANDLE: u64 = 1 << 62;
+ 
+@@ -684,12 +746,24 @@ pub(crate) enum Op {
+     /// showing the handle are made again after them.
+     Shows { handle: u64, hosted: Arc<Hosted> },
+ }
++#[cfg(feature = "v8-ntc-stable-int8")]
++impl Op {
++    fn before_gpu_write(&self) {
++        match self {
++            Self::Upload { into,.. }|Self::GpuUpload { into,.. }|Self::Copy { into,.. } =>
++                into.ntc_mip_write_queued(),
++            Self::Shows { .. }=>{}
++        }
++    }
++}
+ // SAFETY: D3D12 resources are free-threaded.
+ unsafe impl Send for Op {}
+ 
+ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+ 
+ fn queue(ops: impl IntoIterator<Item = Op>) {
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    let ops=ops.into_iter().inspect(Op::before_gpu_write);
+     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+ }
+ 
+@@ -1333,7 +1407,7 @@ pub fn landed(into: Destination, ok: bool) {
+     };
+     // SAFETY: every byte of it has landed.
+     let bytes = unsafe { b.memory.bytes() };
+-    let (id, d, shape, new, origin) = match work {
++    let (id, mut d, shape, hosted, new, origin) = match work {
+         Work::Check(check, image) => {
+             let image = shifted_image(image);
+             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
+@@ -1347,7 +1421,7 @@ pub fn landed(into: Destination, ok: bool) {
+             if d.upload.is_some() || !d.gpu.is_empty() {
+                 made_ahead(&hosted);
+             }
+-            (id, d, shape, new, origin)
++            (id, d, shape, hosted, new, origin)
+         }
+     };
+     if d.misplaced {
+@@ -1368,6 +1442,16 @@ pub fn landed(into: Destination, ok: bool) {
+             )
+         });
+     }
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    let source = if hosted.ordinary_snapshot.is_some()
++        && origin.0 == Kind::Whole && !origin.1 && new == (0, 1)
++        && b.offset == 0 && !d.misplaced && d.done.as_slice() == [(0, 0)]
++        && ((d.gpu.is_empty() && matches!(&d.upload, Some(Op::Upload { copies, .. })
++                if matches!(copies.as_slice(), [(0, _)])))
++            || (d.upload.is_none() && matches!(d.gpu.as_slice(), [Op::GpuUpload { subresource: 0, .. }])))
++    {
++        mip_source_view::capture(shape.layout(), bytes, 80).ok()
++    } else { None };
+     // The buffer goes here, its bytes in upload memory: the map's reference
+     // to its memory with it, which the memory outlives while a request still
+     // holds it.
+@@ -1375,10 +1459,25 @@ pub fn landed(into: Destination, ok: bool) {
+     let mut pending = None;
+     // Once the first image is assembled, later mip reads cannot replace it.
+     // Keep ownership of any unused slices outside the mip lock.
+-    let mut cpu_slices = d.cpu;
++    let mut cpu_slices = std::mem::take(&mut d.cpu);
++    let mut work = Some(d);
+     with_mips(|m| {
+         let Ok(r) = record_in(&mut m.slots, handle) else { return };
+-        // Queued under the handles' lock, before a completion it allows.
++        let Some(at) = r.changes.iter().position(|c| mip_native_custody::exact_change(
++            c.id, c.open, c.found, c.shape.as_ref(), c.hosted.as_ref(), id, &shape, &hosted,
++        )) else { return };
++        let d = work.take().expect("one completed storage read");
++        // Ownership was rechecked after detile, before exposing CPU slices
++        // or either upload. Failed ownership keeps the upload/scratch in
++        // work; its destructors run outside the handles' lock.
++        #[cfg(feature = "v8-ntc-stable-int8")]
++        if let Some(source) = source && let Some(p) = hosted.ordinary_snapshot.as_ref()
++            && let Some(link) = hosted.source_view.as_deref()
++            && p.capture(mip_frozen_original::Origin { handle, change: id }, source)
++            && link.source(source) == mip_source_view::Finding::Conflict
++        {
++            p.invalidate();
++        }
+         if let Some(upload) = d.upload {
+             queue([upload]);
+         }
+@@ -1389,13 +1488,14 @@ pub fn landed(into: Destination, ok: bool) {
+             }
+             r.cpu_image = cpu_image_of(r, &shape);
+         }
+-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
++        let c = &mut r.changes[at];
+         record_pieces(c, new, shape.layout().slices, d.done);
+         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+         c.open -= 1;
+         pending = advance_ready(&mut m.store, handle, r);
+     });
+     drop(cpu_slices);
++    drop(work);
+     confirm_allocations(pending);
+ }
+ 
+@@ -1857,7 +1957,14 @@ fn detile(
+             .iter()
+             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+             .collect();
+-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
++        // The optional seam only carries the original CPU input and fill result.
++        // No candidate source, status worker, or runtime preference is wired here.
++        #[cfg(feature = "v8-texture-route-seam")]
++        let filled = mip_cpu_route::OriginalSlice::new(r, bytes, &detile_parts)
++            .fill(data, mip_cpu_route::Disabled, crate::texture::detile_into);
++        #[cfg(not(feature = "v8-texture-route-seam"))]
++        let filled = crate::texture::detile_into(r, bytes, data, &detile_parts);
++        if !filled {
+             add(NOT_DETILED, 1);
+             continue;
+         }
+@@ -2150,6 +2257,14 @@ fn complete(
+         add(CARD_BYTES, bytes);
+         ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+     }
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    if let Some(p) = hosted.ordinary_snapshot.as_ref() {
++        if whole && c.first == 0 && c.new == (0, 1) && ops.is_empty() {
++            let _ = p.close(mip_frozen_original::Origin { handle, change: c.id });
++        } else {
++            p.invalidate();
++        }
++    }
+     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+     let hashes = kept_check().then(|| Arc::new(hashes));
+     let indexed = match c.name {
+@@ -2175,6 +2290,8 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
+     add(EXCHANGED, 1);
+     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    let ops=ops.into_iter().inspect(Op::before_gpu_write);
+     queued.extend(ops);
+ }
+ 
+@@ -2781,6 +2898,34 @@ impl<T, U> Readback<T, U> {
+         }
+     }
+ 
++    /// The queue carrier names the executed native allocation, not just a
++    /// handle. While detached work or a future replacement is still pending,
++    /// keep the previous CPU/readback owner. Partial readback still follows
++    /// the exact original, but never counts as a full input.
++    fn exact_submit(&mut self, current: Option<&Arc<T>>, executed: &Arc<T>, pending: bool) -> bool {
++        if !self::mip_native_custody::exact_shown(current, executed, pending) {
++            return false;
++        }
++        self.submitted(executed);
++        matches!(self, Self::Card(source, None) if Arc::ptr_eq(source, executed))
++    }
++
++    /// Held under MIPS after a successful original-owner handoff. This
++    /// permits recording CPU provenance only, never promotion or retirement.
++    #[cfg(any(test, feature = "v8-ntc-source-view"))]
++    fn source_owner<S>(
++        &self, shown: Option<&(u32, Arc<S>, Arc<T>)>, pending: bool,
++        shape: &Arc<S>, hosted: &Arc<T>,
++    ) -> bool {
++        let Some((0, s, h)) = shown else { return false };
++        Arc::ptr_eq(s, shape) && Arc::ptr_eq(h, hosted) && !pending
++            && match self {
++                Self::Upload(_, None) => true,
++                Self::Card(card, None) => Arc::ptr_eq(card, hosted),
++                _ => false,
++            }
++    }
++
+     fn on_card(&self, shown: &Arc<T>) -> bool {
+         matches!(self, Self::Card(source, _) if Arc::ptr_eq(source, shown))
+     }
+@@ -2826,6 +2971,29 @@ struct Unsent {
+ unsafe impl Send for Unsent {}
+ unsafe impl Sync for Unsent {}
+ 
++// Classification only: a mismatch excludes this original from the detached
++// pilot. It must not change vanilla publishing of unsupported textures.
++#[cfg(test)]
++impl mip_loaded_route::OriginalCheck<Hosted, Op> for Readback<Hosted, Unsent> {
++    fn complete(&self, hosted: &Arc<Hosted>, op: &Op, mip: u16, slice: u16) -> bool {
++        use windows::core::Interface;
++        use windows::Win32::Graphics::Dxgi::Common::{
++            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
++        };
++
++        let (Op::Upload { into, buffer, copies }, Readback::Upload(src, None)) = (op, self) else {
++            return false;
++        };
++        let desc = hosted.desc();
++        Arc::ptr_eq(hosted, into) && !src.base.is_null()
++            && buffer.as_raw() == src._buffer.as_raw()
++            && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++            && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
++            && matches!(desc.Format, DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB)
++            && mip_loaded_route::complete_footprints(desc.MipLevels, mip, slice, copies, &src.copies)
++    }
++}
++
+ thread_local! {
+     /// The loaded textures handed out on this thread since its last place
+     /// ended ([`placed_pages`]): handle, memory, bytes.
+@@ -2837,12 +3005,43 @@ thread_local! {
+ /// At the end of the place the title's source pages may be given up, so the
+ /// worker owns the snapshot. If it cannot be staged, detiling runs inline.
+ /// The texture rests in shader-read and copy-source states. Never returns 0.
++#[inline]
+ pub fn hand_out_loaded(l: &Loaded) -> u64 {
++    hand_out_loaded_impl::<false>(l)
++}
++
++/// Select the private metadata observer once, at confirmed title-hook install.
++/// Request is not a GPU capability and this does not initialize the host/cache.
++#[cfg(feature = "v8-ntc-runtime-preflight")]
++pub fn select_v8_loaded_texture_preflight() -> bool {
++    mip_ntc_preflight::select_for_install()
++}
++
++/// Loaded placement variant for the explicitly selected hook. Always produces
++/// the same original resource/descriptor path: this reports advisory states only.
++#[cfg(feature = "v8-ntc-runtime-preflight")]
++pub fn hand_out_loaded_v8_preflight(l: &Loaded) -> u64 {
++    if !mip_ntc_preflight::enabled() {
++        return hand_out_loaded(l);
++    }
++    hand_out_loaded_impl::<true>(l)
++}
++
++fn hand_out_loaded_impl<const PREFLIGHT: bool>(l: &Loaded) -> u64 {
+     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
+     add(LOADED_HANDED, 1);
+     let key = crate::resource::placed_desc_key(&l.desc);
+     let shape = crate::texevents::handle_shape(&key, 0);
+     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
++    #[cfg(feature = "v8-ntc-source-view")]
++    let hosted = hosted.map(|mut original| {
++        if PREFLIGHT && let Some(h) = Arc::get_mut(&mut original)
++            && matches!(h.desc().Format.0, 70..=84 | 94..=99)
++        {
++            h.source_view = Some(Arc::default());
++        }
++        original
++    });
+     if let Some(ref h) = hosted {
+         made_ahead(h);
+     }
+@@ -2912,8 +3111,18 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+             )
+         });
+     }
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    let mut observation = None;
++    #[cfg(feature = "v8-ntc-source-view")]
++    let inline_source = if PREFLIGHT && job.is_none() {
++        shape.clone().zip(hosted.clone())
++    } else { None };
+     let handle = with_mips(|m| {
+         let handle = insert(m, record);
++        #[cfg(feature = "v8-ntc-runtime-preflight")]
++        if PREFLIGHT {
++            observation = Some(mip_ntc_preflight::observe_locked(m, handle, hosted.as_ref(), bytes.len()));
++        }
+         if handle != HANDLE
+             && has_bytes
+             && let (Some(shape), Some(hosted)) = (shape, hosted)
+@@ -2924,18 +3133,30 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+                 // The entry and the inline detile's ops publish together.
+                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
++                let ops=upload.into_iter().chain([Op::Shows { handle, hosted }]);
++                #[cfg(feature = "v8-ntc-stable-int8")]
++                let ops=ops.inspect(Op::before_gpu_write);
++                queued.extend(ops);
+             }
+         }
+         handle
+     });
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    if PREFLIGHT && let Some(input) = observation {
++        mip_ntc_preflight::note(mip_ntc_preflight::Stage::Placement, input);
++        #[cfg(feature = "v8-ntc-source-view")]
++        if let Some((shape, hosted)) = inline_source {
++            // Inline: the title's placement borrow ends with this call.
++            mip_source_bridge::placed(handle, &shape, &hosted, input, bytes);
++        }
++    }
+     if handle != HANDLE {
+         if let Some(job) = job {
+-            match send_loaded_detile(handle, job) {
++            match send_loaded_detile::<PREFLIGHT>(handle, job) {
+                 Ok(()) => add(DEFERRED, 1),
+                 Err(job) => {
+                     add(FALLBACK, 1);
+-                    run_loaded_detile(handle, job);
++                    run_loaded_detile::<PREFLIGHT>(handle, job);
+                 }
+             }
+         }
+@@ -2997,16 +3218,25 @@ struct LoadedDetile {
+     landing: Arc<Landing>,
+ }
+ 
+-fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+-    static WORKER: OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>> = OnceLock::new();
+-    let sender = WORKER.get_or_init(|| {
++fn send_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
++    // A static in a generic function is shared across monomorphizations, so
++    // use distinct cells. Only the installed title handler starts its worker.
++    type Worker = OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>>;
++    static WORKER: Worker = OnceLock::new();
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    static PREFLIGHT_WORKER: Worker = OnceLock::new();
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    let worker = if PREFLIGHT { &PREFLIGHT_WORKER } else { &WORKER };
++    #[cfg(not(feature = "v8-ntc-runtime-preflight"))]
++    let worker = &WORKER;
++    let sender = worker.get_or_init(|| {
+         let (send, receive) = mpsc::channel();
+         match std::thread::Builder::new().name("larp-detile".into()).spawn(move || {
+             if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
+                 tracing::warn!("mips: detile worker frame-thread setup panicked");
+             }
+             for (handle, job) in receive {
+-                run_loaded_detile(handle, job);
++                run_loaded_detile::<PREFLIGHT>(handle, job);
+             }
+         }) {
+             Ok(_) => Some(send),
+@@ -3022,31 +3252,111 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
+     }
+ }
+ 
+-fn run_loaded_detile(handle: u64, job: LoadedDetile) {
++fn run_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) {
++    #[cfg(feature = "v8-ntc-source-view")]
++    let mut accepted = mip_ntc_admission::Input::Stale;
+     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
+             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.bytes);
+-            publish_loaded_detile(handle, &job.hosted, upload, readback);
++            publish_loaded_detile::<PREFLIGHT>(
++                handle, &job.hosted,
++                #[cfg(any(feature = "v8-texture-route-seam", feature = "v8-ntc-runtime-preflight"))]
++                &job.landing,
++                #[cfg(feature = "v8-ntc-runtime-preflight")]
++                if PREFLIGHT { job.snapshot.bytes.len() } else { 0 },
++                upload, readback,
++                #[cfg(feature = "v8-ntc-source-view")]
++                &mut accepted,
++            );
+         }
+     }));
+     if finished.is_err() {
+         tracing::warn!(handle, "mips: loaded texture detiling panicked");
+-        publish_loaded_detile(handle, &job.hosted, None, Readback::Unavailable);
++        publish_loaded_detile::<PREFLIGHT>(
++            handle, &job.hosted,
++            #[cfg(any(feature = "v8-texture-route-seam", feature = "v8-ntc-runtime-preflight"))]
++            &job.landing,
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            if PREFLIGHT { job.snapshot.bytes.len() } else { 0 },
++            None, Readback::Unavailable,
++            #[cfg(feature = "v8-ntc-source-view")]
++            &mut accepted,
++        );
+     }
+     job.landing.finish();
++    #[cfg(feature = "v8-ntc-source-view")]
++    if PREFLIGHT && finished.is_ok() {
++        // No waiter depends on this work. Never touch released title pages.
++        mip_source_bridge::placed(handle, &job.shape, &job.hosted, accepted, &job.snapshot.bytes);
++    }
+ }
+ 
+-fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
++fn publish_loaded_detile<const PREFLIGHT: bool>(
++    handle: u64, hosted: &Arc<Hosted>,
++    #[cfg(any(feature = "v8-texture-route-seam", feature = "v8-ntc-runtime-preflight"))]
++    landing: &Arc<Landing>,
++    #[cfg(feature = "v8-ntc-runtime-preflight")] source_bytes: usize,
++    upload: Option<Op>, readback: Readback<Hosted, Unsent>,
++    #[cfg(feature = "v8-ntc-source-view")] accepted: &mut mip_ntc_admission::Input,
++) {
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    let mut observation = mip_ntc_admission::Input::Stale;
++    #[cfg(feature = "v8-texture-route-seam")]
++    let mut original = Some(mip_loaded_route::OriginalPublication::new(hosted, landing, upload, readback));
++    #[cfg(feature = "v8-texture-route-seam")]
++    let mut retired = (None, None);
+     with_mips(|m| {
+         if let Ok(r) = record(m, handle)
+             && let Some(loading) = r.loaded.as_mut()
+             && loading.landing.is_some()
+         {
+-            loading.readback = readback;
+-            loading.landing = None;
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            let observe_exact_landing = PREFLIGHT
++                && loading.landing.as_ref().is_some_and(|live| Arc::ptr_eq(live, landing))
++                && r.shown.as_ref().is_some_and(|(_, _, live)| Arc::ptr_eq(live, hosted));
++            #[cfg(feature = "v8-texture-route-seam")]
++            let (upload, readback) = {
++                let Some(live_landing) = loading.landing.as_ref() else { return };
++                let live_hosted = r.shown.as_ref().map(|(_, _, hosted)| hosted);
++                let Some(pending) = original.as_ref() else { return };
++                match pending.disposition(live_hosted, live_landing,
++                    matches!(loading.readback, Readback::Unavailable))
++                {
++                    mip_loaded_route::OriginalDisposition::Preserve => return,
++                    mip_loaded_route::OriginalDisposition::DetachOnlyObsoleteLanding => {
++                        retired.0 = loading.landing.take();
++                        return;
++                    }
++                    mip_loaded_route::OriginalDisposition::PublishOriginal => {}
++                }
++                let Some(pair) = original.take().and_then(|p| p.take(live_hosted, live_landing)) else { return };
++                pair
++            };
++            #[cfg(feature = "v8-texture-route-seam")]
++            {
++                let previous = std::mem::replace(&mut loading.readback, readback);
++                retired = (loading.landing.take(), Some(previous));
++            }
++            #[cfg(not(feature = "v8-texture-route-seam"))]
++            {
++                loading.readback = readback;
++                loading.landing = None;
++            }
+             queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            if observe_exact_landing {
++                observation = mip_ntc_preflight::observe_locked(m, handle, Some(hosted), source_bytes);
++            }
+         }
+     });
++    #[cfg(feature = "v8-texture-route-seam")]
++    drop((original, retired));
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    if PREFLIGHT {
++        mip_ntc_preflight::note(mip_ntc_preflight::Stage::DeferredUpload, observation);
++        #[cfg(feature = "v8-ntc-source-view")]
++        { *accepted = observation; }
++    }
+ }
+ 
+ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
+@@ -3112,6 +3422,9 @@ pub(crate) enum AtHandle {
+     /// A loaded handle: an object whose texture is this one, in this
+     /// resting state (a host resource state).
+     Loaded(ID3D12Resource, u32),
++    // Parallel diagnostic metadata only; no extra Hosted or COM owner.
++    #[cfg(feature = "v8-ntc-source-view")]
++    Observed(ID3D12Resource, u32, Arc<mip_source_view::Link>),
+     /// Refused (said).
+     Refused,
+ }
+@@ -3175,6 +3488,14 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
+         };
+         if let Some(l) = r.loaded.as_mut() {
+             l.objects += 1;
++            #[cfg(feature = "v8-ntc-native-custody")]
++            if let Some(link) = hosted.source_view.as_deref() {
++                // A direct title resource can later be written or copied
++                // without going through the texture-view registry. This
++                // escape is irreversible for this allocation's provider lane.
++                hosted.ntc_original_will_change();
++                mip_source_bridge::native_object_escape(link);
++            }
+         }
+         Ok(hosted)
+     });
+@@ -3196,6 +3517,10 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
+                 }
+             });
+             add(OBJECTS_MADE, 1);
++            #[cfg(feature = "v8-ntc-source-view")]
++            if let Some(link) = hosted.source_view.as_ref() {
++                return AtHandle::Observed(texture.clone(), hosted.rest().0 as u32, link.clone());
++            }
+             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+         }
+         None => {
+@@ -3303,17 +3628,36 @@ thread_local! {
+ /// Uploaded levels can be read on the card after their command list
+ /// is submitted. Apply the exchanges in order under one lock per batch
+ /// (larpcity/larp#5698), without deferring a mark past a later upload.
+-pub(crate) fn sent(handles: &[u64]) {
+-    if handles.is_empty() {
++pub(crate) fn sent(executed: &[(u64, Arc<Hosted>)]) {
++    if executed.is_empty() {
+         return;
+     }
+     with_mips(|m| {
+-        for &handle in handles {
+-            if let Ok(r) = record(m, handle)
++        for (handle, owner) in executed {
++            #[cfg(feature = "v8-ntc-stable-int8")]
++            if let Some(p) = owner.ordinary_snapshot.as_ref()
++                && let Ok(r) = record_ref(m, *handle)
++                && r.loaded.is_none() && r.shown_whole
++                && r.shown.as_ref().is_some_and(|(base, _, shown)| *base == 0 && Arc::ptr_eq(shown, owner))
++                && owner.made().is_some() && p.executed(*handle)
++                && let Some(link) = owner.source_view.as_deref()
++            {
++                // Same Arc as the actually executed, whole private upload;
++                // no comparison of a recycled handle or just ordinal/shape.
++                mip_source_bridge::native_original_executed(link);
++            }
++            if let Ok(r) = record(m, *handle)
+                 && let Some(l) = r.loaded.as_mut()
+                 && let Some((_, _, shown)) = &r.shown
++                && owner.made().is_some()
+             {
+-                l.readback.submitted(shown);
++                let _full = l.readback.exact_submit(Some(shown), owner, l.landing.is_some());
++                #[cfg(feature = "v8-ntc-native-custody")]
++                if _full && let Some(link) = owner.source_view.as_deref() {
++                    // CPU-only marker on the exact owning Link. It records
++                    // queue submission, not Signal, completion or a sample.
++                    mip_source_bridge::native_original_executed(link);
++                }
+             }
+         }
+     });
+@@ -3341,7 +3685,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+         Card(Arc<Hosted>, Plan),
+         Wait(Arc<Landing>),
+     }
+-    let look = || with_mips(|m| {
++    let look = |#[cfg(feature = "v8-texture-route-seam")] waited: Option<&Arc<Landing>>| with_mips(|m| {
+         let r = record(m, handle).map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {level})")))?;
+         let texinfo = r.range.texinfo;
+         let Some(l) = r.loaded.as_ref() else {
+@@ -3356,6 +3700,10 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+             return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")));
+         };
+         if let Some(landing) = &l.landing {
++            #[cfg(feature = "v8-texture-route-seam")]
++            if mip_loaded_route::already_waited(waited, landing) {
++                return Err(unread(NOT_READ, detail, || format!("loaded handle {handle:#x}: finished landing did not publish")));
++            }
+             return Ok(Got::Wait(landing.clone()));
+         }
+         let Some(plan) = plan(&shape, &hosted, level) else {
+@@ -3388,13 +3736,20 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+             })),
+         }
+     });
++    #[cfg(feature = "v8-texture-route-seam")]
++    let mut waited = None;
+     let (hosted, plan) = loop {
+-        match look()? {
++        match look(
++            #[cfg(feature = "v8-texture-route-seam")]
++            waited.as_ref(),
++        )? {
+             Got::Image(image) => return Ok(image),
+             Got::Card(hosted, plan) => break (hosted, plan),
+             Got::Wait(landing) => {
+                 let began = std::time::Instant::now();
+                 landing.wait();
++                #[cfg(feature = "v8-texture-route-seam")]
++                { waited = Some(landing); }
+                 add(LANDING_US, began.elapsed().as_micros() as u64);
+             }
+         }
+@@ -3816,6 +4171,10 @@ pub(crate) fn remade(n: u64) {
+ /// premises found wrong since the start, when one of the counts moved since
+ /// the line last said them.
+ pub(crate) fn line(frames: f64) {
++    #[cfg(feature = "v8-ntc-source-view")]
++    if mip_ntc_preflight::enabled() { mip_source_bridge::line(); }
++    #[cfg(feature = "v8-ntc-native-custody")]
++    mip_lifetime_audit::schedule();
+     #[cfg(feature = "diagnostics")]
+     {
+         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+diff --git a/crates/larp-gpu/src/nvprofile.rs b/crates/larp-gpu/src/nvprofile.rs
+index fc1389b..102ac50 100644
+--- a/crates/larp-gpu/src/nvprofile.rs
++++ b/crates/larp-gpu/src/nvprofile.rs
+@@ -349,6 +349,12 @@ pub fn ensure() -> Outcome {
+     if cfg!(test) {
+         return Outcome::NotHere("driver profile changes disabled in GPU tests".to_owned());
+     }
++    if cfg!(feature = "abcent-private-playtest") {
++        return Outcome::NotHere("driver profile changes disabled in private Abcent playtest".to_owned());
++    }
++    if cfg!(feature = "v8-preflight-alpha") {
++        return Outcome::NotHere("driver profile changes are disabled in the Abcent preflight alpha".to_owned());
++    }
+     if crate::host::on_wine() {
+         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
+     }
+@@ -371,6 +377,7 @@ fn gpu_tests_leave_the_driver_profile_alone() {
+ /// Before the host device is made: the setting is in this program's driver
+ /// profile from here on (the module's comment). What was found or done is
+ /// said in one line; a failure leaves the steps to the user.
++#[cfg(not(any(feature = "v8-preflight-alpha", feature = "abcent-private-playtest")))]
+ pub(crate) fn apply() {
+     let setting = format_args!("{SETTING:#010x}");
+     match ensure() {
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 651b5d5..4716b4b 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -2252,6 +2252,13 @@ fn root_key(
+     RootKey { device: device.as_raw() as usize, flags: flags.0, params, samplers }
+ }
+ 
++#[cfg(feature = "v8-private-ntc-import")]
++#[path = "ntc_private_root.rs"]
++mod ntc_private_root;
++#[cfg(all(feature = "v8-private-ntc-import", feature = "v8-ntc-stable620-engineering"))]
++pub(crate) use ntc_private_root::native::exact_tail_root;
++
++
+ /// The size of a root signature of `params`, in DWORDs: a value of root
+ /// constants one, a root descriptor two (a GPU address), a descriptor table
+ /// one. D3D12 allows 64 (`larp_shader::emit::ROOT_SIGNATURE_DWORDS`).
+diff --git a/crates/larp-gpu/src/pipeline/ntc_private_root.rs b/crates/larp-gpu/src/pipeline/ntc_private_root.rs
+new file mode 100644
+index 0000000..8ae4992
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/ntc_private_root.rs
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Engineering-only root ABI and private-tail geometry. This module does not
++//! allocate a heap, attest one, publish a descriptor, or bind a GPU command.
++#![allow(dead_code, reason = "The engineering probe has no production binder.")]
++
++/// One final slot excluded from the union of all legacy slot domains.
++/// This is a geometry plan, not proof of a physical heap or its ownership.
++#[derive(Debug)]
++pub(super) struct PrivateSuffix {
++    next: Option<u32>,
++}
++
++/// Noncopyable claim. Dropping it never returns the slot to an allocator.
++/// No method exposes the raw index or any CPU/GPU descriptor handle.
++#[derive(Debug)]
++pub(super) struct PrivateClaim {
++    index: u32,
++}
++
++impl PrivateSuffix {
++    /// All range counts are exclusive ends, measured from the same heap origin.
++    /// The caller must compute legacy_end across title, staged, singles, and
++    /// any null/maintenance slots reachable by ordinary code.
++    pub(super) fn plan(
++        physical_count: u32,
++        legacy_end: u32,
++        shadow_end: u32,
++        registered_end: u32,
++        max_shader_index: u32,
++    ) -> Option<Self> {
++        (legacy_end != 0
++            && legacy_end.checked_add(1) == Some(physical_count)
++            && shadow_end <= legacy_end
++            && registered_end <= legacy_end
++            && max_shader_index < legacy_end)
++            .then_some(Self { next: Some(legacy_end) })
++    }
++
++    pub(super) fn take(&mut self) -> Option<PrivateClaim> {
++        self.next.take().map(|index| PrivateClaim { index })
++    }
++}
++
++#[cfg(windows)]
++pub(in crate::pipeline::host) mod native {
++    use super::PrivateClaim;
++    #[cfg(feature = "v8-ntc-stable620-engineering")]
++    use super::PrivateSuffix;
++    use crate::pipeline::host::root_param_dwords;
++    use larp_shader::emit::{
++        ROOT_SIGNATURE_DWORDS,
++        private_ntc_import::{REGISTER, SPACE, ImportProbe},
++    };
++    use windows::Win32::Graphics::{
++        Direct3D::ID3DBlob,
++        Direct3D12::*,
++    };
++
++    /// Run a synchronous synthetic compute-root serialization step with one
++    /// extra static SRV table, from the exact wrapped engineering shader.
++    /// Ordinary pipeline/cache paths do not call this. No GPU handle is
++    /// produced; the claim is a geometry guard, not binding authority.
++    pub(in crate::pipeline::host) fn with_compute_parameters<R>(
++        probe: &ImportProbe,
++        _claim: &PrivateClaim,
++        prior: &[D3D12_ROOT_PARAMETER1],
++        consume: impl FnOnce(&[D3D12_ROOT_PARAMETER1], u32) -> R,
++    ) -> Option<R> {
++        if !probe.imported() || prior.len() >= ROOT_SIGNATURE_DWORDS as usize {
++            return None;
++        }
++        // Validate each parameter individually before summing, so a malformed
++        // root-constant count cannot overflow the legacy summation helper.
++        let prior_dwords = prior.iter().try_fold(0u32, |sum, root| {
++            let cost = root_param_dwords(std::slice::from_ref(root));
++            sum.checked_add(cost)
++                .filter(|&value| cost != 0 && value < ROOT_SIGNATURE_DWORDS)
++        })?;
++        if prior_dwords + 1 > ROOT_SIGNATURE_DWORDS {
++            return None;
++        }
++        let range = D3D12_DESCRIPTOR_RANGE1 {
++            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++            NumDescriptors: 1,
++            BaseShaderRegister: REGISTER,
++            RegisterSpace: SPACE,
++            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC,
++            OffsetInDescriptorsFromTableStart: 0,
++        };
++        let index = prior.len() as u32;
++        let mut params = prior.to_vec();
++        params.push(D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
++                    NumDescriptorRanges: 1,
++                    pDescriptorRanges: &range,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        });
++        // The extra range stays live until synchronous serialization returns.
++        // As with the existing host helper, no raw range pointer may be used
++        // asynchronously. The real serializer also rejects register collisions.
++        Some(consume(&params, index))
++    }
++
++    /// The one authored engine-translated program. All of its resources
++    /// are exact static bindings. No generic caller supplies arbitrary
++    /// root flags, stages, replacement DXIL, or space37 operands.
++    #[cfg(feature = "v8-ntc-stable620-engineering")]
++    pub(crate) fn exact_tail_root(
++        probe: &ImportProbe,
++        public: u32,
++        physical: u32,
++    ) -> Option<(Box<[u8]>, u32)> {
++        use larp_shader::{Container, FourCC};
++        if !probe.imported() || probe.static_samplers() != [[146, 0, 0, 0]] { return None; }
++        let dxil = Container::parse(probe.dxil()).ok()?;
++        let bits = dxil.part(FourCC::SFI0)?.data;
++        if u64::from_le_bytes(bits.try_into().ok()?) != 0 { return None; }
++        let psv = dxil.part(FourCC::PSV0)?.data;
++        if psv.get(28) != Some(&5) || psv.get(52..60)? != [4, 0, 0, 0, 24, 0, 0, 0] {
++            return None;
++        }
++        let names = [
++            [1u32, 0, 0, 0, 14, 0],   // s0, space0, immediate point/clamp
++            [2, 0, 0, 0, 13, 0],      // b0, space0, root constants
++            [3, SPACE, REGISTER, REGISTER, 2, 0],  // separate typed 2D SRV
++            [7, 1, 1, 1, 11, 0],      // u1, space1, raw root UAV, no heap lookup
++        ];
++        let mut reflected = Vec::new();
++        for row in psv.get(60..156)?.chunks_exact(24) {
++            let code: [u32; 6] = std::array::from_fn(|i|
++                u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap()));
++            if !names.contains(&code) || reflected.contains(&code) { return None; }
++            reflected.push(code);
++        }
++
++        let mut geometry = PrivateSuffix::plan(physical, public, public, public, public.checked_sub(1)?)?;
++        let claim = geometry.take()?;
++        let prior = [
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS {
++                    ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4,
++                }},
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                    ShaderRegister: 1, RegisterSpace: 1,
++                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                }},
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++        ];
++        let s = larp_shader::emit::StaticSampler::from_words(probe.static_samplers()[0]);
++        let sampler = D3D12_STATIC_SAMPLER_DESC {
++            Filter: D3D12_FILTER(s.filter as i32),
++            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
++            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
++            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
++            MipLODBias: s.mip_lod_bias,
++            MaxAnisotropy: s.max_anisotropy,
++            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
++            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
++            MinLOD: s.min_lod, MaxLOD: s.max_lod,
++            ShaderRegister: 0, RegisterSpace: larp_shader::emit::SAMPLER_SPACE,
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        };
++        // SAFETY: exactly two inline parameters; the serializer appends a
++        // live static one-entry table. Neither directly-indexed flag is set.
++        unsafe { serialize_probe_layout(probe, &claim, &prior, &[sampler], D3D12_ROOT_SIGNATURE_FLAG_NONE) }
++    }
++
++    /// Synchronously serialize only the explicit engineering compute layout.
++    /// No device object, normal root/PSO cache or shader-visible handle is touched.
++    ///
++    /// # Safety
++    /// The caller keeps all pointer-bearing ranges in prior initialized and
++    /// addressable until the serializer returns. The probe must be paired
++    /// with its actually reflected base layout and sampler declarations.
++    pub(in crate::pipeline::host) unsafe fn serialize_probe_layout(
++        probe: &ImportProbe,
++        claim: &PrivateClaim,
++        prior: &[D3D12_ROOT_PARAMETER1],
++        samplers: &[D3D12_STATIC_SAMPLER_DESC],
++        flags: D3D12_ROOT_SIGNATURE_FLAGS,
++    ) -> Option<(Box<[u8]>, u32)> {
++        with_compute_parameters(probe, claim, prior, |params, index| {
++            let root = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                        NumParameters: params.len() as u32,
++                        pParameters: params.as_ptr(),
++                        NumStaticSamplers: u32::try_from(samplers.len()).ok()?,
++                        pStaticSamplers: samplers.as_ptr(),
++                        Flags: flags,
++                    },
++                },
++            };
++            let mut blob: Option<ID3DBlob> = None;
++            // SAFETY: all arrays including the private range are borrowed only
++            // inside this synchronous closure.
++            unsafe { D3D12SerializeVersionedRootSignature(&root, &mut blob, None) }.ok()?;
++            let blob = blob?;
++            // SAFETY: the live serializer output owns these immutable bytes.
++            let (ptr, len) = unsafe { (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
++            if ptr.is_null() || !(1..=64 * 1024).contains(&len) { return None; }
++            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
++            Some((bytes.into(), index))
++        })?
++    }
++}
++
++#[cfg(test)]
++#[path = "ntc_private_root_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/pipeline/ntc_private_root_tests.rs b/crates/larp-gpu/src/pipeline/ntc_private_root_tests.rs
+new file mode 100644
+index 0000000..35f13de
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/ntc_private_root_tests.rs
+@@ -0,0 +1,27 @@
++use super::PrivateSuffix;
++
++#[test]
++fn only_one_physical_slot_beyond_the_entire_legacy_domain() {
++    assert!(PrivateSuffix::plan(1025, 1024, 1024, 1024, 1023).is_some());
++    assert!(PrivateSuffix::plan(1024, 1024, 1024, 1024, 1023).is_none());
++    assert!(PrivateSuffix::plan(1026, 1024, 1024, 1024, 1023).is_none());
++}
++#[test]
++fn no_overlap_with_shadow_known_range_or_shader_clamp() {
++    assert!(PrivateSuffix::plan(1025, 1024, 1025, 1024, 1023).is_none());
++    assert!(PrivateSuffix::plan(1025, 1024, 1024, 1025, 1023).is_none());
++    assert!(PrivateSuffix::plan(1025, 1024, 1024, 1024, 1024).is_none());
++}
++#[test]
++fn invalid_extremes_fail_closed() {
++    assert!(PrivateSuffix::plan(1, 0, 0, 0, 0).is_none());
++    assert!(PrivateSuffix::plan(0, u32::MAX, 0, 0, 0).is_none());
++}
++#[test]
++fn claim_is_not_rearmed() {
++    let mut v = PrivateSuffix::plan(33, 32, 32, 32, 31).unwrap();
++    let claim = v.take().unwrap();
++    assert_eq!(claim.index, 32);
++    drop(claim);
++    assert!(v.take().is_none());
++}

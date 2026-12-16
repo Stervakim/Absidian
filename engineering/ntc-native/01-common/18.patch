@@ -1,0 +1,750 @@
+diff --git a/launcher/src/locales/it.ts b/launcher/src/locales/it.ts
+index b69fe52..c227a54 100644
+--- a/launcher/src/locales/it.ts
++++ b/launcher/src/locales/it.ts
+@@ -229,6 +229,12 @@ export default {
+   "{0} · Review later in System.": "{0} · Puoi controllare più tardi in Sistema.",
+   "PC recommendations are optional.": "I consigli per il PC sono facoltativi.",
+   "Review": "Esamina",
++  "Prefer NVIDIA NTC textures": "Preferisci le texture NVIDIA NTC",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "Preferenza attiva. NTC non è ancora integrato; vengono usate le texture BCn originali.",
++  "NTC preference is not readable. Original BCn textures are used.": "Impossibile leggere la preferenza NTC. Vengono usate le texture BCn originali.",
++  "NTC preference off. Original BCn textures are used.": "Preferenza NTC disattivata. Vengono usate le texture BCn originali.",
++  "Could not save the NTC preference": "Impossibile salvare la preferenza NTC",
++  "NTC preference saved": "Preferenza NTC salvata",
+   "Remember window size and maximized state": "Ricorda le dimensioni della finestra e se è ingrandita",
+   "Desktop shortcut": "Collegamento sul desktop",
+   "One click starts the game with these settings, without opening the launcher.": "Un clic avvia il gioco con queste impostazioni senza aprire il launcher.",
+diff --git a/launcher/src/locales/ko.ts b/launcher/src/locales/ko.ts
+index 520c62d..5ffb6f5 100644
+--- a/launcher/src/locales/ko.ts
++++ b/launcher/src/locales/ko.ts
+@@ -248,6 +248,12 @@ export default {
+   "{0} · Review later in System.": "{0} · 나중에 시스템에서 확인하세요.",
+   "PC recommendations are optional.": "PC 권장 사항은 선택 사항입니다.",
+   "Review": "확인",
++  "Prefer NVIDIA NTC textures": "NVIDIA NTC 텍스처 우선 사용",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "환경설정이 켜져 있습니다. NTC가 아직 통합되지 않아 원본 BCn 텍스처를 사용합니다.",
++  "NTC preference is not readable. Original BCn textures are used.": "NTC 환경설정을 읽을 수 없습니다. 원본 BCn 텍스처를 사용합니다.",
++  "NTC preference off. Original BCn textures are used.": "NTC 환경설정이 꺼져 있습니다. 원본 BCn 텍스처를 사용합니다.",
++  "Could not save the NTC preference": "NTC 환경설정을 저장하지 못했습니다",
++  "NTC preference saved": "NTC 환경설정을 저장했습니다",
+   "Remember window size and maximized state": "창 크기 및 최대화 상태 기억",
+   "Desktop shortcut": "바탕 화면 바로 가기",
+   "One click starts the game with these settings, without opening the launcher.": "한 번의 클릭으로 런처를 열지 않고 이 설정으로 게임을 시작합니다.",
+diff --git a/launcher/src/locales/pl.ts b/launcher/src/locales/pl.ts
+index 44ec9eb..c40de3e 100644
+--- a/launcher/src/locales/pl.ts
++++ b/launcher/src/locales/pl.ts
+@@ -153,6 +153,12 @@ export default {
+   "{0} · Review later in System.": "{0} · Sprawdź później na karcie System.",
+   "PC recommendations are optional.": "Zalecenia dla PC są opcjonalne.",
+   "Review": "Sprawdź",
++  "Prefer NVIDIA NTC textures": "Preferuj tekstury NVIDIA NTC",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "Preferencja włączona. NTC nie jest jeszcze zintegrowane; używane są oryginalne tekstury BCn.",
++  "NTC preference is not readable. Original BCn textures are used.": "Nie można odczytać preferencji NTC. Używane są oryginalne tekstury BCn.",
++  "NTC preference off. Original BCn textures are used.": "Preferencja NTC wyłączona. Używane są oryginalne tekstury BCn.",
++  "Could not save the NTC preference": "Nie udało się zapisać preferencji NTC",
++  "NTC preference saved": "Zapisano preferencję NTC",
+   "Remember window size and maximized state": "Zapamiętaj rozmiar okna i stan maksymalizacji",
+   "Desktop shortcut": "Skrót na pulpicie",
+   "One click starts the game with these settings, without opening the launcher.": "Jednym kliknięciem uruchomisz grę z tymi ustawieniami bez otwierania launchera.",
+diff --git a/launcher/src/locales/pt-BR.ts b/launcher/src/locales/pt-BR.ts
+index ff69bff..c1a8029 100644
+--- a/launcher/src/locales/pt-BR.ts
++++ b/launcher/src/locales/pt-BR.ts
+@@ -152,6 +152,12 @@ export default {
+   "{0} · Review later in System.": "{0} · Confira depois em Sistema.",
+   "PC recommendations are optional.": "As recomendações para o PC são opcionais.",
+   "Review": "Conferir",
++  "Prefer NVIDIA NTC textures": "Preferir texturas NVIDIA NTC",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "Preferência ativada. O NTC ainda não foi integrado; as texturas BCn originais são usadas.",
++  "NTC preference is not readable. Original BCn textures are used.": "Não foi possível ler a preferência de NTC. As texturas BCn originais são usadas.",
++  "NTC preference off. Original BCn textures are used.": "Preferência de NTC desativada. As texturas BCn originais são usadas.",
++  "Could not save the NTC preference": "Não foi possível salvar a preferência de NTC",
++  "NTC preference saved": "Preferência de NTC salva",
+   "Remember window size and maximized state": "Lembrar o tamanho da janela e se ela está maximizada",
+   "Desktop shortcut": "Atalho na área de trabalho",
+   "One click starts the game with these settings, without opening the launcher.": "Um clique inicia o jogo com estas configurações sem abrir o launcher.",
+diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
+index aadf659..91618d9 100644
+--- a/launcher/src/locales/ru.ts
++++ b/launcher/src/locales/ru.ts
+@@ -1,5 +1,34 @@
+ // English keys are also the fallback strings used by the launcher.
+ export default {
++  "Texture cache v2 (DirectStorage)": "Кэш текстур v2 (DirectStorage)",
++  "Texture cache v2 status is unavailable.": "Статус кэша текстур v2 недоступен.",
++  "Requested texture cache v2 mode": "Запрошенный режим кэша текстур v2",
++  "Active texture cache v2": "Фактическое состояние кэша текстур v2",
++  "Preference on. The v2 cache backend is not integrated.": "Предпочтение включено. Кэш v2 не подключён к движку.",
++  "Texture cache v2 preference is not readable.": "Не удалось прочитать предпочтение кэша текстур v2.",
++  "Texture cache v2 preference off.": "Предпочтение кэша текстур v2 выключено.",
++  "The existing cache and NTC preference are unchanged.": "Существующий кэш и предпочтение NTC не меняются.",
++  "Could not save the Texture cache v2 preference": "Не удалось сохранить предпочтение кэша текстур v2",
++  "Texture cache v2 preference saved": "Предпочтение кэша текстур v2 сохранено",
++  "Abcent": "Abcent",
++  "Game INI settings are read-only in this Alpha. Launcher preferences are still available.": "В этой альфа-версии настройки игры из INI нельзя изменить. Настройки лаунчера по-прежнему доступны.",
++  "External links cannot be opened from this Alpha.": "В этой альфа-версии внешние ссылки нельзя открыть из лаунчера.",
++  "About & licenses": "О программе и лицензии",
++  "Changes and design: Abcent team": "Изменения и оформление: команда Abcent",
++  "Original project and contributors:": "Исходный проект и его авторы:",
++  "Original copyright and third-party notices remain in the corresponding source (LICENSE and third-party).": "Авторские права и уведомления о сторонних компонентах сохранены в исходниках (LICENSE и third-party).",
++  "Abcent palette": "Палитра Abcent",
++  "Burgundy and cognac styling (saved as Ember)": "Бордо и коньячный акцент (сохраняется как Ember)",
++  "NVIDIA NTC textures": "Текстуры NVIDIA NTC",
++  "Texture status is unavailable. NTC activation is not confirmed.": "Статус текстур недоступен. Активация NTC не подтверждена.",
++  "Requested texture mode": "Запрошенный режим",
++  "Without NTC": "Без NTC",
++  "With NTC": "С NTC",
++  "BCn (original)": "BCn (оригинал)",
++  "With NTC requests eligible textures only. The NTC renderer is not linked in this build.": "Режим «С NTC» запрашивает NTC только для подходящих текстур. В этой сборке рендерер NTC не подключён.",
++  "Requested preference": "Предпочтение NTC",
++  "Active texture route": "Активный режим текстур",
++  "Original BCn": "Исходные BCn",
+   "Apply FSR preset": "Применить профиль FSR",
+   "Check setup again after changing the runner or paths.": "Проверьте конфигурацию снова после смены слоя совместимости или путей.",
+   "Check the runner in System before playing.": "Проверьте слой совместимости в разделе «Система» перед игрой.",
+@@ -258,6 +287,12 @@ export default {
+   "{0} · Review later in System.": "{0} · Проверьте позже в разделе «Система».",
+   "PC recommendations are optional.": "Следовать рекомендациям для ПК необязательно.",
+   "Review": "Просмотреть",
++  "Prefer NVIDIA NTC textures": "Предпочитать текстуры NVIDIA NTC",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "Предпочтение включено. NTC ещё не интегрирован в движок; используются исходные текстуры BCn.",
++  "NTC preference is not readable. Original BCn textures are used.": "Не удалось прочитать настройку NTC. Используются исходные текстуры BCn.",
++  "NTC preference off. Original BCn textures are used.": "Предпочтение NTC выключено. Используются исходные текстуры BCn.",
++  "Could not save the NTC preference": "Не удалось сохранить настройку NTC",
++  "NTC preference saved": "Настройка NTC сохранена",
+   "Remember window size and maximized state": "Запоминать размер окна и то, развёрнуто ли оно",
+   "Desktop shortcut": "Ярлык на рабочем столе",
+   "One click starts the game with these settings, without opening the launcher.": "Запускайте игру с этими настройками одним щелчком, не открывая лаунчер.",
+diff --git a/launcher/src/locales/tr.ts b/launcher/src/locales/tr.ts
+index 64f79b9..1ebd200 100644
+--- a/launcher/src/locales/tr.ts
++++ b/launcher/src/locales/tr.ts
+@@ -260,6 +260,12 @@ export default {
+   "{0} · Review later in System.": "{0} · Daha sonra Sistem bölümünde inceleyebilirsiniz.",
+   "PC recommendations are optional.": "Bilgisayar önerilerini uygulamak isteğe bağlıdır.",
+   "Review": "İncele",
++  "Prefer NVIDIA NTC textures": "NVIDIA NTC dokularını tercih et",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "Tercih açık. NTC henüz entegre edilmediği için özgün BCn dokuları kullanılıyor.",
++  "NTC preference is not readable. Original BCn textures are used.": "NTC tercihi okunamadı. Özgün BCn dokuları kullanılıyor.",
++  "NTC preference off. Original BCn textures are used.": "NTC tercihi kapalı. Özgün BCn dokuları kullanılıyor.",
++  "Could not save the NTC preference": "NTC tercihi kaydedilemedi",
++  "NTC preference saved": "NTC tercihi kaydedildi",
+   "Remember window size and maximized state": "Pencere boyutunu ve büyütülmüş durumunu hatırla",
+   "Desktop shortcut": "Masaüstü kısayolu",
+   "One click starts the game with these settings, without opening the launcher.": "Başlatıcıyı açmadan tek tıkla oyunu bu ayarlarla başlatır.",
+diff --git a/launcher/src/locales/zh-CN.ts b/launcher/src/locales/zh-CN.ts
+index b8b8f2f..17c64ea 100644
+--- a/launcher/src/locales/zh-CN.ts
++++ b/launcher/src/locales/zh-CN.ts
+@@ -247,6 +247,12 @@ export default {
+   "{0} · Review later in System.": "{0} · 稍后可在“系统”中查看。",
+   "PC recommendations are optional.": "可自行决定是否采纳电脑优化建议。",
+   "Review": "查看",
++  "Prefer NVIDIA NTC textures": "优先使用 NVIDIA NTC 纹理",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "偏好已开启。引擎尚未集成 NTC，仍使用原始 BCn 纹理。",
++  "NTC preference is not readable. Original BCn textures are used.": "无法读取 NTC 偏好。仍使用原始 BCn 纹理。",
++  "NTC preference off. Original BCn textures are used.": "NTC 偏好已关闭。仍使用原始 BCn 纹理。",
++  "Could not save the NTC preference": "无法保存 NTC 偏好",
++  "NTC preference saved": "已保存 NTC 偏好",
+   "Remember window size and maximized state": "记住窗口大小和最大化状态",
+   "Desktop shortcut": "桌面快捷方式",
+   "One click starts the game with these settings, without opening the launcher.": "单击即可使用这些设置启动游戏，无需打开启动器。",
+diff --git a/launcher/src/locales/zh-TW.ts b/launcher/src/locales/zh-TW.ts
+index 72511f0..8a5141e 100644
+--- a/launcher/src/locales/zh-TW.ts
++++ b/launcher/src/locales/zh-TW.ts
+@@ -248,6 +248,12 @@ export default {
+   "{0} · Review later in System.": "{0} · 稍後可在「系統」中查看。",
+   "PC recommendations are optional.": "可自行決定是否採用電腦最佳化建議。",
+   "Review": "查看",
++  "Prefer NVIDIA NTC textures": "優先使用 NVIDIA NTC 紋理",
++  "Preference on. The runtime NTC backend is not integrated; original BCn textures are used.": "偏好已開啟。引擎尚未整合 NTC，仍使用原始 BCn 紋理。",
++  "NTC preference is not readable. Original BCn textures are used.": "無法讀取 NTC 偏好。仍使用原始 BCn 紋理。",
++  "NTC preference off. Original BCn textures are used.": "NTC 偏好已關閉。仍使用原始 BCn 紋理。",
++  "Could not save the NTC preference": "無法儲存 NTC 偏好",
++  "NTC preference saved": "已儲存 NTC 偏好",
+   "Remember window size and maximized state": "記住視窗大小及最大化狀態",
+   "Desktop shortcut": "桌面捷徑",
+   "One click starts the game with these settings, without opening the launcher.": "按一下即可套用這些設定啟動遊戲，無須開啟啟動器。",
+diff --git a/launcher/src/main.ts b/launcher/src/main.ts
+index 3f1a260..2d2960c 100644
+--- a/launcher/src/main.ts
++++ b/launcher/src/main.ts
+@@ -1,3 +1,5 @@
++import { setTextureCachePreference } from './pages/settings-texture-cache'
++import { selectAbcentBrand } from './brand.ts'
+ import { editRunner, resolvePendingImport, runRunnerAction } from './runner-actions'
+ import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
+ import { listenForProcessStatus } from './api/launcherShell'
+@@ -7,6 +9,7 @@ import { setLanguage, t } from './i18n'
+ import { type ModChange } from './mods'
+ import { firstRunProcessChanged, runFirstRunAction } from './pages/first-run'
+ import { editShortcut, setWindowPreference } from './pages/settings-launcher-rows'
++import { setNtcTexturePreference } from './pages/settings-ntc'
+ import {
+   commitCapturedKey,
+   domKeyToToken,
+@@ -96,6 +99,8 @@ import './mods.css'
+ import './theme.css'
+ import './style.css'
+ import './shell.css'
++import './abcent-finish.css'
++import './abcent-nav-glass.css'
+ 
+ function wireEvents(): void {
+   app.addEventListener('click', async event => {
+@@ -108,6 +113,26 @@ function wireEvents(): void {
+ 
+     const button = target.closest<HTMLButtonElement>('button')
+     if (!button || (state.updateInstalling && !button.closest('.win-controls'))) return
++    const cacheMode = button.dataset.cacheMode
++    if (cacheMode === 'off' || cacheMode === 'on') {
++      if (button.getAttribute('aria-disabled') !== 'true') {
++        await setTextureCachePreference(cacheMode === 'on').catch(() => undefined)
++      }
++      return
++    }
++    const ntcMode = button.dataset.ntcMode
++    if (ntcMode === 'off' || ntcMode === 'on') {
++      if (!button.disabled && button.getAttribute('aria-disabled') !== 'true') {
++        await setNtcTexturePreference(ntcMode === 'on').catch(() => undefined)
++      }
++      return
++    }
++    if (button.dataset.abcentLanguage) {
++      if (button.getAttribute('aria-disabled') !== 'true') {
++        await changeLanguage(button.dataset.abcentLanguage, button).catch(error => setNotice(error, true))
++      }
++      return
++    }
+ 
+     try {
+       if (button.dataset.runnerAction) {
+@@ -471,6 +496,8 @@ async function main(): Promise<void> {
+   // Quick play can already be running or finishing as the UI opens.
+   const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
+   state.boot = await invoke<Bootstrap>('bootstrap')
++  selectAbcentBrand(state.boot.displayName)
++  document.title = state.boot.displayName ?? 'VODKA'
+   state.config = state.boot.config.linux ? structuredClone(state.boot.config) : state.boot.config
+   state.config.rememberWindowState ??= true
+   state.firstRunPending = state.boot.firstRun
+@@ -522,7 +549,7 @@ async function main(): Promise<void> {
+     void refreshRuntimes(false)
+   }
+   drawUpdateUi()
+-  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
++  if ((state.boot.platform?.updateMode ?? 'automatic') === 'automatic') window.setTimeout(() => {
+     void checkForUpdates(false)
+   }, 1200)
+ 
+diff --git a/launcher/src/pages/play.ts b/launcher/src/pages/play.ts
+index 208723e..5c79b21 100644
+--- a/launcher/src/pages/play.ts
++++ b/launcher/src/pages/play.ts
+@@ -1,3 +1,4 @@
++import { alphaIniNote, disableAlphaIniControls, isClosedAlpha } from '../alpha-ui'
+ import { backendText } from '../backend-text'
+ import { icons, segmentedTitleControls } from '../controls'
+ import { updateFrameMetrics } from '../frameMetrics'
+@@ -247,7 +248,10 @@ function renderQuickGraphicsInner(): string {
+ 
+ function updateQuickGraphics(): void {
+   const host = el('quick-graphics-body')
+-  if (host) replaceContent(host, renderQuickGraphicsInner())
++  if (host) {
++    replaceContent(host, renderQuickGraphicsInner())
++    disableAlphaIniControls(host, 'alpha-quick-note')
++  }
+   views.updateChrome()
+ }
+ 
+@@ -286,6 +290,7 @@ function renderPlay(): string {
+             <span>${tx('All settings')}</span>${icons.arrowRight}
+           </button>
+         </div>
++        ${isClosedAlpha() ? `<p class="callout-text" id="alpha-quick-note" role="note">${tx(alphaIniNote)}</p>` : ''}
+         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
+       </section>` : ''}
+     </div>`
+@@ -293,6 +298,10 @@ function renderPlay(): string {
+ 
+ const playPage: Page = {
+   render: renderPlay, restoreFocus: true,
++  mounted() {
++    const quick = el('quick-graphics-body')
++    if (quick) disableAlphaIniControls(quick, 'alpha-quick-note')
++  },
+   update() {
+     if (showFirstRun()) updateFirstRunActions()
+     updateFactsBar()
+diff --git a/launcher/src/pages/settings-ntc.ts b/launcher/src/pages/settings-ntc.ts
+new file mode 100644
+index 0000000..27facbf
+--- /dev/null
++++ b/launcher/src/pages/settings-ntc.ts
+@@ -0,0 +1,100 @@
++import { invoke } from '@tauri-apps/api/core'
++import { flashSaved, updateSyncPill } from '../feedback'
++import { t } from '../i18n'
++import { reportSaveFailure } from '../persistence'
++import { el, tx } from '../render'
++import { state } from '../state'
++import { views } from '../views'
++
++type Status = {
++  schema: 'vodka-v8-ntc-preference-status-v1'
++  requested: boolean | null
++  effective: 'bcn'
++  reason: 'disabled' | 'backend-not-integrated' | 'preference-unavailable'
++}
++
++export function parseNtcTextureStatus(raw: unknown): Status | undefined {
++  if (!raw || typeof raw !== 'object' || Object.keys(raw).length !== 4) return
++  const { schema, requested, effective, reason } = raw as Partial<Status>
++  if (schema !== 'vodka-v8-ntc-preference-status-v1' || effective !== 'bcn') return
++  if (!(requested === false && reason === 'disabled') &&
++      !(requested === true && reason === 'backend-not-integrated') &&
++      !(requested === null && reason === 'preference-unavailable')) return
++  return { schema, requested, effective, reason }
++}
++
++export function renderNtcTextureRow(): string {
++  const status = parseNtcTextureStatus(state.boot?.ntcTexture)
++  if (!status) {
++    if (state.boot?.displayName !== 'Abcent v 0.0.8') return ''
++    return `<div class="setting-row ntc-route" data-row-key="ntcTexture">
++      <div class="setting-info"><span class="setting-label">${tx('NVIDIA NTC textures')}</span>
++      <p class="setting-desc" role="status">${tx('Texture status is unavailable. NTC activation is not confirmed.')}</p></div>
++    </div>`
++  }
++  const reason = status.reason === 'backend-not-integrated'
++    ? 'Preference on. The runtime NTC backend is not integrated; original BCn textures are used.'
++    : status.reason === 'preference-unavailable'
++      ? 'NTC preference is not readable. Original BCn textures are used.'
++      : 'NTC preference off. Original BCn textures are used.'
++  const unavailable = status.requested === null
++  const locked = unavailable || state.updateInstalling || state.ntcTextureSaving
++  return `<div class="setting-row ntc-route" data-row-key="ntcTexture">
++    <div class="setting-info">
++      <span class="setting-label" id="ntc-requested-label">${tx('Requested texture mode')}</span>
++      <p class="setting-desc" role="status" id="ntc-route-reason">${tx(reason)}</p>
++      <dl class="ntc-route-facts">
++        <div><dt>${tx('Active texture route')}</dt><dd>${tx('BCn (original)')}</dd></div>
++      </dl>
++      <p class="setting-desc">${tx('With NTC requests eligible textures only. The NTC renderer is not linked in this build.')}</p>
++    </div>
++    <div class="setting-control-cell">
++      <div class="ntc-mode-choices" role="group" aria-labelledby="ntc-requested-label" aria-describedby="ntc-route-reason">
++        <button type="button" class="btn sm" id="launcher-ntcTexture-off" data-ntc-mode="off" aria-pressed="${status.requested === false}" aria-disabled="${locked}"${unavailable ? ' disabled' : ''}>${tx('Without NTC')}</button>
++        <button type="button" class="btn sm" id="launcher-ntcTexture-on" data-ntc-mode="on" aria-pressed="${status.requested === true}" aria-disabled="${locked}"${unavailable ? ' disabled' : ''}>${tx('With NTC')}</button>
++      </div>
++    </div>
++  </div>`
++}
++
++export function setNtcTexturePreference(requested: boolean): Promise<void> {
++  const boot = state.boot
++  const current = parseNtcTextureStatus(boot?.ntcTexture)
++  if (!current || current.requested === null || current.requested === requested ||
++      state.ntcTextureSaving || state.updateInstalling) return Promise.resolve()
++  const error = t('Could not save the NTC preference')
++  const revision = state.updateRevision
++  state.ntcTextureSaving = true
++  state.saveError = undefined
++  state.savingCount++
++  updateSyncPill()
++  const active = document.activeElement
++  const on = el<HTMLButtonElement>('launcher-ntcTexture-on')
++  const off = el<HTMLButtonElement>('launcher-ntcTexture-off')
++  const focus = active && active === on ? 'launcher-ntcTexture-on'
++    : active && active === off ? 'launcher-ntcTexture-off' : undefined
++  // Keep the last confirmed selection and keyboard focus while the write is pending.
++  on?.setAttribute('aria-disabled', 'true')
++  off?.setAttribute('aria-disabled', 'true')
++  const write = state.configQueue.then(async () => {
++    if (state.boot !== boot || state.updateInstalling || state.updateRevision !== revision) throw new Error(error)
++    const result = parseNtcTextureStatus(await invoke<unknown>('set_ntc_texture_preference', { requested }))
++    if (state.boot !== boot || !result || result.requested !== requested) throw new Error(error)
++    state.boot.ntcTexture = result
++    flashSaved(t('NTC preference saved'))
++  }).catch(() => {
++    // Never reveal a private path or vendor output from a native error.
++    reportSaveFailure(error)
++    throw new Error(error)
++  }).finally(() => {
++    state.ntcTextureSaving = false
++    state.savingCount--
++    updateSyncPill()
++    if (state.tab !== 'Settings') return
++    views.refreshSettingsViewPreservingFocus()
++    if (focus && document.activeElement === document.body) el(focus)?.focus({ preventScroll: true })
++  })
++  // Existing close/play/update waits observe this write and its failure.
++  state.configQueue = write.catch(() => undefined)
++  return write
++}
+diff --git a/launcher/src/pages/settings-texture-cache.ts b/launcher/src/pages/settings-texture-cache.ts
+new file mode 100644
+index 0000000..4721514
+--- /dev/null
++++ b/launcher/src/pages/settings-texture-cache.ts
+@@ -0,0 +1,100 @@
++import { invoke } from '@tauri-apps/api/core'
++import { flashSaved, updateSyncPill } from '../feedback'
++import { t } from '../i18n'
++import { reportSaveFailure } from '../persistence'
++import { el, tx } from '../render'
++import { state } from '../state'
++import { views } from '../views'
++
++type Status = {
++  schema: 'abcent-v8-texture-cache-v2-status-v1'
++  requested: boolean | null
++  effective: 'off'
++  reason: 'disabled' | 'backend-not-integrated' | 'preference-unavailable'
++}
++
++export function parseTextureCacheStatus(raw: unknown): Status | undefined {
++  if (!raw || typeof raw !== 'object' || Object.keys(raw).length !== 4) return
++  const { schema, requested, effective, reason } = raw as Partial<Status>
++  if (schema !== 'abcent-v8-texture-cache-v2-status-v1' || effective !== 'off') return
++  if (!(requested === false && reason === 'disabled') &&
++      !(requested === true && reason === 'backend-not-integrated') &&
++      !(requested === null && reason === 'preference-unavailable')) return
++  return { schema, requested, effective, reason }
++}
++
++export function renderTextureCacheRow(): string {
++  if (state.boot?.displayName !== 'Abcent v 0.0.8') return ''
++  const status = parseTextureCacheStatus(state.boot?.textureCache)
++  if (!status) {
++    return `<div class="setting-row ntc-route" data-row-key="textureCache">
++      <div class="setting-info"><span class="setting-label">${tx('Texture cache v2 (DirectStorage)')}</span>
++      <p class="setting-desc" role="status">${tx('Texture cache v2 status is unavailable.')}</p></div>
++    </div>`
++  }
++  const reason = status.reason === 'backend-not-integrated'
++    ? 'Preference on. The v2 cache backend is not integrated.'
++    : status.reason === 'preference-unavailable'
++      ? 'Texture cache v2 preference is not readable.'
++      : 'Texture cache v2 preference off.'
++  const unavailable = status.requested === null
++  const locked = unavailable || state.updateInstalling || state.textureCacheSaving
++  return `<div class="setting-row ntc-route" data-row-key="textureCache">
++    <div class="setting-info">
++      <span class="setting-label" id="texture-cache-label">${tx('Requested texture cache v2 mode')}</span>
++      <p class="setting-desc" role="status" id="texture-cache-reason">${tx(reason)}</p>
++      <dl class="ntc-route-facts">
++        <div><dt>${tx('Active texture cache v2')}</dt><dd>${tx('Off')}</dd></div>
++      </dl>
++      <p class="setting-desc">${tx('The existing cache and NTC preference are unchanged.')}</p>
++    </div>
++    <div class="setting-control-cell">
++      <div class="ntc-mode-choices" role="group" aria-labelledby="texture-cache-label" aria-describedby="texture-cache-reason">
++        <button type="button" class="btn sm" id="launcher-textureCache-off" data-cache-mode="off" aria-pressed="${status.requested === false}" aria-disabled="${locked}"${unavailable ? ' disabled' : ''}>${tx('Off')}</button>
++        <button type="button" class="btn sm" id="launcher-textureCache-on" data-cache-mode="on" aria-pressed="${status.requested === true}" aria-disabled="${locked}"${unavailable ? ' disabled' : ''}>${tx('On')}</button>
++      </div>
++    </div>
++  </div>`
++}
++
++export function setTextureCachePreference(requested: boolean): Promise<void> {
++  const boot = state.boot
++  const current = boot?.displayName === 'Abcent v 0.0.8' ? parseTextureCacheStatus(boot.textureCache) : undefined
++  if (!current || current.requested === null || current.requested === requested ||
++      state.textureCacheSaving || state.updateInstalling) return Promise.resolve()
++  const error = t('Could not save the Texture cache v2 preference')
++  const revision = state.updateRevision
++  state.textureCacheSaving = true
++  state.saveError = undefined
++  state.savingCount++
++  updateSyncPill()
++  const active = document.activeElement
++  const on = el<HTMLButtonElement>('launcher-textureCache-on')
++  const off = el<HTMLButtonElement>('launcher-textureCache-off')
++  const focus = active && active === on ? 'launcher-textureCache-on'
++    : active && active === off ? 'launcher-textureCache-off' : undefined
++  // Keep the last confirmed selection and keyboard focus while the write is pending.
++  on?.setAttribute('aria-disabled', 'true')
++  off?.setAttribute('aria-disabled', 'true')
++  const write = state.configQueue.then(async () => {
++    if (state.boot !== boot || state.updateInstalling || state.updateRevision !== revision) throw new Error(error)
++    const result = parseTextureCacheStatus(await invoke<unknown>('set_texture_cache_v2_preference', { requested }))
++    if (state.boot !== boot || !result || result.requested !== requested) throw new Error(error)
++    state.boot.textureCache = result
++    flashSaved(t('Texture cache v2 preference saved'))
++  }).catch(() => {
++    // Never reveal a private path or vendor output from a native error.
++    reportSaveFailure(error)
++    throw new Error(error)
++  }).finally(() => {
++    state.textureCacheSaving = false
++    state.savingCount--
++    updateSyncPill()
++    if (state.tab !== 'Settings') return
++    views.refreshSettingsViewPreservingFocus()
++    if (focus && document.activeElement === document.body) el(focus)?.focus({ preventScroll: true })
++  })
++  // Existing close/play/update waits observe this write and its failure.
++  state.configQueue = write.catch(() => undefined)
++  return write
++}
+diff --git a/launcher/src/pages/settings.ts b/launcher/src/pages/settings.ts
+index febda53..adc2e2d 100644
+--- a/launcher/src/pages/settings.ts
++++ b/launcher/src/pages/settings.ts
+@@ -1,3 +1,4 @@
++import { alphaIniNote, disableAlphaIniControls, isClosedAlpha } from '../alpha-ui'
+ import { pinKeys } from '../runner-settings'
+ import { icons, launchFields, settingsTabs } from '../controls'
+ import { setNotice, updateSyncPill } from '../feedback'
+@@ -14,7 +15,7 @@ import { persistBindings } from './keybinds'
+ import { renderSection } from './settings/rows'
+ import { settingsSections } from './settings/sections'
+ import { filterRow, highlighted, searchTerms } from './settings/search'
+-import { changedSettings } from './settings/defaults'
++import { changedSettings, isAlphaReadOnlySetting } from './settings/defaults'
+ import './settings/settings.css'
+ 
+ export { applyBestPreset } from './settings/presets'
+@@ -118,6 +119,7 @@ function renderSettings(): string {
+       </button>
+       <span class="sync-pill" id="settings-sync-pill" role="status"></span>
+     </div>
++    ${isClosedAlpha() ? `<p class="callout-text" id="alpha-settings-note" role="note">${tx(alphaIniNote)}</p>` : ''}
+     <div class="settings-layout">
+       <div class="settings-sections" role="tablist" aria-orientation="vertical" aria-label="${tx('Settings categories')}">
+         ${settingsTabs.map(({ id, label }) => `<button type="button" role="tab" id="category-${id}"
+@@ -133,7 +135,7 @@ function renderSettings(): string {
+ 
+ export function syncSettingsCounts(): void {
+   if (!el('settings-content')) return
+-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
++  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture || state.boot?.displayName === 'Abcent v 0.0.8')
+   const changed = changedSettings(sections)
+   const filtering = !!state.search.trim() || state.changedOnly
+   el('changed-count')!.textContent = String(changed.size)
+@@ -152,9 +154,12 @@ export function syncSettingsCounts(): void {
+     badge.hidden = count === 0
+     badge.setAttribute('aria-label', t('{0} changed', count))
+     if (id === 'experimental') el('experimental-count')!.textContent = String(keys.length)
++    const resettable = isClosedAlpha()
++      ? keys.some(key => changed.has(key) && !isAlphaReadOnlySetting(key))
++      : count > 0
+     if (active) reset.disabled = id === 'keybinds'
+       ? !state.bindingsSource || state.bindingsLoading || (!count && !state.bindingsError)
+-      : !count
++      : !resettable
+   }
+   for (const row of document.querySelectorAll<HTMLElement>('#settings-content [data-row-key]')) {
+     row.classList.toggle('is-modified', changed.has(row.dataset.rowKey!))
+@@ -183,7 +188,7 @@ function drawSettingsTabContent(): void {
+   if (input && input.value !== state.search) input.value = state.search
+   const terms = searchTerms(state.search)
+   const filtering = terms.length > 0 || state.changedOnly
+-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
++  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture || state.boot?.displayName === 'Abcent v 0.0.8')
+   const changed = state.changedOnly ? changedSettings(sections) : undefined
+   const fragment = document.createDocumentFragment()
+   for (const section of sections) {
+@@ -230,6 +235,7 @@ function drawSettingsTabContent(): void {
+     const pins = fragment.querySelector<HTMLDetailsElement>('.runner-pins')
+     if (pins) pins.open = true
+   }
++  disableAlphaIniControls(fragment, 'alpha-settings-note')
+   const wasEditing = host.contains(document.activeElement)
+   replaceContent(host, fragment)
+   if (wasEditing && document.activeElement === document.body) {
+diff --git a/launcher/src/pages/settings/defaults.ts b/launcher/src/pages/settings/defaults.ts
+index 3484b71..a57422b 100644
+--- a/launcher/src/pages/settings/defaults.ts
++++ b/launcher/src/pages/settings/defaults.ts
+@@ -1,3 +1,4 @@
++import { isClosedAlpha } from '../../alpha-ui'
+ import { pinKeys, type Pin } from '../../runner-settings'
+ import { flashSaved } from '../../feedback'
+ import { t } from '../../i18n'
+@@ -8,6 +9,7 @@ import { applyUiScale, readUiScale, writeUiScale } from '../../scale'
+ import { state } from '../../state'
+ import { views } from '../../views'
+ import { persistBindings } from '../keybinds'
++import { parseNtcTextureStatus, setNtcTexturePreference } from '../settings-ntc'
+ import { bindingChanged, resetBinding } from './bindings'
+ import { settingsSections, type Section } from './sections'
+ 
+@@ -26,6 +28,8 @@ export function changedSettings(sections: Section[]): Set<string> {
+         if (state.config.language !== 'auto') changed.add(key)
+       } else if (key === 'uiScale') {
+         if (readUiScale() !== 'auto') changed.add(key)
++      } else if (key === 'ntcTexture') {
++        if (parseNtcTextureStatus(state.boot?.ntcTexture)?.requested === true) changed.add(key)
+       } else if (key === 'rememberWindowState') {
+         if (state.config.rememberWindowState === false) changed.add(key)
+       } else if (key === 'bindings' || key === 'shaderReplace') {
+@@ -65,8 +69,12 @@ function confirmSection(label: string): Promise<boolean> {
+   })
+ }
+ 
++export function isAlphaReadOnlySetting(key: string): boolean {
++  return isClosedAlpha() && state.definitions.has(key) && !Object.hasOwn(state.boot.defaultLaunch, key)
++}
++
+ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
+-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
++  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture)
+   const section = sections.find(item => item.id === state.settingsTab)!
+   if (state.search.trim() || state.changedOnly || !await confirmSection(section.label)) return
+   if (state.updateInstalling || state.tab !== 'Settings' || state.settingsTab !== section.id) return
+@@ -76,7 +84,7 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
+     return
+   }
+   const changed = changedSettings(sections)
+-  const keys = section.keys.filter(key => changed.has(key) && !key.startsWith('runner-'))
++  const keys = section.keys.filter(key => changed.has(key) && !key.startsWith('runner-') && !isAlphaReadOnlySetting(key))
+   const overrides = section.keys.filter(key => changed.has(key) && key.startsWith('runner-'))
+   if (overrides.length) await resetOverrides(overrides)
+   let launchChanged = false
+@@ -102,6 +110,7 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
+ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void> {
+   if (key.startsWith('runner-')) return resetOverrides([key])
+   if (key === 'language') return hooks.changeLanguage('auto')
++  if (key === 'ntcTexture') return setNtcTexturePreference(false)
+   if (key === 'bindings' || key === 'shaderReplace') {
+     await hooks.changePath(key, '')
+     return
+diff --git a/launcher/src/pages/settings/rows.ts b/launcher/src/pages/settings/rows.ts
+index e3396eb..01f4210 100644
+--- a/launcher/src/pages/settings/rows.ts
++++ b/launcher/src/pages/settings/rows.ts
+@@ -5,7 +5,7 @@ import {
+ } from '../../controls'
+ import { LAUNCHER_LANGUAGES, t } from '../../i18n'
+ import {
+-  PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
++  visiblePalettePresets, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
+ } from '../../palette'
+ import { isNvidiaGpu, renderFieldByKey, renderPathSettingRow, tx } from '../../render'
+ import { renderUiScaleControl } from '../../scale'
+@@ -13,6 +13,8 @@ import { state } from '../../state'
+ import { esc } from '../../ui'
+ import { renderKeybindsTab } from '../keybinds'
+ import { renderLauncherRows } from '../settings-launcher-rows'
++import { renderTextureCacheRow } from '../settings-texture-cache'
++import { renderNtcTextureRow } from '../settings-ntc'
+ import { renderDlssRuntimeCallouts, renderUpscalingPreset } from './presets'
+ import type { Section } from './sections'
+ 
+@@ -21,7 +23,7 @@ function renderAppearanceSection(): string {
+   const custom = hasCustomTokenOverrides(state.config.theme)
+   const preset = getPreset(active)
+   const resolved = resolveEffectiveTokens(state.config.theme)
+-  const chips = PALETTE_PRESETS.map(p => {
++  const chips = visiblePalettePresets().map(p => {
+     const pressed = p.id === active && !custom
+     return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${tx(p.tagline)}">
+       <span class="theme-chip-dots" aria-hidden="true">
+@@ -101,7 +103,9 @@ function gameRows(): string {
+           <span class="setting-label">${tx('VODKA version')}</span>
+         </div>
+         <div class="setting-control-cell">
+-          ${state.boot?.platform?.updateMode === 'manual'
++          ${state.boot?.platform?.updateMode === 'disabled'
++            ? `<span>${esc(state.boot.displayName)}</span>`
++            : state.boot?.platform?.updateMode === 'manual'
+             ? `<button type="button" class="btn sm" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
+             : `<button type="button" class="btn sm" data-action="previous-versions">
+             ${icons.revert}<span>${tx('Other versions')}</span>
+@@ -151,6 +155,10 @@ function group(label: string, contents: string): string {
+ 
+ export function renderSection(section: Section, filtering: boolean): string {
+   switch (section.id) {
++    case 'quality': {
++      const row = renderNtcTextureRow() + renderTextureCacheRow()
++      return fields(section.keys.filter(key => key !== 'ntcTexture')) + (row ? '<div class="flat-rows">' + row + '</div>' : '')
++    }
+     case 'upscaling':
+       return (filtering ? '' : renderUpscalingPreset() + renderDlssRuntimeCallouts()) + fields(section.keys)
+     case 'keybinds':
+diff --git a/launcher/src/pages/settings/sections.ts b/launcher/src/pages/settings/sections.ts
+index fd81dc3..37e86c3 100644
+--- a/launcher/src/pages/settings/sections.ts
++++ b/launcher/src/pages/settings/sections.ts
+@@ -7,11 +7,11 @@ import { bindingDefaults } from './bindings'
+ 
+ export type Section = { id: SettingsTab; label: string; keys: string[] }
+ 
+-export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = []): Section[] {
++export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = [], ntc = false): Section[] {
+   const sections: Record<SettingsTab, string[]> = {
+     graphics: graphicsTabFields,
+     upscaling: upscalingTabFields,
+-    quality: worldFields,
++    quality: ntc ? [...worldFields, 'ntcTexture'] : worldFields,
+     effects: postfxFields,
+     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
+     controller: dualsenseFields,
+diff --git a/launcher/src/pages/settings/settings.css b/launcher/src/pages/settings/settings.css
+index 6046151..e261067 100644
+--- a/launcher/src/pages/settings/settings.css
++++ b/launcher/src/pages/settings/settings.css
+@@ -155,3 +155,13 @@ html[dir="rtl"] #pane .settings-tools .search-wrap kbd { direction: inherit; }
+   .settings-layout { grid-template-columns: 110px minmax(0, 1fr); gap: 8px; }
+   .settings-sections button { padding-inline: 5px; }
+ }
++
++.ntc-route-facts {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px 18px;
++  margin: 8px 0 0;
++  color: var(--fg-muted);
++}
++.ntc-route-facts div { display: flex; gap: 5px; flex-wrap: wrap; }
++.ntc-route-facts dd { margin: 0; color: var(--fg); font-weight: 600; }
+diff --git a/launcher/src/palette.ts b/launcher/src/palette.ts
+index 6ffb6bb..e34bba7 100644
+--- a/launcher/src/palette.ts
++++ b/launcher/src/palette.ts
+@@ -1,3 +1,4 @@
++import { isAbcentBrand } from './brand.ts'
+ import type { BackendPresetId, PresetId, Theme, Values } from './types'
+ 
+ export interface ThemeTokenMeta {
+@@ -185,8 +186,25 @@ export function normalizeHex(value: string): string {
+   return value.trim().toLowerCase()
+ }
+ 
++// Presentation only: the backend still stores the existing ember preset ID.
++const ABCENT_EMBER: PalettePreset = {
++  id: 'ember', backendPreset: 'ember', name: 'Abcent palette',
++  tagline: 'Burgundy and cognac styling (saved as Ember)', scheme: 'dark',
++  tokens: {
++    bg: '#170D13', 'bg-elevated': '#26151F', surface: '#2D1924', 'surface-hover': '#402637',
++    border: '#634253', 'border-strong': '#A76D65', fg: '#F7EDE3', 'fg-muted': '#CDB9B6',
++    'fg-subtle': '#C1A6B3', accent: '#D89A65', 'accent-fg': '#170D13',
++    ok: '#8FE1B5', warn: '#FFD289', danger: '#FFAAA9',
++  },
++}
++
++export function visiblePalettePresets(): PalettePreset[] {
++  return isAbcentBrand() ? PALETTE_PRESETS.map(preset => preset.id === 'ember' ? ABCENT_EMBER : preset) : PALETTE_PRESETS
++}
++
+ export function getPreset(id: PresetId): PalettePreset {
+-  return PALETTE_PRESETS.find(preset => preset.id === id) ?? PALETTE_PRESETS[0]
++  const presets = visiblePalettePresets()
++  return presets.find(preset => preset.id === id) ?? presets[0]
+ }
+ 
+ const INK_PRESET = getPreset('ink')
+@@ -271,5 +289,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
+   const active = getPreset(detectActivePreset(theme))
+   const resolved = resolveEffectiveTokens(theme)
+   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
+-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
++  return `/* ${isAbcentBrand() ? 'Abcent' : 'VODKA'} Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+ }

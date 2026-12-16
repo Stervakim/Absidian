@@ -1,0 +1,900 @@
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+index 631cefa..35180f9 100644
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -31,7 +31,19 @@ larp-ultrawide.workspace = true
+ tracing.workspace = true
+ 
+ [features]
++# Private baseline: disable application-initiated NVIDIA profile changes.
++abcent-private-playtest = ["larp-gpu/abcent-private-playtest"]
+ replay = ["larp-gpu/replay"]
++v8-ntc-runtime-preflight = ["larp-gpu/v8-ntc-runtime-preflight"]
++v8-preflight-alpha = ["v8-ntc-runtime-preflight", "larp-gpu/v8-preflight-alpha"]
++# Private observational build. Never substitutes a texture or enables Play/cache.
++v8-ntc-source-view = ["v8-preflight-alpha", "larp-gpu/v8-ntc-source-view"]
++# Private native source ownership observation, intentionally not a launch preset.
++v8-ntc-native-custody = ["v8-ntc-source-view", "larp-gpu/v8-ntc-native-custody"]
++# Private ABI only, never a launch preset.
++v8-ntc-stable-int8 = ["abcent-private-playtest", "v8-ntc-native-custody", "larp-gpu/v8-ntc-stable-int8"]
++v8-ntc-stable620-engineering = ["v8-ntc-stable-int8", "larp-gpu/v8-ntc-stable620-engineering"]
++v8-ntc-lf1024-engineering = ["v8-ntc-stable620-engineering", "larp-gpu/v8-ntc-lf1024-engineering"]
+ # Debug-level logs and the debugging switches (frame capture, stack dumps,
+ # the host debug layer, scripted keys). Off in a plain release build.
+ diagnostics = [
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 5f2995b..e8f2bfb 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -88,6 +88,28 @@ struct Cli {
+ 
+ #[derive(Subcommand)]
+ enum Command {
++    /// Isolated Stable 620 engineering evidence, never the game or normal Play.
++    #[cfg(feature = "v8-ntc-stable620-engineering")]
++    AbcentStable620Engineering {
++        #[arg(long, required_unless_present = "run", conflicts_with = "run")]
++        describe: bool,
++        #[arg(long, required_unless_present = "describe", conflicts_with = "describe")]
++        run: bool,
++    },
++    /// One owned LF1024-A stable renderer test, never a game or cache command.
++    #[cfg(feature = "v8-ntc-lf1024-engineering")]
++    AbcentStable620TailEngineering {
++        #[arg(long, required_unless_present = "run", conflicts_with = "run")]
++        describe: bool,
++        #[arg(long, required_unless_present = "describe", conflicts_with = "describe")]
++        run: bool,
++    },
++    /// Read the private native NTC gate without opening the title, runtime or caches.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    AbcentNtcReadiness {
++        #[arg(long, value_enum)]
++        console: Console,
++    },
+     /// Replay a private descriptor table trace on the CPU with the title closed.
+     #[cfg(feature = "replay")]
+     ReplayTables {
+@@ -247,6 +269,30 @@ enum Console {
+ }
+ 
+ fn main() -> Result<()> {
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    let cli = {
++        let cli = Cli::parse();
++        #[cfg(feature = "v8-ntc-stable620-engineering")]
++        if let Command::AbcentStable620Engineering {describe,run:_} = &cli.command {
++            let mode=if *describe {larp_gpu::LabMode::Describe} else {larp_gpu::LabMode::Run};
++            let (exit,report)=larp_gpu::private_stable620_lab(mode);
++            println!("{report}");
++            std::process::exit(exit);
++        }
++        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++        if let Command::AbcentStable620TailEngineering { describe, run:_ } = &cli.command {
++            let mode=if *describe {larp_gpu::TailMode::Describe} else {larp_gpu::TailMode::Run};
++            let (exit,report)=larp_gpu::private_stable620_tail_lab(mode);
++            println!("{report}");
++            std::process::exit(exit);
++        }
++        if let Command::AbcentNtcReadiness {console} = &cli.command {
++            let status = larp_gpu::private_ntc_startup_status(matches!(console, Console::SeriesX));
++            println!("{}", status.json());
++            return Ok(());
++        }
++        cli
++    };
+     #[cfg(windows)]
+     tune_allocator();
+     larp_core::logging::init();
+@@ -270,8 +316,15 @@ fn main() -> Result<()> {
+     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
+     larp_tracy::thread_name("larp-main");
+     larp_tracy::wait_for_profiler();
++    #[cfg(not(feature = "v8-ntc-stable-int8"))]
+     let cli = Cli::parse();
+     match cli.command {
++        #[cfg(feature = "v8-ntc-stable620-engineering")]
++        Command::AbcentStable620Engineering { .. } => unreachable!("lab already returned"),
++        #[cfg(feature = "v8-ntc-lf1024-engineering")]
++        Command::AbcentStable620TailEngineering { .. } => unreachable!("LF1024 lab already returned"),
++        #[cfg(feature = "v8-ntc-stable-int8")]
++        Command::AbcentNtcReadiness { .. } => unreachable!("read-only status already returned"),
+         #[cfg(feature = "replay")]
+         Command::ReplayTables { capture, out, iterations, workers } => {
+             larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
+@@ -337,15 +390,15 @@ fn main() -> Result<()> {
+             card_budget,
+             title_args,
+         } => {
+-            // Mods load before the title is mapped and started, as LarpCity's do.
+-            if execute {
+-                mods::start_ultrawide(exe.parent());
+-                mods::load_mods();
+-            }
+             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+         }
+         Command::Config => show_config(),
+-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
++        Command::Nvprofile => {
++            #[cfg(any(feature = "v8-preflight-alpha", feature = "abcent-private-playtest"))]
++            return Err(anyhow::anyhow!("NVIDIA profile changes are disabled in this private Abcent build"));
++            #[cfg(not(any(feature = "v8-preflight-alpha", feature = "abcent-private-playtest")))]
++            std::process::exit(larp_hle::nvprofile::command());
++        }
+     }
+ }
+ 
+@@ -402,3 +455,25 @@ mod tests {
+         assert!(text.contains("nv-profile"), "{text}");
+     }
+ }
++
++#[cfg(all(test, feature = "v8-ntc-stable-int8"))]
++mod private_ntc_cli_tests {
++    use super::*;
++    #[test]
++    fn readiness_cli_is_read_only_without_force_or_asset_inputs() {
++        let c=Cli::try_parse_from(["vodka","abcent-ntc-readiness","--console","series-x"]).unwrap();
++        assert!(matches!(c.command,Command::AbcentNtcReadiness{console: Console::SeriesX}));
++        for flag in ["--force","--receipt","--manifest","--execute"] {
++            assert!(Cli::try_parse_from(["vodka","abcent-ntc-readiness","--console","series-x",flag]).is_err());
++        }
++    }
++
++    #[test]
++    fn direct_run_is_blocked_before_opening_title_even_without_execute() {
++        for execute in [false,true] {
++            let failure=run::run(std::path::Path::new("MUST_NOT_OPEN_TITLE.bin"),Unimplemented::Trap,
++                false,execute,Console::SeriesX,None,None,&[]).unwrap_err();
++            assert!(failure.to_string().contains("Play remains locked"));
++        }
++    }
++}
+diff --git a/apps/larp/src/mips.rs b/apps/larp/src/mips.rs
+index 9285a9e..9ed87a2 100644
+--- a/apps/larp/src/mips.rs
++++ b/apps/larp/src/mips.rs
+@@ -1634,7 +1634,7 @@ fn finish_readback(t: &At, item: usize) {
+ /// What `tex_create_d3d_resource` does with the handle is the title's own;
+ /// once it has returned the layer is told whether the memory field names
+ /// the handle (a handle nothing names is released there by the layer).
+-extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
++extern "system" fn init_loaded<const PREFLIGHT: bool>(texture: u64, map: u64) -> u64 {
+     let t = at();
+     let c = &t.m.calls;
+     let tex = texture as usize;
+@@ -1683,13 +1683,22 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+             let mut desc = Block::<56>::new();
+             t.d3d_desc(&mut desc, tex + 0x38, bind);
+             let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
+-            Some(layer::hand_out_loaded(&layer::Loaded {
++            let placed = layer::Loaded {
+                 texture: tex,
+                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
+                 memory: memory as usize,
+                 size: u64::from(size),
+                 row_prefix_len: (rows * words * 4) as usize,
+-            }))
++            };
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            let handle = if PREFLIGHT {
++                layer::hand_out_loaded_v8_preflight(&placed)
++            } else {
++                layer::hand_out_loaded(&placed)
++            };
++            #[cfg(not(feature = "v8-ntc-runtime-preflight"))]
++            let handle = layer::hand_out_loaded(&placed);
++            Some(handle)
+         };
+         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
+         let mut placement = Block::<48>::new();
+@@ -2645,7 +2654,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+         ("desc_write_texture_srv", &m.write_view, write_view as *const () as usize),
+         ("desc_rewrite_texture_srv_mip_range", &m.rewrite_view, rewrite_view as *const () as usize),
+         ("tex_hashed_texture_readback_once_q", &m.readback_once, readback_once as *const () as usize),
+-        ("tex_init_loaded_q", &m.init_loaded, init_loaded as *const () as usize),
++        ("tex_init_loaded_q", &m.init_loaded, init_loaded::<false> as *const () as usize),
+         ("tex_release", &m.release, release as *const () as usize),
+         ("tex_bc_readback_sync_level0_q", &m.bc_level0, bc_level0 as *const () as usize),
+         ("tex_wind_entry_level_readbacks_create_q", &m.wind_levels, wind_levels as *const () as usize),
+@@ -2679,6 +2688,14 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+             site.rva
+         ));
+     }
++    // After both exact image/entry checks, choose a monomorphic handler once.
++    // The false handler and ordinary placements have no per-texture mode lookup.
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    if layer::select_v8_loaded_texture_preflight() {
++        let loaded = replacements.iter_mut().find(|(name, _, _)| *name == "tex_init_loaded_q")
++            .expect("validated loaded texture hook");
++        loaded.2 = init_loaded::<true> as *const () as usize;
++    }
+     let _ = AT.set(At { m, base });
+     for (name, site, hook) in sites {
+         // SAFETY: a direct call of this exact image, compared above; the
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index ff83a0a..3c640c2 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -21,6 +21,21 @@ pub fn run(
+     use larp_hle::{HleResolver, HostPolicy};
+     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+ 
++    // A direct CLI invocation is not broker admission. A no-execute Run also
++    // maps the title and opens its storage, so this check precedes both paths.
++    #[cfg(feature = "v8-ntc-stable-int8")]
++    {
++        let status = larp_gpu::private_ntc_startup_status(matches!(console, Console::SeriesX));
++        if let Err(reason) = status.require_game() {
++            anyhow::bail!("Abcent private NTC: {}; Play remains locked", reason.code());
++        }
++    }
++
++    // Existing default behavior. Never reach mod loads for a refused private Run.
++    if execute {
++        crate::mods::start_ultrawide(exe.parent());
++        crate::mods::load_mods();
++    }
+     // A title that relaunched itself: the old process must be gone first.
+     larp_hle::modules::lifecycle::wait_for_previous();
+     let cfg = larp_core::Config::load()?;
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index 6911d00..c5640b2 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -34,12 +34,32 @@ windows = { workspace = true, features = [
+ # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+ [build-dependencies]
+ cc = "1"
++blake3.workspace = true
+ 
+ [features]
++# Private baseline: disable application-initiated NVIDIA profile changes.
++abcent-private-playtest = []
+ # Debugging switches (frame capture, the host debug layer, per-draw data).
+ diagnostics = []
+ # Opt-in recording and standalone execution of supported compute workloads.
+ replay = []
++# Source-only CPU upload seam. No runtime NTC candidate is available.
++v8-texture-route-seam = []
++# Private loaded-texture metadata preflight; never enables a GPU/cache provider.
++v8-ntc-runtime-preflight = []
++v8-preflight-alpha = ["v8-ntc-runtime-preflight", "v8-texture-route-seam"]
++# Private observational build. Never substitutes a texture or enables Play/cache.
++v8-ntc-source-view = ["v8-preflight-alpha"]
++# Private native source ownership observation. No NTC device/provider activation.
++v8-ntc-native-custody = ["v8-ntc-source-view"]
++# Private ABI only, never a launch preset.
++v8-ntc-stable-int8 = ["abcent-private-playtest", "v8-ntc-native-custody"]
++# Separate, one-off engineering proof, never a gameplay preset.
++v8-ntc-stable620-engineering = ["v8-ntc-stable-int8"]
++# Source-only experimental translated SRV root ABI; never a Title route.
++v8-private-ntc-import = ["larp-shader/v8-private-ntc-import"]
++# Separate LF1024-A engineering qualification. Default/legacy/title do not call it.
++v8-ntc-lf1024-engineering = ["v8-ntc-stable620-engineering", "v8-private-ntc-import"]
+ # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+ aftermath = []
+ 
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index c9c89f0..99e3738 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -1,7 +1,42 @@
+ //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+ //! `src/texheap.rs`. Only a Windows target has D3D12.
+ 
++#[path = "stable_ntc/build_gate.rs"]
++mod ntc_build_gate;
++
++fn compile_private_ntc620() {
++    use std::{env, fs, path::PathBuf};
++    const HEADERS: &str = "ABCENT_PRIVATE_LIBNTC_HEADERS";
++    println!("cargo:rerun-if-changed=stable_ntc");
++    println!("cargo:rerun-if-env-changed={HEADERS}");
++    let target = |n| env::var(n).unwrap_or_default();
++    if !ntc_build_gate::selected(
++        env::var_os("CARGO_FEATURE_V8_NTC_STABLE_INT8").is_some(),
++        &target("CARGO_CFG_TARGET_OS"), &target("CARGO_CFG_TARGET_ENV"),
++        &target("CARGO_CFG_TARGET_ARCH"),
++    ).expect("private native NTC build gate") { return; }
++    let external = PathBuf::from(env::var_os(HEADERS).expect("NTC620 exact private headers not supplied"));
++    let headers = ntc_build_gate::checked_headers(&external).expect("NTC620 private header pin gate");
++    let temp = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo private output"))
++        .join(format!("ntc620-checked-{}", std::process::id()));
++    fs::create_dir(&temp).expect("fresh private NTC build directory");
++    for (name, bytes) in headers {
++        println!("cargo:rerun-if-changed={}", external.join(name).display());
++        let target = temp.join(name);
++        fs::create_dir_all(target.parent().expect("fixed destination")).expect("private headers folder");
++        fs::write(target, bytes).expect("private header snapshot");
++    }
++    // Link only our shim. No LibNTC or D3D12 import libraries.
++    let mut shim = cc::Build::new();
++    if env::var_os("CARGO_FEATURE_V8_NTC_LF1024_ENGINEERING").is_some() {
++        shim.define("ABCENT_STABLE620_LF1024", Some("1"));
++    }
++    shim.cpp(true).std("c++17").flag("/EHsc").define("NTC_STATIC", Some("1"))
++        .include(temp).file("stable_ntc/context.cpp").compile("abcent_ntc620_bridge");
++}
++
+ fn main() {
++    compile_private_ntc620();
+     println!("cargo:rerun-if-changed=d3d12ma");
+     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+         return;
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 608eace..78f2b2e 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -25,6 +25,10 @@ pub(crate) struct HostHeap {
+     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
+     gpu: u64,
+     step: u32,
++    /// Exclusive bound of every normal visible/CPU-shadow descriptor. The
++    /// separate private recorder never turns its larger heap into HostHeap.
++    #[cfg(feature = "v8-private-ntc-import")]
++    public_size: u32,
+     /// Slots mirroring the title's.
+     count: u32,
+     /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
+@@ -453,7 +457,31 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
+ /// computed sampler index to.
+ const SAMPLERS: u32 = 2048;
+ 
++/// Same native allocation primitive for ordinary view/sampler heaps and
++/// the distinct exact-shader engineering capsule. It registers nothing.
++pub(crate) fn create_visible_descriptor_heap(
++    device: &ID3D12Device,
++    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
++    count: u32,
++) -> windows::core::Result<ID3D12DescriptorHeap> {
++    // SAFETY: local complete descriptor, live selected device.
++    unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++        Type: kind, NumDescriptors: count,
++        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
++    }) }
++}
++#[cfg(all(feature = "v8-private-ntc-import", feature = "v8-ntc-stable620-engineering"))]
++#[path = "ntc_private_tail.rs"]
++pub(crate) mod ntc_private_tail;
++
+ impl HostHeap {
++    #[inline]
++    fn legacy_span(&self, first: u32, len: u32) -> bool {
++        #[cfg(feature = "v8-private-ntc-import")]
++        { first.checked_add(len).is_some_and(|end| end <= self.public_size) }
++        #[cfg(not(feature = "v8-private-ntc-import"))]
++        { let _ = (first, len); true }
++    }
+     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+         let host = host()?;
+         let kind = if sampler {
+@@ -467,16 +495,7 @@ impl HostHeap {
+             if !sampler {
+                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
+             }
+-            // SAFETY: plain heap creation.
+-            let heap = unsafe {
+-                host.device
+-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+-                        Type: kind,
+-                        NumDescriptors: count,
+-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+-                        NodeMask: 0,
+-                    })
+-            };
++            let heap = create_visible_descriptor_heap(&host.device, kind, count);
+             if !sampler {
+                 host.log_video_memory("right after that view heap is made");
+             }
+@@ -636,6 +655,8 @@ impl HostHeap {
+             shadow,
+             gpu,
+             step,
++            #[cfg(feature = "v8-private-ntc-import")]
++            public_size: size,
+             count,
+             dynamic,
+             dynamic_base,
+@@ -1474,6 +1495,7 @@ impl HostHeap {
+     /// view made so; see the field). Written with the slot's descriptor,
+     /// before any list that reads it is submitted.
+     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
++        if !self.legacy_span(index, 1) { return; }
+         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
+     }
+ 
+@@ -1481,6 +1503,7 @@ impl HostHeap {
+     /// for RTAS slots) for host slot `index` directly from system RAM.
+     #[inline]
+     pub(crate) fn slot_shift(&self, index: u32) -> u8 {
++        if !self.legacy_span(index, 1) { return 0; }
+         self.shifts
+             .as_ref()
+             .and_then(|s| s.1.held.get(index as usize))
+@@ -1490,12 +1513,14 @@ impl HostHeap {
+     /// Records the encoded DXIL SRV/UAV shape of host slot `index`.
+     #[inline]
+     pub(crate) fn set_slot_shape(&self, index: u32, shape: u8) {
++        if !self.legacy_span(index, 1) { return; }
+         write_slot_shape(self.shifts.as_ref().map(|s| &*s.1), index, shape);
+     }
+ 
+     /// Reads the recorded encoded DXIL SRV/UAV shape for host slot `index`.
+     #[inline]
+     pub(crate) fn slot_shape(&self, index: u32) -> u8 {
++        if !self.legacy_span(index, 1) { return 0; }
+         self.shifts
+             .as_ref()
+             .and_then(|s| s.1.shape.get(index as usize))
+@@ -2157,6 +2182,7 @@ impl HostHeap {
+     /// Copies the view of slot `from` to slot `to` (a dynamic one a list
+     /// holds), with what the heap's tables say of it.
+     pub(crate) fn copy_slot(&self, to: u32, from: u32) {
++        if !self.legacy_span(to, 1) || !self.legacy_span(from, 1) { return; }
+         let Some(host) = host() else { return };
+         let Some(shadow) = &self.shadow else { return };
+         // SAFETY: the dynamic destination is distinct from the source. Publish
+@@ -2174,6 +2200,10 @@ impl HostHeap {
+     /// Copies `from_slots` into consecutive dynamic slots starting at `first`
+     /// in the CPU shadow, publishing each completed batch to the visible heap.
+     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
++        #[cfg(feature = "v8-private-ntc-import")]
++        if !u32::try_from(from_slots.len()).ok().is_some_and(|n| self.legacy_span(first, n))
++            || from_slots.iter().any(|&i| !self.legacy_span(i, 1))
++        { return; }
+         match from_slots {
+             [] => return,
+             &[from] => return self.copy_slot(first, from),
+@@ -2289,12 +2319,14 @@ impl HostHeap {
+ 
+     /// The shader-visible handle of slot `index`.
+     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
++        assert!(self.legacy_span(index, 1), "ordinary descriptor index outside legacy heap");
+         D3D12_GPU_DESCRIPTOR_HANDLE {
+             ptr: self.gpu + u64::from(index) * u64::from(self.step),
+         }
+     }
+ 
+     pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
++        assert!(self.legacy_span(index, 1), "ordinary descriptor index outside legacy heap");
+         D3D12_CPU_DESCRIPTOR_HANDLE {
+             ptr: self.cpu + index as usize * self.step as usize,
+         }
+@@ -2302,6 +2334,7 @@ impl HostHeap {
+ 
+     #[inline]
+     fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
++        assert!(self.legacy_span(index, 1), "ordinary descriptor index outside legacy heap");
+         self.shadow.as_ref().map_or_else(|| self.cpu(index), |shadow| shadow.at(index))
+     }
+ 
+@@ -2654,6 +2687,9 @@ impl HostHeap {
+                 // so a mip handle's exchange or a release after the
+                 // judgement finds the slot and acts on it once this making
+                 // lets the lock go.
++                // This is a persistent title slot, not a private draw descriptor:
++                // made_ready, shader heap indexing and descriptor copies can all
++                // reuse it without seeing a stable provider's content revision.
+                 let event = make_event_found(at, found.take());
+                 match (&event, making) {
+                     // No entry for it yet: the slot reads null and is not
+@@ -2667,7 +2703,7 @@ impl HostHeap {
+                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
+                     (Some(_), None) => {}
+                 }
+-                event.map(|(kept, _, shape)| (kept, 0, shape))
++                event.map(|event| (event.kept, 0, event.shape))
+             } else {
+                 match make_shaped(&view, at) {
+                     Ok(kept) => kept,
+@@ -3167,6 +3203,8 @@ pub(super) struct ViewShadow {
+     _heap: ID3D12DescriptorHeap,
+     cpu: usize,
+     step: usize,
++    #[cfg(feature = "v8-private-ntc-import")]
++    public_size: u32,
+ }
+ 
+ impl ViewShadow {
+@@ -3181,10 +3219,18 @@ impl ViewShadow {
+         let heap = create()?;
+         // SAFETY: the returned shadow owns this CPU-only heap.
+         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+-        Ok(Some(Self { _heap: heap, cpu, step: step as usize }))
++        // A CPU clone carries the public bound, not a physical suffix.
++        #[cfg(feature = "v8-private-ntc-import")]
++        let public_size = unsafe { heap.GetDesc() }.NumDescriptors;
++        Ok(Some(Self { _heap: heap, cpu, step: step as usize,
++            #[cfg(feature = "v8-private-ntc-import")]
++            public_size,
++        }))
+     }
+ 
+     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
++        #[cfg(feature = "v8-private-ntc-import")]
++        assert!(index < self.public_size, "descriptor index outside public CPU shadow");
+         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step }
+     }
+ }
+@@ -4344,6 +4390,8 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
+                         }
+                     }
+                 }
++                #[cfg(feature = "v8-ntc-source-view")]
++                let asked = desc.as_ref().map(|w| w[0]);
+                 let mut desc = desc.as_ref().map(srv_desc);
+                 if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                     return Ok(None);
+@@ -4365,6 +4413,13 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
+                     )
+                 };
+                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
++                #[cfg(feature = "v8-ntc-source-view")]
++                if let Some(link) = copy.source_view.as_deref() {
++                    match (asked, &desc) {
++                        (Some(asked), Some(d)) => crate::mips::source_srv(link, asked, view_words(d)),
++                        _ => crate::mips::unresolved_srv(link),
++                    }
++                }
+                 let shape = srv_desc_shape(desc.as_ref(), Some(texture));
+                 Some((Some(texture.clone()), 0, shape, None))
+             } else if let (Some((data, len)), Some(desc)) =
+@@ -4459,7 +4514,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
+         }
+         View::Placed(unordered, resource, desc) => {
+             if crate::texevents::takes(view) {
+-                return Ok(make_event(view, at).map(|(kept, _, shape)| (kept, 0, shape, None)));
++                return Ok(make_event(view, at).map(|event| (event.kept, 0, event.shape, None)));
+             }
+             if let Some(view) = placed_texture_with(view, true) {
+                 let made = make_inner(&view, at);
+@@ -4500,6 +4555,12 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
+     })
+ }
+ 
++/// The original placed resource and an ordinary retained descriptor.
++struct PlacedView {
++    kept: Kept,
++    shape: u8,
++}
++
+ /// The host view of a placed texture of `crate::texevents`: of its entry's
+ /// texture, with the view's levels moved to those it holds; with the entry's
+ /// texture. `None` (a null view): no entry of the view's description at its
+@@ -4507,7 +4568,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
+ fn make_event(
+     view: &View,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+-) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
++) -> Option<PlacedView> {
+     make_event_found(at, crate::texevents::lookup(view))
+ }
+ 
+@@ -4517,7 +4578,7 @@ fn make_event(
+ fn make_event_found(
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+-) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
++) -> Option<PlacedView> {
+     let host = host()?;
+     let (hosted, words) = match found {
+         Ok(found) => found,
+@@ -4549,12 +4610,21 @@ fn make_event_found(
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
++    // Every ordinary heap path publishes the native original. An alternate
++    // must not be written into a title CPU shadow: copied bundles, bindless
++    // indices and already recorded/in-flight lists can outlive any epoch check.
+     crate::residency::settle(texture);
+     // SAFETY: a live texture and a slot of our heap.
+     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
++    #[cfg(feature = "v8-ntc-source-view")]
++    if let Some(link) = hosted.source_view.as_deref() {
++        // Use the accepted host format, not a pre-fits format or an address.
++        // Observe an SRV creation request only: D3D12 returns no sample here.
++        crate::mips::source_srv(link, words[0], view_words(&desc));
++    }
+     let shape = srv_desc_shape(Some(&desc), Some(texture));
+-    Some((Some(texture.clone()), hosted, shape))
++    Some(PlacedView { kept: Some(texture.clone()), shape })
+ }
+ 
+ /// A shader view of a texture the title placed in memory itself, as a view
+diff --git a/crates/larp-gpu/src/descriptor/ntc_private_tail.rs b/crates/larp-gpu/src/descriptor/ntc_private_tail.rs
+new file mode 100644
+index 0000000..97c37a5
+--- /dev/null
++++ b/crates/larp-gpu/src/descriptor/ntc_private_tail.rs
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Logical public range and physically separate suffix. Geometry alone is not device or shader authority.
++#![allow(dead_code, reason = "The experimental heap is not reachable by title execution.")]
++const PORTABLE_LIMIT: u32 = 1_000_000;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct TailLayout {
++    public: u32,
++    physical: u32,
++}
++
++impl TailLayout {
++    /// Check the guaranteed Tier 1/2 cap. Tier 3 is not a numeric maximum:
++    /// the caller must create this exact physical count on the selected device,
++    /// verify the descriptor, and refuse rather than shrink the public layout.
++    pub(crate) fn plan(public: u32, legacy_clamp: u32, binding_tier: i32) -> Option<Self> {
++        if legacy_clamp == 0 || legacy_clamp.checked_add(1)? != public { return None; }
++        let physical = public.checked_add(1)?;
++        match binding_tier {
++            1 | 2 if physical <= PORTABLE_LIMIT => {},
++            3 => {},
++            _ => return None,
++        }
++        Some(Self { public, physical })
++    }
++    pub(crate) fn public_count(self) -> u32 { self.public }
++    pub(crate) fn physical_count(self) -> u32 { self.physical }
++    pub(crate) fn legacy_clamp(self) -> u32 { self.public - 1 }
++    #[inline]
++    pub(crate) fn legacy_contains(self, index: u32) -> bool { index < self.public }
++    pub(crate) fn legacy_span(self, first: u32, len: u32) -> bool {
++        first.checked_add(len).is_some_and(|end| end <= self.public)
++    }
++    pub(crate) fn legacy_copy(self, to: u32, from: &[u32]) -> bool {
++        u32::try_from(from.len()).ok().is_some_and(|len| self.legacy_span(to, len))
++            && from.iter().all(|index| self.legacy_contains(*index))
++    }
++}
++
++/// A heap owner can take the physically verified suffix exactly once. No
++/// method can return it to a legacy allocator or issue a second claim.
++pub(crate) struct TailLease(Option<Claim>);
++pub(crate) struct Claim {
++    cpu: usize,
++    gpu: u64,
++}
++impl TailLease {
++    pub(crate) fn new(layout: TailLayout, actual: u32, cpu: usize, gpu: u64, step: u32) -> Option<Self> {
++        if actual != layout.physical || cpu == 0 || gpu == 0 || step == 0 { return None; }
++        let i = layout.public;
++        let cpu = cpu.checked_add((i as usize).checked_mul(step as usize)?)?;
++        let gpu = gpu.checked_add(u64::from(i).checked_mul(u64::from(step))?)?;
++        Some(Self(Some(Claim { cpu, gpu })))
++    }
++    pub(crate) fn take(&mut self) -> Option<Claim> { self.0.take() }
++}
++impl Claim {
++    pub(crate) fn into_addresses(self) -> (usize, u64) { (self.cpu, self.gpu) }
++}
++
++#[cfg(test)]
++#[path = "ntc_private_tail_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/descriptor/ntc_private_tail_tests.rs b/crates/larp-gpu/src/descriptor/ntc_private_tail_tests.rs
+new file mode 100644
+index 0000000..28eb932
+--- /dev/null
++++ b/crates/larp-gpu/src/descriptor/ntc_private_tail_tests.rs
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::*;
++
++#[test]
++fn absolute_portable_limit_refuses_without_moving_old_clamp() {
++    for tier in [0, 1, 2, 4] {
++        assert!(TailLayout::plan(1_000_000, 999_999, tier).is_none());
++    }
++    let tier3 = TailLayout::plan(1_000_000, 999_999, 3).unwrap();
++    assert_eq!(tier3.public_count(), 1_000_000);
++    assert_eq!(tier3.physical_count(), 1_000_001);
++    assert_eq!(tier3.legacy_clamp(), 999_999);
++    assert!(!tier3.legacy_contains(1_000_000));
++}
++#[test]
++fn refuses_missing_or_drifting_clamp_and_invalid_integer_layout() {
++    for (count, clamp, tier) in [(0, 0, 3), (16, 0, 3), (16, 14, 3), (16, 16, 3),
++        (16, 15, 0), (u32::MAX, u32::MAX - 1, 3)] {
++        assert!(TailLayout::plan(count, clamp, tier).is_none());
++    }
++}
++#[test]
++fn copies_cannot_touch_tail_from_either_side_or_by_range_crossing() {
++    let a = TailLayout::plan(16, 15, 3).unwrap();
++    assert!(a.legacy_copy(14, &[0, 15]));
++    assert!(!a.legacy_copy(15, &[0, 1]));
++    assert!(!a.legacy_copy(0, &[15, 16, 0]));
++    assert!(!a.legacy_copy(16, &[0]));
++    assert!(!a.legacy_copy(u32::MAX, &[0, 1]));
++    assert!(a.legacy_copy(15, &[15]));
++}
++#[test]
++fn physical_slot_address_is_exact_and_one_time() {
++    let plan = TailLayout::plan(16, 15, 3).unwrap();
++    for (phys, cpu, gpu, step) in [(16,100,200,4),(18,100,200,4),(17,0,200,4),(17,100,0,4),
++            (17,100,200,0),(17,usize::MAX,200,4),(17,100,u64::MAX,4)] {
++        assert!(TailLease::new(plan, phys, cpu, gpu, step).is_none());
++    }
++    let mut lease = TailLease::new(plan, 17, 100, 200, 4).unwrap();
++    let claim = lease.take().unwrap();
++    assert_eq!(claim.into_addresses(), (164,264));
++    assert!(lease.take().is_none());
++}
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index c8574ba..69e2922 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -1596,6 +1596,61 @@ impl Taken {
+     }
+ }
+ 
++/// Exact read-only original source of a staged per-list record. This guard
++/// returns no provider handle and cannot bind anything. It cannot certify
++/// source heap writes outside the enforced COW path, material semantics,
++/// completion of a recording, or that its shader can use an NTC alternate.
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[allow(dead_code, reason = "The explicit translated shader import is not yet a title caller.")]
++pub(crate) struct OrdinaryRecording {
++    source: crate::texevents::OrdinaryVersion,
++    view: View,
++    list_key: (u64, u64),
++    live: u64,
++    record_key: u64,
++}
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++impl OrdinaryRecording {
++    /// Before use; a new record, reset, recycled list, or changed origination
++    /// demands the original route. Already submitted experimental GPU
++    /// snapshots must instead have their own fence-retained read-only owner.
++    pub(crate) fn is_current(&self, list: &crate::host::HostList, live: &Live, r: &Record) -> bool {
++        use_record(r) == self.record_key && list.refresh_key() == self.list_key
++            && live.serial() == self.live && self.live != 0 && !list.compute
++            && self.source.current_for(&self.view)
++    }
++}
++
++#[cfg(feature = "v8-ntc-stable-int8")]
++fn use_record(r: &Record) -> u64 {
++    u64::from(r.generation) << 32 | u64::from(r.i)
++}
++
++/// Bind provenance to the exact normal COW source that the staged read
++/// currently keeps, not to an arbitrary native view. Live ownership here
++/// protects the existing staging lookup. It grants no CPU-shadow, bundle,
++/// bindless, promoted-table or raw descriptor access.
++#[cfg(feature = "v8-ntc-stable-int8")]
++#[allow(dead_code, reason = "No translated shader producer attests title role and sampling yet.")]
++pub(crate) fn pin_ordinary_original(r: &Record, live: &Live, list: &crate::host::HostList)
++    -> Option<OrdinaryRecording>
++{
++    let list_key = list.refresh_key();
++    if list.compute || list_key.0 == 0 || live.serial() == 0 { return None; }
++    let Got::Staged(taken) = take(r, live) else { return None };
++    let Shows::Kept(kept) = taken.shows else { return None };
++    let kept: &Kept = live_ref(kept);
++    if kept.key != use_record(r) || !kept.is_texture { return None; }
++    let retained = kept.staged.resource.as_ref()?;
++    let source = crate::texevents::lookup_ordinary_version(&kept.view)?;
++    if !source.matches_retained_original(retained) { return None; }
++    let candidate = OrdinaryRecording {
++        source, view: kept.view.clone(), list_key, live: live.serial(), record_key: use_record(r),
++    };
++    candidate.is_current(list, live, r).then_some(candidate)
++}
++
+ /// What a record's entry of a table's list is.
+ pub(crate) enum Got {
+     /// A staged view.
+diff --git a/crates/larp-gpu/src/dlss/nr.rs b/crates/larp-gpu/src/dlss/nr.rs
+index 243ad76..a62622b 100644
+--- a/crates/larp-gpu/src/dlss/nr.rs
++++ b/crates/larp-gpu/src/dlss/nr.rs
+@@ -50,6 +50,8 @@
+ //! as it is; the title presents HDR10.
+ 
+ mod runtime;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++pub(crate) use runtime::{file_id,local,open_component,resolved_path,same_location,sha256};
+ mod timing;
+ 
+ use crate::resource::HostTexture;
+@@ -808,6 +810,9 @@ impl State {
+     /// (`Host::run_own_over_picture`), and signals our fence behind it.
+     /// False if there was no list or it did not run.
+     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
++        let Some(next) = crate::host::next_order_fence_value(self.sent) else {
++            crate::host::fail(format_args!("DLSS neural rendering: submission fence values exhausted"));
++        };
+         let finished = self.reap();
+         let index = match self.lists.iter().position(|l| l.sent <= finished) {
+             Some(i) => i,
+@@ -860,13 +865,13 @@ impl State {
+         }
+         // The queue may have accepted the list before signalling failed:
+         // what it names cannot be let go without the fence.
+-        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
++        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, next) {
+             crate::host::fail(format_args!(
+                 "DLSS neural rendering: a submitted list could not be tracked ({error})"
+             ));
+         }
+-        self.sent += 1;
+-        own.sent = self.sent;
++        self.sent = next;
++        own.sent = next;
+         true
+     }
+ }
+diff --git a/crates/larp-gpu/src/dlss/nr/runtime.rs b/crates/larp-gpu/src/dlss/nr/runtime.rs
+index 075cc21..5d053cf 100644
+--- a/crates/larp-gpu/src/dlss/nr/runtime.rs
++++ b/crates/larp-gpu/src/dlss/nr/runtime.rs
+@@ -1,6 +1,8 @@
+ //! Local, opt-in model discovery and ownership for both Feature 18 backends.
+ mod caller;
+ mod digest;
++#[cfg(feature = "v8-ntc-stable620-engineering")]
++pub(crate) use digest::sha256;
+ mod direct;
+ 
+ use super::{Host, Map, OnceLock, succeeded};
+@@ -67,7 +69,7 @@ fn drive_letter(path: &Path) -> Option<u8> {
+ 
+ // Reject UNC, network drives, SUBST aliases and ambiguous relative locations
+ // before walking any directories. NGX's global search policy is unchanged.
+-fn local(path: &Path) -> bool {
++pub(crate) fn local(path: &Path) -> bool {
+     let Some(drive) = drive_letter(path) else {
+         return false;
+     };
+@@ -123,7 +125,7 @@ fn check_component(
+     Ok(())
+ }
+ 
+-fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
++pub(crate) fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
+     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+     let mut options = OpenOptions::new();
+@@ -146,7 +148,7 @@ fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static
+     Ok(Some(file))
+ }
+ 
+-fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
++pub(crate) fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
+     #[link(name = "kernel32")]
+     unsafe extern "system" {
+         fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
+@@ -168,7 +170,7 @@ fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
+     Ok(std::ffi::OsString::from_wide(&path[..n]).into())
+ }
+ 
+-fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
++pub(crate) fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
+     #[link(name = "kernel32")]
+     unsafe extern "system" {
+         fn GetFileInformationByHandleEx(
+@@ -192,7 +194,7 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
+     (ok != 0).then_some(id).ok_or(UNVERIFIED)
+ }
+ 
+-fn same_location(path: &Path, resolved: &Path) -> bool {
++pub(crate) fn same_location(path: &Path, resolved: &Path) -> bool {
+     // The handle uses a verbatim drive prefix even for an ordinary DOS
+     // path. Compare the drive and each component, preserving non-UTF8 names.
+     let name = |c: Component<'_>| c.as_os_str().to_ascii_lowercase();
+diff --git a/crates/larp-gpu/src/dlss/nr/runtime/digest.rs b/crates/larp-gpu/src/dlss/nr/runtime/digest.rs
+index 7843348..d28b8bf 100644
+--- a/crates/larp-gpu/src/dlss/nr/runtime/digest.rs
++++ b/crates/larp-gpu/src/dlss/nr/runtime/digest.rs
+@@ -35,7 +35,7 @@ impl Drop for Hash {
+     }
+ }
+ 
+-pub(super) fn sha256(mut reader: impl Read) -> Option<String> {
++pub(crate) fn sha256(mut reader: impl Read) -> Option<String> {
+     use std::fmt::Write;
+     // Windows 10+ pseudo-handle (bcrypt.h). CNG owns the hash object buffer.
+     const BCRYPT_SHA256_ALG_HANDLE: *mut c_void = 65 as _;
