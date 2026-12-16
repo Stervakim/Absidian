@@ -1,0 +1,489 @@
+diff --git a/launcher/src-tauri/src/ntc_preference.rs b/launcher/src-tauri/src/ntc_preference.rs
+index 424594e..c180c41 100644
+--- a/launcher/src-tauri/src/ntc_preference.rs
++++ b/launcher/src-tauri/src/ntc_preference.rs
+@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
+ use serde::{Deserialize, Serialize};
+ 
+ #[cfg(all(windows, feature = "v8-ntc-preference"))]
+-pub const V8_DISPLAY_NAME: &str = "Abcent v 0.0.8";
++pub const V8_DISPLAY_NAME: &str = "Absidian v 0.0.8 Alpha";
+ use crate::platform::V8_APP_ID;
+ const FILE: &str = "launcher-v8-ntc-preference.json";
+ const FILE_SCHEMA: &str = "vodka-v8-ntc-preference-v1";
+diff --git a/launcher/src-tauri/tauri.v8-ntc.conf.json b/launcher/src-tauri/tauri.v8-ntc.conf.json
+index 810ec53..b5a712c 100644
+--- a/launcher/src-tauri/tauri.v8-ntc.conf.json
++++ b/launcher/src-tauri/tauri.v8-ntc.conf.json
+@@ -1,5 +1,5 @@
+ {
+-  "productName": "Abcent v 0.0.8",
++  "productName": "Absidian v 0.0.8 Alpha",
+   "version": "0.0.8",
+   "identifier": "app.skuza.vodka.v8-ntc",
+   "bundle": { "icon": ["icons/abcent.ico", "icons/abcent.png"] },
+@@ -8,7 +8,7 @@
+     "windows": [{
+       "label": "main",
+       "create": false,
+-      "title": "Abcent v 0.0.8",
++      "title": "Absidian v 0.0.8 Alpha",
+       "decorations": false,
+       "width": 1040,
+       "height": 700,
+diff --git a/launcher/src/abcent-finish.css b/launcher/src/abcent-finish.css
+index 5b95d05..0d2c37e 100644
+--- a/launcher/src/abcent-finish.css
++++ b/launcher/src/abcent-finish.css
+@@ -1,10 +1,10 @@
+ /* Abcent finish: restrained ornament, never an app/window transparency mode. */
+ :root[data-brand="abcent"][data-theme="ember"] .rail {
+-  background-image: linear-gradient(155deg, rgb(216 154 101 / 8%), transparent 12rem);
++  background-image: linear-gradient(155deg, rgb(190 167 242 / 8%), transparent 12rem);
+ }
+ 
+ :root[data-brand="abcent"][data-theme="ember"] .titlebar {
+-  background-image: linear-gradient(100deg, transparent 6%, rgb(216 154 101 / 6%) 34%, transparent 64%);
++  background-image: linear-gradient(100deg, transparent 6%, rgb(190 167 242 / 6%) 34%, transparent 64%);
+ }
+ 
+ /* A light sweep only on engagement; no animation, layout or hit target at rest. */
+@@ -20,7 +20,7 @@
+     inset: 2px;
+     border-radius: inherit;
+     pointer-events: none;
+-    background: linear-gradient(110deg, transparent 23%, rgb(255 246 230 / 20%) 48%, transparent 72%);
++    background: linear-gradient(110deg, transparent 23%, rgb(242 239 248 / 20%) 48%, transparent 72%);
+     opacity: 0;
+     transform: translateX(-8%) scaleX(.82);
+     transition: opacity 130ms ease-out, transform 230ms cubic-bezier(.2,.65,.3,1);
+@@ -63,7 +63,7 @@
+ 
+ :root[data-brand="abcent"] .wordmark-v8 {
+   display: grid;
+-  grid-template-columns: 40px minmax(0, 1fr);
++  grid-template-columns: 36px minmax(0, 1fr);
+   gap: 2px 10px;
+   align-items: center;
+   padding: 4px 4px 18px;
+@@ -71,9 +71,9 @@
+ :root[data-brand="abcent"] .wordmark-v8::before {
+   content: "";
+   grid-row: span 2;
+-  width: 40px;
+-  height: 40px;
+-  background: url("./abcent.svg?no-inline") center / contain no-repeat;
++  width: 36px;
++  height: 36px;
++  background: url("../src-tauri/icons/absidian.svg?no-inline") center / contain no-repeat;
+   pointer-events: none;
+ }
+ :root[data-brand="abcent"] .wordmark-v8 .wordmark-name {
+@@ -188,3 +188,14 @@
+     box-shadow: inset 0 0 0 1px var(--accent);
+   }
+ }
++
++/* One short reflected edge when the wordmark is mounted; never move the text. */
++@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
++  :root[data-brand="abcent"][data-theme="ember"] .wordmark-v8::before {
++    animation: absidian-edge-settle 240ms ease-out both;
++  }
++}
++@keyframes absidian-edge-settle {
++  from { opacity: .16; transform: scaleX(.85); }
++  to { opacity: 1; transform: scaleX(1); }
++}
+diff --git a/launcher/src/abcent-nav-glass.css b/launcher/src/abcent-nav-glass.css
+index 7c5c9af..3f52051 100644
+--- a/launcher/src/abcent-nav-glass.css
++++ b/launcher/src/abcent-nav-glass.css
+@@ -1,8 +1,8 @@
+ /* Abcent control material: navigation/selection only, never the content layer. */
+ :root[data-brand="abcent"][data-theme="ember"] {
+-  --abcent-glass-solid: #39232B;
++  --abcent-glass-solid: #272131;
+   --abcent-glass-edge: var(--border-strong);
+-  --abcent-glass-tint: rgb(255 214 174 / 11%);
++  --abcent-glass-tint: rgb(190 167 242 / 11%);
+ }
+ 
+ /* The group does not replace button semantics, focus, or the saving guard. */
+diff --git a/launcher/src/brand.ts b/launcher/src/brand.ts
+index 753dfc7..c30b814 100644
+--- a/launcher/src/brand.ts
++++ b/launcher/src/brand.ts
+@@ -1,4 +1,4 @@
+-export const ABCENT_BUILD_NAME = 'Abcent v 0.0.8'
++export const ABCENT_BUILD_NAME = 'Absidian v 0.0.8 Alpha'
+ let abcent = false
+ 
+ export function selectAbcentBrand(displayName: unknown): void {
+@@ -15,5 +15,5 @@ export function isAbcentBrand(): boolean {
+ 
+ /** Only localized UI templates, never technical fields or interpolated paths. */
+ export function brandTemplate(text: string): string {
+-  return abcent ? text.replace(/(?<![\w/.\\-])vodka\b(?![./\\-])/gi, 'Abcent') : text
++  return abcent ? text.replace(/(?<![\w/.\\-])vodka\b(?![./\\-])/gi, 'Absidian') : text
+ }
+diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
+index 91618d9..afcd55e 100644
+--- a/launcher/src/locales/ru.ts
++++ b/launcher/src/locales/ru.ts
+@@ -1,5 +1,11 @@
+ // English keys are also the fallback strings used by the launcher.
+ export default {
++  "Absidian palette": "Палитра «Абсидиан»",
++  "Obsidian and violet styling (saved as Ember)": "Обсидиан и фиолетовые акценты (сохраняется как Ember)",
++  "Unavailable": "Недоступно",
++  "Texture cache v2": "Кэш текстур v2",
++  "Requested for next launch": "Запрошено на следующий запуск",
++  "NTC, shader and PSO caches stay unchanged.": "NTC, кэш шейдеров и PSO не меняются.",
+   "Texture cache v2 (DirectStorage)": "Кэш текстур v2 (DirectStorage)",
+   "Texture cache v2 status is unavailable.": "Статус кэша текстур v2 недоступен.",
+   "Requested texture cache v2 mode": "Запрошенный режим кэша текстур v2",
+diff --git a/launcher/src/pages/settings-ntc.ts b/launcher/src/pages/settings-ntc.ts
+index 27facbf..b617abe 100644
+--- a/launcher/src/pages/settings-ntc.ts
++++ b/launcher/src/pages/settings-ntc.ts
+@@ -26,7 +26,7 @@ export function parseNtcTextureStatus(raw: unknown): Status | undefined {
+ export function renderNtcTextureRow(): string {
+   const status = parseNtcTextureStatus(state.boot?.ntcTexture)
+   if (!status) {
+-    if (state.boot?.displayName !== 'Abcent v 0.0.8') return ''
++    if (state.boot?.displayName !== 'Absidian v 0.0.8 Alpha') return ''
+     return `<div class="setting-row ntc-route" data-row-key="ntcTexture">
+       <div class="setting-info"><span class="setting-label">${tx('NVIDIA NTC textures')}</span>
+       <p class="setting-desc" role="status">${tx('Texture status is unavailable. NTC activation is not confirmed.')}</p></div>
+diff --git a/launcher/src/pages/settings-texture-cache.ts b/launcher/src/pages/settings-texture-cache.ts
+index 4721514..5cf232a 100644
+--- a/launcher/src/pages/settings-texture-cache.ts
++++ b/launcher/src/pages/settings-texture-cache.ts
+@@ -1,4 +1,5 @@
+ import { invoke } from '@tauri-apps/api/core'
++import { isAbcentBrand } from '../brand'
+ import { flashSaved, updateSyncPill } from '../feedback'
+ import { t } from '../i18n'
+ import { reportSaveFailure } from '../persistence'
+@@ -24,7 +25,7 @@ export function parseTextureCacheStatus(raw: unknown): Status | undefined {
+ }
+ 
+ export function renderTextureCacheRow(): string {
+-  if (state.boot?.displayName !== 'Abcent v 0.0.8') return ''
++  if (!isAbcentBrand()) return ''
+   const status = parseTextureCacheStatus(state.boot?.textureCache)
+   if (!status) {
+     return `<div class="setting-row ntc-route" data-row-key="textureCache">
+@@ -41,12 +42,13 @@ export function renderTextureCacheRow(): string {
+   const locked = unavailable || state.updateInstalling || state.textureCacheSaving
+   return `<div class="setting-row ntc-route" data-row-key="textureCache">
+     <div class="setting-info">
+-      <span class="setting-label" id="texture-cache-label">${tx('Requested texture cache v2 mode')}</span>
+-      <p class="setting-desc" role="status" id="texture-cache-reason">${tx(reason)}</p>
++      <span class="setting-label" id="texture-cache-label">${tx('Texture cache v2')}</span>
++      <p class="setting-desc" role="status" id="texture-cache-reason" aria-live="polite">${tx(reason)}</p>
+       <dl class="ntc-route-facts">
+-        <div><dt>${tx('Active texture cache v2')}</dt><dd>${tx('Off')}</dd></div>
++        <div><dt>${tx('Requested for next launch')}</dt><dd>${status.requested === null ? tx('Unavailable') : tx(status.requested ? 'On' : 'Off')}</dd></div>
++        <div><dt>${tx('Active texture cache v2')}</dt><dd id="texture-cache-effective">${tx('Off')}</dd></div>
+       </dl>
+-      <p class="setting-desc">${tx('The existing cache and NTC preference are unchanged.')}</p>
++      <p class="setting-desc">${tx('NTC, shader and PSO caches stay unchanged.')}</p>
+     </div>
+     <div class="setting-control-cell">
+       <div class="ntc-mode-choices" role="group" aria-labelledby="texture-cache-label" aria-describedby="texture-cache-reason">
+@@ -59,7 +61,7 @@ export function renderTextureCacheRow(): string {
+ 
+ export function setTextureCachePreference(requested: boolean): Promise<void> {
+   const boot = state.boot
+-  const current = boot?.displayName === 'Abcent v 0.0.8' ? parseTextureCacheStatus(boot.textureCache) : undefined
++  const current = boot && isAbcentBrand() ? parseTextureCacheStatus(boot.textureCache) : undefined
+   if (!current || current.requested === null || current.requested === requested ||
+       state.textureCacheSaving || state.updateInstalling) return Promise.resolve()
+   const error = t('Could not save the Texture cache v2 preference')
+diff --git a/launcher/src/pages/settings.ts b/launcher/src/pages/settings.ts
+index adc2e2d..b6f7b25 100644
+--- a/launcher/src/pages/settings.ts
++++ b/launcher/src/pages/settings.ts
+@@ -135,7 +135,7 @@ function renderSettings(): string {
+ 
+ export function syncSettingsCounts(): void {
+   if (!el('settings-content')) return
+-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture || state.boot?.displayName === 'Abcent v 0.0.8')
++  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture || state.boot?.displayName === 'Absidian v 0.0.8 Alpha')
+   const changed = changedSettings(sections)
+   const filtering = !!state.search.trim() || state.changedOnly
+   el('changed-count')!.textContent = String(changed.size)
+@@ -188,7 +188,7 @@ function drawSettingsTabContent(): void {
+   if (input && input.value !== state.search) input.value = state.search
+   const terms = searchTerms(state.search)
+   const filtering = terms.length > 0 || state.changedOnly
+-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture || state.boot?.displayName === 'Abcent v 0.0.8')
++  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], !!state.boot?.ntcTexture || state.boot?.displayName === 'Absidian v 0.0.8 Alpha')
+   const changed = state.changedOnly ? changedSettings(sections) : undefined
+   const fragment = document.createDocumentFragment()
+   for (const section of sections) {
+diff --git a/launcher/src/palette.ts b/launcher/src/palette.ts
+index 098b2c1..fe0f0aa 100644
+--- a/launcher/src/palette.ts
++++ b/launcher/src/palette.ts
+@@ -188,12 +188,12 @@ export function normalizeHex(value: string): string {
+ 
+ // Presentation only: the backend still stores the existing ember preset ID.
+ const ABCENT_EMBER: PalettePreset = {
+-  id: 'ember', backendPreset: 'ember', name: 'Abcent palette',
+-  tagline: 'Burgundy and cognac styling (saved as Ember)', scheme: 'dark',
++  id: 'ember', backendPreset: 'ember', name: 'Absidian palette',
++  tagline: 'Obsidian and violet styling (saved as Ember)', scheme: 'dark',
+   tokens: {
+-    bg: '#170D13', 'bg-elevated': '#21151C', surface: '#2D1924', 'surface-hover': '#462936',
+-    border: '#9F7781', 'border-strong': '#C69984', fg: '#F7EDE3', 'fg-muted': '#DECCC6',
+-    'fg-subtle': '#C5AAA8', accent: '#D89A65', 'accent-fg': '#170D13',
++    bg: '#100E15', 'bg-elevated': '#17141F', surface: '#201D2A', 'surface-hover': '#30283E',
++    border: '#9384A4', 'border-strong': '#D4B8FF', fg: '#F2EFF8', 'fg-muted': '#D6CBE3',
++    'fg-subtle': '#BDB6CA', accent: '#BEA7F2', 'accent-fg': '#171220',
+     ok: '#8FE1B5', warn: '#FFD289', danger: '#FFAAA9',
+   },
+ }
+@@ -289,5 +289,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
+   const active = getPreset(detectActivePreset(theme))
+   const resolved = resolveEffectiveTokens(theme)
+   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
+-  return `/* ${isAbcentBrand() ? 'Abcent' : 'VODKA'} Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
++  return `/* ${isAbcentBrand() ? 'Absidian' : 'VODKA'} Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+ }
+diff --git a/launcher/src/shell.ts b/launcher/src/shell.ts
+index 667097d..f03a1e5 100644
+--- a/launcher/src/shell.ts
++++ b/launcher/src/shell.ts
+@@ -678,7 +678,7 @@ function mountShell(): void {
+   const title = esc(state.boot?.displayName ?? 'VODKA')
+   const abcent = isAbcentBrand()
+   const branded = abcent ? ' wordmark-v8' : ''
+-  const name = abcent ? 'Abcent' : title
++  const name = abcent ? (getLanguage() === 'ru' ? 'Абсидиан' : 'Absidian') : title
+   state.tab = normalizeTab(state.tab)
+   app.innerHTML = `
+     <div class="app-frame" id="app-frame">
+@@ -694,7 +694,7 @@ function mountShell(): void {
+         <aside class="rail" aria-label="${tx('Launcher navigation')}">
+           <div class="wordmark${branded}" data-tauri-drag-region aria-label="${title}">
+             <span class="wordmark-name" data-tauri-drag-region>${name}</span>
+-            <span class="wordmark-by" data-tauri-drag-region>${abcent ? title.replace(/^Abcent /, '') : tx('by skuza')}</span>
++            <span class="wordmark-by" data-tauri-drag-region>${abcent ? title.replace(/^Absidian /, '') : tx('by skuza')}</span>
+           </div>
+           ${abcent ? abcentLanguageSwitch() : ''}
+           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
+diff --git a/launcher/src/theme.css b/launcher/src/theme.css
+index 7df80b4..eb3a177 100644
+--- a/launcher/src/theme.css
++++ b/launcher/src/theme.css
+@@ -133,19 +133,19 @@
+ 
+ /* Abcent presentation of the existing default preset; other saved themes survive. */
+ :root[data-brand="abcent"][data-theme="ember"] {
+-  --bg: #170D13;
+-  --bg-elevated: #21151C;
+-  --surface: #2D1924;
+-  --surface-hover: #462936;
+-  --border: #9F7781;
+-  --border-strong: #C69984;
+-  --fg: #F7EDE3;
+-  --fg-muted: #DECCC6;
+-  --fg-subtle: #C5AAA8;
+-  --accent: #D89A65;
+-  --accent-fg: #170D13;
++  --bg: #100E15;
++  --bg-elevated: #17141F;
++  --surface: #201D2A;
++  --surface-hover: #30283E;
++  --border: #9384A4;
++  --border-strong: #D4B8FF;
++  --fg: #F2EFF8;
++  --fg-muted: #D6CBE3;
++  --fg-subtle: #BDB6CA;
++  --accent: #BEA7F2;
++  --accent-fg: #171220;
+   --ok: #8FE1B5;
+   --warn: #FFD289;
+   --danger: #FFAAA9;
+-  --abcent-focus: #F6BF8B;
++  --abcent-focus: #D4B8FF;
+ }
+diff --git a/launcher/tests/abcent-brand.test.mjs b/launcher/tests/abcent-brand.test.mjs
+index b20d8ba..8ba6cb6 100644
+--- a/launcher/tests/abcent-brand.test.mjs
++++ b/launcher/tests/abcent-brand.test.mjs
+@@ -4,14 +4,14 @@ import test from 'node:test'
+ import { selectAbcentBrand, isAbcentBrand, brandTemplate } from '../src/brand.ts'
+ 
+ test('only the exact Abcent native display identity controls the brand', () => {
+-  for (const name of [undefined, 'Vodka', 'AppCenter', 'Abcent v 0.0.7', 'Abcent v 0.0.8 ']) {
++  for (const name of [undefined, 'Vodka', 'AppCenter', 'Absidian v 0.0.7', 'Absidian v 0.0.8 ', 'Absidian v 0.0.8 Alpha ']) {
+     selectAbcentBrand(name)
+     assert.equal(isAbcentBrand(), false)
+     assert.equal(brandTemplate('VODKA core'), 'VODKA core')
+   }
+-  selectAbcentBrand('Abcent v 0.0.8')
+-  assert.equal(brandTemplate('Ядро VODKA: {0}'), 'Ядро Abcent: {0}')
+-  assert.equal(brandTemplate('VODKA core'), 'Abcent core')
++  selectAbcentBrand('Absidian v 0.0.8 Alpha')
++  assert.equal(brandTemplate('Ядро VODKA: {0}'), 'Ядро Absidian: {0}')
++  assert.equal(brandTemplate('VODKA core'), 'Absidian core')
+   assert.equal(brandTemplate('vodka.exe'), 'vodka.exe')
+   selectAbcentBrand(undefined)
+ })
+@@ -20,12 +20,12 @@ test('display attribution stays accessible without renaming native files or lice
+   assert.match(read('../src/shell.ts'), /Changes and design: Abcent team/)
+   assert.match(read('../src/shell.ts'), /https:\/\/github\.com\/skuza-oss\/vodka/)
+   assert.match(read('../src/shell.ts'), /GPL-3\.0-or-later/)
+-  assert.match(read('../src-tauri/tauri.v8-ntc.conf.json'), /Abcent v 0\.0\.8/)
++  assert.match(read('../src-tauri/tauri.v8-ntc.conf.json'), /Absidian v 0\.0\.8 Alpha/)
+   assert.equal(JSON.parse(read('../src-tauri/tauri.v8-ntc.conf.json')).identifier, 'app.skuza.vodka.v8-ntc')
+ })
+ test('new palette exposes the pinned colors and the active route reads separately', () => {
+   const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
+-  for (const token of ['#170D13', '#2D1924', '#D89A65', '#F7EDE3'])
++  for (const token of ['#100E15', '#201D2A', '#BEA7F2', '#F2EFF8'])
+     assert.match(read('../src/theme.css'),new RegExp(token,'i'))
+   assert.match(read('../src/pages/settings-ntc.ts'), /Active texture route/)
+   assert.match(read('../src/pages/settings-ntc.ts'), /Requested texture mode/)
+diff --git a/launcher/tests/absidian-optics.test.mjs b/launcher/tests/absidian-optics.test.mjs
+new file mode 100644
+index 0000000..beaac1d
+--- /dev/null
++++ b/launcher/tests/absidian-optics.test.mjs
+@@ -0,0 +1,17 @@
++import { readFileSync } from 'node:fs'
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { ABCENT_BUILD_NAME, selectAbcentBrand, isAbcentBrand } from '../src/brand.ts'
++const src = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8')
++test('Absidian metadata is consistent and adjacent private storage identity is unchanged', () => {
++  const x = JSON.parse(src('src-tauri/tauri.v8-ntc.conf.json'))
++  assert.equal(ABCENT_BUILD_NAME, 'Absidian v 0.0.8 Alpha')
++  assert.equal(x.productName, ABCENT_BUILD_NAME)
++  assert.equal(x.app.windows[0].title, ABCENT_BUILD_NAME)
++  assert.equal(x.app.windows[0].create, false)
++  assert.equal(x.identifier, 'app.skuza.vodka.v8-ntc')
++  assert.equal(x.app.appDirectoriesOverride, x.identifier)
++  selectAbcentBrand('Abcent v 0.0.8')
++  assert.equal(isAbcentBrand(), false)
++  assert.match(src('src/shell.ts'), /Абсидиан/)
++})
+diff --git a/launcher/tests/absidian-sidebar-icon.test.mjs b/launcher/tests/absidian-sidebar-icon.test.mjs
+new file mode 100644
+index 0000000..dbba074
+--- /dev/null
++++ b/launcher/tests/absidian-sidebar-icon.test.mjs
+@@ -0,0 +1,11 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import {readFileSync} from 'node:fs'
++const read = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8')
++test('wordmark uses the shared native Absidian SVG as a decorative 36px mark', () => {
++  const block = read('src/abcent-finish.css').split('.wordmark-v8::before {')[1].split('}')[0]
++  assert.match(block, /url\("\.\.\/src-tauri\/icons\/absidian\.svg\?no-inline"\)/)
++  assert.match(block, /width: 36px;/)
++  assert.match(block, /pointer-events: none;/)
++  assert.match(read('src/shell.ts'), /wordmark-name[\s\S]+wordmark-by[\s\S]+abcentLanguageSwitch\(\)/)
++})
+diff --git a/launcher/tests/launcher-source.mjs b/launcher/tests/launcher-source.mjs
+index 4644399..745b045 100644
+--- a/launcher/tests/launcher-source.mjs
++++ b/launcher/tests/launcher-source.mjs
+@@ -14,7 +14,7 @@ export const statements = modules.flatMap(file => [...file.statements])
+ const closedAlphaPredicate = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'isClosedAlpha').getText().replace(/^export /, '')
+ 
+ export function launcherScript(source) {
+-  return ts.transpileModule(`const state = globalThis, views = globalThis\n${closedAlphaPredicate}\nconst isAbcentBrand = () => state.boot?.displayName === 'Abcent v 0.0.8'\n` + source, {
++  return ts.transpileModule(`const state = globalThis, views = globalThis\n${closedAlphaPredicate}\nconst isAbcentBrand = () => state.boot?.displayName === 'Absidian v 0.0.8 Alpha'\n` + source, {
+     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+   }).outputText
+ }
+diff --git a/launcher/tests/localization.test.mjs b/launcher/tests/localization.test.mjs
+index 3614b67..794bb64 100644
+--- a/launcher/tests/localization.test.mjs
++++ b/launcher/tests/localization.test.mjs
+@@ -688,12 +688,13 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
+   // The existing legacy catalogs keep their mandatory coverage; branded
+   // previews in other languages deliberately use the English source labels.
+   const abcentPreview = new Set([
+-    'Abcent', 'About & licenses', 'Changes and design: Abcent team',
++    'Abcent', 'Obsidian and violet styling (saved as Ember)', 'Absidian palette', 'About & licenses', 'Changes and design: Abcent team',
+     'Original project and contributors:',
+     'Original copyright and third-party notices remain in the corresponding source (LICENSE and third-party).',
+     'Burgundy and cognac styling (saved as Ember)', 'NVIDIA NTC textures',
+     'Texture status is unavailable. NTC activation is not confirmed.',
+     'Requested preference', 'Active texture route', 'Original BCn',
++    'Texture cache v2', 'Requested for next launch', 'Unavailable', 'NTC, shader and PSO caches stay unchanged.',
+     'Texture cache v2 (DirectStorage)',
+     'Texture cache v2 status is unavailable.',
+     'Requested texture cache v2 mode',
+diff --git a/launcher/tests/rollback.test.mjs b/launcher/tests/rollback.test.mjs
+index 87ce346..b3de028 100644
+--- a/launcher/tests/rollback.test.mjs
++++ b/launcher/tests/rollback.test.mjs
+@@ -339,7 +339,7 @@ test('Later survives reload only for that release and manual checks always give
+ test('language writes commit only on acknowledgement and do not leak into queued writes on failure', async () => {
+   for (const success of [true, false]) {
+     const s = fixture()
+-    s.boot.displayName = 'Abcent v 0.0.8'
++    s.boot.displayName = 'Absidian v 0.0.8 Alpha'
+     s.config.language = 'ru'
+     const changing = s.saveConfig(undefined, { key: 'language', value: 'en' })
+     const following = s.saveConfig()
+diff --git a/launcher/tests/v8-ntc-preference.test.mjs b/launcher/tests/v8-ntc-preference.test.mjs
+index f24ed6c..1de8323 100644
+--- a/launcher/tests/v8-ntc-preference.test.mjs
++++ b/launcher/tests/v8-ntc-preference.test.mjs
+@@ -116,7 +116,7 @@ test('only branded config declares Abcent native and launcher metadata; V7 relea
+   const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
+   const base = JSON.parse(read('../src-tauri/tauri.conf.json'))
+   const overlay = JSON.parse(read('../src-tauri/tauri.v8-ntc.conf.json'))
+-  assert.equal(overlay.app.windows[0].title, 'Abcent v 0.0.8')
++  assert.equal(overlay.app.windows[0].title, 'Absidian v 0.0.8 Alpha')
+   assert.equal(overlay.productName, overlay.app.windows[0].title)
+   assert.equal(overlay.identifier, 'app.skuza.vodka.v8-ntc')
+   assert.notEqual(overlay.identifier, base.identifier)
+@@ -131,7 +131,7 @@ test('only branded config declares Abcent native and launcher metadata; V7 relea
+   assert.ok(startup.includes('ordinary_directory_or_absent(&base.join("webview"))'))
+   assert.ok(startup.indexOf('verified_adjacent_root(&local, parent)') < startup.indexOf('app.manage(Launcher::new(base))'))
+   assert.ok(read('../src-tauri/src/instance.rs').includes('app.state::<crate::Launcher>().base.join("instance")'))
+-  assert.equal(overlay.productName, 'Abcent v ' + overlay.version)
++  assert.equal(overlay.productName, 'Absidian v ' + overlay.version + ' Alpha')
+   assert.equal(base.version, '0.7.3')
+   assert.ok(!Object.hasOwn(overlay, 'mainBinaryName'))
+   assert.match(read('../src-tauri/Cargo.toml'), /^version = "0\.7\.3"$/m)
+diff --git a/launcher/tests/v8-texture-cache-preference.test.mjs b/launcher/tests/v8-texture-cache-preference.test.mjs
+index 03c674a..f99a38f 100644
+--- a/launcher/tests/v8-texture-cache-preference.test.mjs
++++ b/launcher/tests/v8-texture-cache-preference.test.mjs
+@@ -22,7 +22,7 @@ const status = (requested, reason = requested ? 'backend-not-integrated' : 'disa
+ function app(initial = status(false)) {
+   const calls = [], failures = [], flashes = []
+   const fixture = {
+-    boot: { textureCache: initial, displayName: 'Abcent v 0.0.8', ntcTexture: Object.freeze({ requested: true }) }, configQueue: Promise.resolve(), savingCount: 0,
++    boot: { textureCache: initial, displayName: 'Absidian v 0.0.8 Alpha', ntcTexture: Object.freeze({ requested: true }) }, configQueue: Promise.resolve(), savingCount: 0,
+     textureCacheSaving: false, updateInstalling: false, tab: 'Settings',
+     el: () => ({ focus() {}, setAttribute() {} }), document: { activeElement: null, body: {} },
+     t: String, tx: String, updateSyncPill() {}, refreshSettingsViewPreservingFocus() {},
+@@ -111,3 +111,18 @@ test('unreadable, default no-op and update-frozen preferences make no native cal
+   await f.setTextureCachePreference(true)
+   assert.deepEqual(calls, [])
+ })
++
++test('Absidian shows a separate V2 switch and why the requested mode is not active', () => {
++  const { fixture: f } = app()
++  assert.match(f.renderTextureCacheRow(), /Texture cache v2<\/span>/)
++  assert.match(f.renderTextureCacheRow(), /Requested for next launch/)
++  assert.match(f.renderTextureCacheRow(), /id="texture-cache-effective"[^>]*>Off/)
++  assert.match(f.renderTextureCacheRow(), /NTC, shader and PSO caches stay unchanged/)
++  f.boot.textureCache = status(true)
++  assert.match(f.renderTextureCacheRow(), /[Nn]ot integrated/)
++  assert.match(f.renderTextureCacheRow(), /id="texture-cache-effective"[^>]*>Off/)
++  assert.match(f.renderTextureCacheRow(), /data-cache-mode="on" aria-pressed="true"/)
++  f.boot.textureCache = { ...status(true), effective: 'on', reason: 'backend-healthy' }
++  assert.match(f.renderTextureCacheRow(), /status is unavailable/)
++  assert.doesNotMatch(f.renderTextureCacheRow(), /data-cache-mode=/)
++})
