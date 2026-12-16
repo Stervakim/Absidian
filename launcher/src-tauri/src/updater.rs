@@ -463,9 +463,16 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let mut iter = clean.components();
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
+    if second.is_none() {
+        for name in [install::LEGACY_LAUNCHER, install::BRANDED_LAUNCHER] {
+            if first.eq_ignore_ascii_case(name) {
+                return Some(PathBuf::from(name));
+            }
+        }
+    }
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
+            "vodka.exe" | "larp.exe" | "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -743,7 +750,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         emit_progress(
             app,
             "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
+            format!("Installed v{} - restarting Absidian...", info.latest_version),
             0,
             None,
         );

@@ -1172,9 +1172,17 @@ test('Absidian branding survives a language change without rewriting paths or th
     root.dataset = { brand: 'absidian' }
     await setLanguage('ru', null)
     assert.equal(t('Set up VODKA'), 'Настроить Absidian')
+    assert.equal(backendText('vodka.exe now runs on the High performance GPU.'), 'Ядро Absidian теперь использует высокопроизводительную видеокарту.')
+    assert.equal(t('GPU used by vodka.exe'), 'Видеокарта ядра Absidian')
+    assert.equal(t('VODKA core'), 'Ядро Absidian')
     assert.equal(t('{0}', 'D:\\VODKA'), 'D:\\VODKA')
     await setLanguage('en', null)
     assert.equal(t('Set up VODKA'), 'Set up Absidian')
+    assert.equal(backendText('vodka.exe now runs on the High performance GPU.'), 'The Absidian engine now uses the high-performance GPU.')
+    assert.equal(t('GPU used by vodka.exe'), 'GPU used by the Absidian engine')
+    assert.equal(t('VODKA core'), 'Absidian engine')
+    assert.equal(backendText('Starting vodka.exe'), 'Starting the Absidian engine')
+    assert.equal(backendText('Use D:\Games\VODKA\vodka.exe'), 'Use D:\Games\VODKA\vodka.exe')
     delete root.dataset.brand
     await setLanguage('ru', null)
     assert.equal(t('Set up VODKA'), 'Настроить VODKA')

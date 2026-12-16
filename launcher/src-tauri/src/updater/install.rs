@@ -2,16 +2,36 @@
 //! until the new launcher starts successfully, including a separate running exe.
 use super::*;
 
+pub(super) const LEGACY_LAUNCHER: &str = "vodka-launcher.exe";
+pub(super) const BRANDED_LAUNCHER: &str = "AbsidianLauncher.exe";
+
 pub(super) struct Package {
     entries: Vec<(PathBuf, Vec<u8>)>,
-    launcher: Option<Vec<u8>>,
+    launcher: Option<(&'static str, Vec<u8>)>,
     vodka: bool,
 }
 
 pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<Package> {
+    let mut directory = std::io::BufReader::new(archive_file.try_clone()?);
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
+    // zip 4.6 keeps only the last central-directory record with a given name.
+    // Count physical records before extracting so an exact duplicate cannot hide.
+    directory.seek(SeekFrom::Start(archive.central_directory_start()))?;
+    for _ in 0..archive.len() {
+        let mut header = [0; 46];
+        directory.read_exact(&mut header)?;
+        ensure!(&header[..4] == b"PK\x01\x02", "Invalid release ZIP directory");
+        let trailing: u64 = header[28..34]
+            .chunks_exact(2)
+            .map(|pair| u64::from(u16::from_le_bytes([pair[0], pair[1]])))
+            .sum();
+        directory.seek(SeekFrom::Current(trailing as i64))?;
+    }
+    let mut signature = [0; 4];
+    directory.read_exact(&mut signature)?;
+    ensure!(&signature != b"PK\x01\x02", "Duplicate release ZIP entry");
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
+    let mut launcher_payload = None;
     let mut installed_vodka_exe = false;
 
     let mut paths = std::collections::HashSet::new();
@@ -46,9 +66,14 @@ pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<P
             rel.display()
         );
         remaining -= bytes.len() as u64;
+        let launcher_name = match rel.to_str() {
+            Some(LEGACY_LAUNCHER) => Some(LEGACY_LAUNCHER),
+            Some(BRANDED_LAUNCHER) => Some(BRANDED_LAUNCHER),
+            _ => None,
+        };
         if rel == Path::new("vodka.exe")
             || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
+            || launcher_name.is_some()
         {
             ensure!(
                 !bytes.is_empty(),
@@ -56,8 +81,9 @@ pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<P
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
-            launcher_bytes = Some(bytes);
+        if let Some(name) = launcher_name {
+            ensure!(launcher_payload.is_none(), "Multiple launcher entries in release ZIP");
+            launcher_payload = Some((name, bytes));
         } else {
             if rel == Path::new("vodka.exe") {
                 installed_vodka_exe = true;
@@ -74,8 +100,8 @@ pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<P
         "Downloaded release archive is missing the core executable"
     );
     ensure!(
-        !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
+        !installed_vodka_exe || launcher_payload.is_some(),
+        "Downloaded Absidian release is missing AbsidianLauncher.exe or vodka-launcher.exe"
     );
 
     // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
@@ -92,14 +118,14 @@ pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<P
             installed_vodka_exe && !paths.contains("larp.exe"),
             "This release predates paired VODKA builds"
         );
-        let launcher = launcher_bytes
-            .as_deref()
+        let (_, launcher) = launcher_payload
+            .as_ref()
             .context("The release must include a launcher")?;
         history::verify_pair(tag, &entries[0].1, launcher)?;
     }
     Ok(Package {
         entries,
-        launcher: launcher_bytes,
+        launcher: launcher_payload,
         vodka: installed_vodka_exe,
     })
 }
@@ -472,10 +498,10 @@ pub(super) fn apply(
             let dest = root.join(rel);
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join(package.launcher.as_ref().map_or(LEGACY_LAUNCHER, |(name, _)| *name));
         let mut launchers = Vec::new();
         let mut target = current;
-        if let (Some(current), Some(bytes)) = (current, &package.launcher) {
+        if let (Some(current), Some((_, bytes))) = (current, &package.launcher) {
             if canonical != current
                 && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
             {
@@ -500,7 +526,7 @@ pub(super) fn apply(
     if let Err(error) = result {
         return Err(journal.restore(error));
     }
-    Ok((package.launcher, package.vodka))
+    Ok((package.launcher.map(|(_, bytes)| bytes), package.vodka))
 }
 
 #[cfg(test)]
@@ -517,9 +543,75 @@ mod tests {
                     b"new shader".to_vec(),
                 ),
             ],
-            launcher: Some(b"new launcher".to_vec()),
+            launcher: Some((LEGACY_LAUNCHER, b"new launcher".to_vec())),
             vodka: true,
         }
+    }
+
+    #[test]
+    fn launcher_archive_names_are_unambiguous_and_new_name_restarts() {
+        for (names, expected) in [
+            (vec!["AbsidianLauncher.exe"], Some("AbsidianLauncher.exe")),
+            (vec!["vodka-launcher.exe"], Some("vodka-launcher.exe")),
+            (vec!["vodka-launcher.exe", "AbsidianLauncher.exe"], None),
+            (vec!["AbsidianLauncher.exe", "vodka-launcher.exe"], None),
+            (vec!["AbsidianLauncher.exe", "./AbsidianLauncher.exe"], None),
+        ] {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("vodka.exe", opts).unwrap();
+            writer.write_all(b"new core").unwrap();
+            for name in names {
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(b"new launcher").unwrap();
+            }
+            let package = unpack(writer.finish().unwrap(), None);
+            if let Some(expected) = expected {
+                let root = tempfile::tempdir().unwrap();
+                let current = root.path().join("portable.exe");
+                fs::write(&current, b"old launcher").unwrap();
+                apply(package.unwrap(), root.path(), Some(&current), |target| {
+                    assert_eq!(target, root.path().join(expected));
+                    assert_eq!(fs::read(target).unwrap(), b"new launcher");
+                    Ok(())
+                }).unwrap();
+                assert_eq!(fs::read(&current).unwrap(), b"new launcher");
+            } else {
+                assert!(package.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn exact_duplicate_launcher_central_record_is_rejected() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for name in ["vodka.exe", BRANDED_LAUNCHER, "_bsidianLauncher.exe"] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"fixture").unwrap();
+        }
+        let mut data = writer.finish().unwrap().into_inner();
+        for index in 0..data.len() {
+            if data[index..].starts_with(b"_bsidianLauncher.exe") {
+                data[index] = b'A';
+            }
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&data).unwrap();
+        assert_eq!(
+            unpack(file, None).err().unwrap().to_string(),
+            "Duplicate release ZIP entry"
+        );
+    }
+
+    #[test]
+    #[ignore = "Pass ABSIDIAN_TEST_RELEASE_ZIP and ABSIDIAN_TEST_LAUNCHER"]
+    fn verify_packaged_absidian_release() {
+        let path = std::env::var_os("ABSIDIAN_TEST_RELEASE_ZIP").unwrap();
+        let expected = std::env::var("ABSIDIAN_TEST_LAUNCHER").unwrap();
+        let package = unpack(File::open(path).unwrap(), Some("v0.0.8-beta")).unwrap();
+        assert!(package.vodka);
+        assert_eq!(package.launcher.unwrap().0, expected);
     }
 
     #[test]

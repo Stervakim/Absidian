@@ -20,10 +20,10 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/Only (\d+) GB free on the shader cache drive: keep at least 20 GB free\.$/, 'Only {0} GB free on the shader cache drive: keep at least 20 GB free.'],
   [/\b(\d+) GB free on the shader cache drive\.$/, '{0} GB free on the shader cache drive.'],
   [/^Fetching checksums for v([^\s]+)…$/, 'Fetching checksums for v{0}…'],
-  [/^Downloading VODKA v([^\s]+)…$/, 'Downloading VODKA v{0}…'],
-  [/^Installing VODKA v([^\s]+)…$/, 'Installing VODKA v{0}…'],
+  [/^Downloading (?:VODKA|Absidian) v([^\s]+)…$/, 'Downloading VODKA v{0}…'],
+  [/^Installing (?:VODKA|Absidian) v([^\s]+)…$/, 'Installing VODKA v{0}…'],
   // As `updater.rs` sends it: an ASCII hyphen and three dots.
-  [/^Installed v([^\s]+) - restarting VODKA\.\.\.$/, 'Updated to v{0} — restarting VODKA…'],
+  [/^Installed v([^\s]+) - restarting (?:VODKA|Absidian)\.\.\.$/, 'Updated to v{0} — restarting VODKA…'],
   [/^Verifying (.+)$/, 'Verifying {0}'],
   [/^System managed, but only ([\d.]+) GB free on (.+?) — Windows needs ~20 GB free to grow the pagefile or the game can crash with os error 1455\.$/, "System managed, but only {0} GB free on {1} — Windows needs ~20 GB free to grow the pagefile or the game can crash with os error 1455."],
   [/^Custom and small \(up to (\d+) GB; commit limit ~(\d+) GB\)\. The game and shader compiler can crash with os error 1455 \/ 0xC0000409 when commit runs out\.$/, "Custom and small (up to {0} GB; commit limit ~{1} GB). The game and shader compiler can crash with os error 1455 / 0xC0000409 when commit runs out."],
@@ -50,7 +50,17 @@ export function backendText(source: string): string {
   if (/^containers\s+scanning for shaders$/i.test(source)) {
     return t('Scanning game shader archives (~1–2 min on first pass)…')
   }
-  if (getLanguage() === 'en') return source
+  if (getLanguage() === 'en') {
+    // Preserve native English diagnostics unless an explicit display template changes.
+    const direct = t(source)
+    if (direct !== source) return direct
+    for (const [pattern, template] of formattedMessages) {
+      if (t(template) === template) continue
+      const match = pattern.exec(source)
+      if (match) return source.replace(pattern, () => t(template, ...match.slice(1)))
+    }
+    return source
+  }
   const conflict = /^The selected core differs from this installation\. Select (.+)\.$/.exec(source)
   if (conflict) return t('The selected core differs from this installation. Select {0}.', conflict[1])
   const script = /^Missing or linked launcher script: (.+)$/.exec(source)

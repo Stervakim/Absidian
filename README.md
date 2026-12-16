@@ -13,7 +13,7 @@
 ## First launch
 
 1. Download **absidian-win64.zip** from [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta). Extract the entire archive into a new writable folder. Keep your previous installation until you have verified your saves.
-2. Run **vodka-launcher.exe**. We kept both executable names for compatibility. Select your own game folder, check components under **System** and prepare shaders.
+2. Run **AbsidianLauncher.exe** from the new archive. Older 0.0.8 Beta downloads may still use the legacy launcher filename. Select your own game folder, check components under **System** and prepare shaders.
 3. Use **Saves** to import your progress. Back up your data before moving it. If you copy an existing configuration, check its paths in **Settings → Folders**.
 
 Click **Updates** at the bottom left to check [Stervakim/Absidian](https://github.com/Stervakim/Absidian/releases). Review the version before confirming. The updater verifies SHA-256 before replacing files. This beta accepts newer betas and stable releases and skips Alpha.
