@@ -1,0 +1,8 @@
+
+running 3 tests
+test layout_diagnostic::tests::cannot_promote_unobserved_or_out_of_order_stages ... ok
+test layout_diagnostic::tests::exact_phase_site_and_previous_proof ... ok
+test layout_diagnostic::tests::layout_does_not_invent_api_quality_or_submission ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

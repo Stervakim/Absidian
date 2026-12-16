@@ -1,0 +1,38 @@
+   Compiling abcent-owned-bcn-cav2-contract v0.1.0 (<cloud-isolated-work>/writer-variant)
+    Finished `release` profile [optimized] target(s) in 2.42s
+     Running unittests src/lib.rs (target/release/deps/abcent_owned_bcn_cav2_contract-e921426fa308a73e)
+
+running 30 tests
+test cache::tests::real::authored_bytes_recipe_and_typed_format_all_keyed_no_padding_dependency ... ok
+test cache::tests::real::disabled_and_bad_layout_never_touch_a_root ... ok
+test texture_layout::tests::a_stencil_plane_follows_the_depth_plane_at_its_own_alignment ... ok
+test texture_layout::tests::copies_refuse_buffers_and_pitches_too_small_for_the_mip ... ok
+test texture_layout::tests::descriptions_that_make_no_texture_are_refused ... ok
+test texture_layout::tests::detile_and_tile_handle_unaligned_slices_and_tight_pitches ... ok
+test cache::tests::real::valid_other_texture_in_same_bucket_is_occupied_not_corrupt ... ok
+test cache::tests::real::corrupt_payload_falls_back_once_and_is_not_repaired_by_path ... ok
+test cache::tests::real::writer_admits_publishes_and_reopens_real_data ... ok
+test cache::tests::real::bounded_writer_queue_refuses_without_waiting_while_disk_lock_held ... ok
+test texture_layout::tests::formats_give_their_element_and_whether_stencil_is_a_plane ... ok
+test texture_layout::tests::detile_helpers_are_bounded_across_callers ... ok
+test cache::tests::real::indexed_bcn_texture_write_then_reopen_real_hit ... ok
+test texture_layout::tests::positions_outside_a_mip_and_xor_modes_have_no_offset ... ok
+test texture_layout::tests::swizzle_tables_select_coalesced_strips_for_all_thin_patterns ... ok
+test texture_layout::tests::no_mip_count_means_the_full_chain_of_the_largest_side ... ok
+test texture_layout::tests::odd_bc_mips_accept_the_exact_tiled_prefix ... ok
+test texture_layout::tests::texture_detile_tile_throughput ... ignored, benchmark
+test texture_layout::tests::thick_3d_bc_blocks_match_gfx10_at_the_far_corner ... ok
+test texture_layout::tests::thick_3d_partial_slabs_reserve_whole_chains ... ok
+test texture_layout::tests::thick_3d_deep_tail_repeats_in_every_slab ... ok
+test texture_layout::tests::volume_depth_pitch_must_cover_the_last_active_row ... ok
+test texture_layout::tests::thick_3d_full_chain_matches_gfx10_slab_addresses ... ok
+test texture_layout::tests::detile_and_tile_match_offset_for_3d_thick_and_1d ... ok
+test texture_layout::tests::detile_and_tile_match_offset_for_non_minimal_pitch_and_odd_blocks ... ok
+test texture_layout::tests::thick_3d_slabs_repeat_the_whole_mip_chain ... ok
+test texture_layout::tests::detile_and_tile_match_offset_across_2d_swizzles_sizes_and_mips ... ok
+test texture_layout::tests::large_detiles_at_once_share_the_helpers ... ok
+test texture_layout::tests::detile_of_a_3d_mip_bands_rows_across_its_slices ... ok
+test texture_layout::tests::detile_of_a_large_mip_bands_its_tile_rows ... ok
+
+test result: ok. 29 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.20s
+

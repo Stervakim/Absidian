@@ -1,0 +1,67 @@
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling constant_time_eq v0.4.2
+   Compiling arrayvec v0.7.8
+   Compiling cfg-if v1.0.5
+   Compiling cpufeatures v0.3.1
+   Compiling cc v1.11.3
+   Compiling blake3 v1.8.7
+   Compiling abcent-owned-bcn-cav2-contract v0.1.0 (<cloud-isolated-work>/writer-variant)
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+  --> src/cache/tests.rs:94:9
+   |
+94 |         drop(writer); worker.join().unwrap(); drop(store);
+   |         ^^^^^------^
+   |              |
+   |              argument has type `()`
+   |
+   = note: `#[warn(dropping_copy_types)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+   |
+94 -         drop(writer); worker.join().unwrap(); drop(store);
+94 +         let _ = writer; worker.join().unwrap(); drop(store);
+   |
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+   --> src/cache/tests.rs:110:22
+    |
+110 |         drop(guard); drop(writer); worker.join().unwrap();
+    |                      ^^^^^------^
+    |                           |
+    |                           argument has type `()`
+    |
+help: use `let _ = ...` to ignore the expression or result
+    |
+110 -         drop(guard); drop(writer); worker.join().unwrap();
+110 +         drop(guard); let _ = writer; worker.join().unwrap();
+    |
+
+warning: `abcent-owned-bcn-cav2-contract` (lib test) generated 2 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.78s
+     Running unittests src/lib.rs (target/debug/deps/abcent_owned_bcn_cav2_contract-0448dff66a1701d5)
+
+running 2 tests
+test cache::tests::real::bounded_writer_queue_refuses_without_waiting_while_disk_lock_held ... FAILED
+test cache::tests::real::writer_admits_publishes_and_reopens_real_data ... FAILED
+
+failures:
+
+---- cache::tests::real::bounded_writer_queue_refuses_without_waiting_while_disk_lock_held stdout ----
+
+thread 'cache::tests::real::bounded_writer_queue_refuses_without_waiting_while_disk_lock_held' (308) panicked at src/cache/tests.rs:105:89:
+called `Result::unwrap()` on an `Err` value: Io
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- cache::tests::real::writer_admits_publishes_and_reopens_real_data stdout ----
+
+thread 'cache::tests::real::writer_admits_publishes_and_reopens_real_data' (309) panicked at src/cache/tests.rs:91:89:
+called `Result::unwrap()` on an `Err` value: Io
+
+
+failures:
+    cache::tests::real::bounded_writer_queue_refuses_without_waiting_while_disk_lock_held
+    cache::tests::real::writer_admits_publishes_and_reopens_real_data
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 27 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

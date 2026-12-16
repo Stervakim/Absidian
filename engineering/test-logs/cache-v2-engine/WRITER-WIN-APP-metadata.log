@@ -1,0 +1,4 @@
+   Compiling larp-gpu v0.1.0 (<cloud-isolated-work>/engine-cli-metadata/crates/larp-gpu)
+    Checking larp-hle v0.1.0 (<cloud-isolated-work>/engine-cli-metadata/crates/larp-hle)
+    Checking larp v0.7.3 (<cloud-isolated-work>/engine-cli-metadata/apps/larp)
+    Finished `dev` profile [unoptimized] target(s) in 24.19s

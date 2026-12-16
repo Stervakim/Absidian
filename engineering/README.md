@@ -15,6 +15,7 @@ Download everything: [source ZIP](../downloads/Absidian-NTC-Texture-Cache-Engine
 | [Texture Cache v2: engine prototype and harness](../experiments/texture-cache-v2) | Independent native-cache deltas and standalone Rust tests; depends on the listed historical base. / Патчи нативного кэша и автономные Rust-тесты; историческая база указана отдельно. |
 | [Texture Cache v2: Windows probes](../experiments/texture-cache-v2-windows) | Standalone reopen and entry-hardening probes; not game integration. / Самостоятельные пробы повторного открытия и защиты входа; не интеграция в игру. |
 | [Graphify: standalone Alpha launcher](../downloads/Absidian-Launcher-Graphify-385e1053.zip) | Graph of the exact corresponding launcher source archive, not the whole game engine. / Граф точного архива исходников лаунчера, не всего движка. |
+| [Test logs](test-logs) | Sanitized probe, NTC layout and cache test outputs. / Публичные логи проб, диагностики NTC и тестов кэша. |
 
 For the standalone Python modules, enter the corresponding directory and run `python3 -B -m unittest -v`.
 The engine patches have explicit base requirements in their directories; do not apply them directly to the Alpha release without checking the base.

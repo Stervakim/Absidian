@@ -1,0 +1,24 @@
+   Compiling abcent-cav2-scratch-ledger v0.1.0 (.)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.41s
+     Running unittests src/lib.rs (target/debug/deps/abcent_cav2_scratch_ledger-1a9e1c07849f1bb8)
+
+running 1 test
+test probe::tests::existing_stage_is_not_proof_that_rename_would_refuse_replacement ... FAILED
+
+failures:
+
+---- probe::tests::existing_stage_is_not_proof_that_rename_would_refuse_replacement stdout ----
+
+thread 'probe::tests::existing_stage_is_not_proof_that_rename_would_refuse_replacement' (129) panicked at src/probe/tests.rs:144:5:
+assertion `left == right` failed
+  left: Ok(CollisionBlocked)
+ right: Err(Collision)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    probe::tests::existing_stage_is_not_proof_that_rename_would_refuse_replacement
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

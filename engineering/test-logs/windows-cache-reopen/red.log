@@ -1,0 +1,78 @@
+   Compiling abcent-cav2-scratch-ledger v0.1.0 (.)
+warning: unused imports: `diagnostic_valid` and `self`
+ --> src/probe.rs:3:22
+  |
+3 | use crate::{ledger::{self,End,Intent,Scratch,RECORD},Digest,diagnostic_valid};
+  |                      ^^^^                                   ^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `abcent-cav2-scratch-ledger` (lib test) generated 1 warning (run `cargo fix --lib -p abcent-cav2-scratch-ledger --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.49s
+     Running unittests src/lib.rs (target/debug/deps/abcent_cav2_scratch_ledger-1a9e1c07849f1bb8)
+
+running 12 tests
+test lease::tests::only_native_region_conflict_is_busy ... ok
+test lease::tests::last_owner_only_then_reopen ... ok
+test ledger::tests::invalid_before_open ... ok
+test ledger::tests::off_or_unknown_neither_hashes_nor_opens ... ok
+test ledger::tests::order_and_faults_never_claim_durability ... ok
+test probe::tests::missing_or_torn_names_never_become_a_successful_reopen ... FAILED
+test probe::tests::full_mutation_record_and_segment_truncation_tail_alias_and_id_swap ... FAILED
+test probe::tests::handoff_and_restart_and_collision_do_not_claim_durability ... FAILED
+test probe::tests::off_unknown_and_bad_hash_do_not_open ... FAILED
+test probe::tests::wrong_lock_result_io_reopen_or_changed_content_never_pass ... FAILED
+test tests::inspection_does_not_authorize_route ... ok
+test probe::tests::operator_must_opt_in_once_under_only_a_reserved_fresh_parent ... FAILED
+
+failures:
+
+---- probe::tests::missing_or_torn_names_never_become_a_successful_reopen stdout ----
+
+thread 'probe::tests::missing_or_torn_names_never_become_a_successful_reopen' (129) panicked at src/probe/tests.rs:103:89:
+called `Result::unwrap()` on an `Err` value: Verify
+
+---- probe::tests::full_mutation_record_and_segment_truncation_tail_alias_and_id_swap stdout ----
+
+thread 'probe::tests::full_mutation_record_and_segment_truncation_tail_alias_and_id_swap' (127) panicked at src/probe/tests.rs:103:89:
+called `Result::unwrap()` on an `Err` value: Verify
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- probe::tests::handoff_and_restart_and_collision_do_not_claim_durability stdout ----
+
+thread 'probe::tests::handoff_and_restart_and_collision_do_not_claim_durability' (128) panicked at src/probe/tests.rs:86:9:
+assertion `left == right` failed
+  left: Err(Verify)
+ right: Ok(ReopenedDurabilityUnknown)
+
+---- probe::tests::off_unknown_and_bad_hash_do_not_open stdout ----
+
+thread 'probe::tests::off_unknown_and_bad_hash_do_not_open' (130) panicked at src/probe/tests.rs:77:9:
+assertion `left == right` failed
+  left: Err(Verify)
+ right: Err(Off)
+
+---- probe::tests::wrong_lock_result_io_reopen_or_changed_content_never_pass stdout ----
+
+thread 'probe::tests::wrong_lock_result_io_reopen_or_changed_content_never_pass' (132) panicked at src/probe/tests.rs:97:9:
+assertion `left == right` failed
+  left: Err(Verify)
+ right: Err(Io)
+
+---- probe::tests::operator_must_opt_in_once_under_only_a_reserved_fresh_parent stdout ----
+
+thread 'probe::tests::operator_must_opt_in_once_under_only_a_reserved_fresh_parent' (131) panicked at src/probe/tests.rs:14:49:
+assertion failed: opt_in(&["--scratch-cav2-once"])
+
+
+failures:
+    probe::tests::full_mutation_record_and_segment_truncation_tail_alias_and_id_swap
+    probe::tests::handoff_and_restart_and_collision_do_not_claim_durability
+    probe::tests::missing_or_torn_names_never_become_a_successful_reopen
+    probe::tests::off_unknown_and_bad_hash_do_not_open
+    probe::tests::operator_must_opt_in_once_under_only_a_reserved_fresh_parent
+    probe::tests::wrong_lock_result_io_reopen_or_changed_content_never_pass
+
+test result: FAILED. 6 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

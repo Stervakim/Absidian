@@ -1,0 +1,22 @@
+   Compiling abcent-owned-bcn-cav2-contract v0.1.0 (<cloud-isolated-work>/writer-variant)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.49s
+     Running unittests src/lib.rs (target/debug/deps/abcent_owned_bcn_cav2_contract-0448dff66a1701d5)
+
+running 1 test
+test cache::tests::real::valid_other_texture_in_same_bucket_is_occupied_not_corrupt ... FAILED
+
+failures:
+
+---- cache::tests::real::valid_other_texture_in_same_bucket_is_occupied_not_corrupt stdout ----
+
+thread 'cache::tests::real::valid_other_texture_in_same_bucket_is_occupied_not_corrupt' (180) panicked at src/cache/tests.rs:124:9:
+assertion failed: matches!(c.lookup(&other),Err(Stop::Occupied))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    cache::tests::real::valid_other_texture_in_same_bucket_is_occupied_not_corrupt
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--lib`

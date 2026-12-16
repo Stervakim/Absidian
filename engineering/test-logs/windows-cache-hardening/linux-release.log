@@ -1,0 +1,24 @@
+   Compiling abcent-cav2-scratch-ledger v0.1.0 (.)
+    Finished `release` profile [optimized] target(s) in 1.14s
+     Running unittests src/lib.rs (target/release/deps/abcent_cav2_scratch_ledger-ac9e8611fc179286)
+
+running 16 tests
+test lease::tests::last_owner_only_then_reopen ... ok
+test lease::tests::only_native_region_conflict_is_busy ... ok
+test ledger::tests::invalid_before_open ... ok
+test ledger::tests::off_or_unknown_neither_hashes_nor_opens ... ok
+test ledger::tests::order_and_faults_never_claim_durability ... ok
+test probe::tests::operator_must_opt_in_once_under_only_a_reserved_fresh_parent ... ok
+test probe::tests::recognized_raw_invocation_orders_policy_and_panic_then_passes_only_exact_path ... ok
+test probe::tests::off_unknown_and_bad_hash_do_not_open ... ok
+test tests::inspection_does_not_authorize_route ... ok
+test probe::tests::malformed_or_adversarial_raw_invocation_neither_configures_nor_runs ... ok
+test probe::tests::wrong_lock_result_io_reopen_or_changed_content_never_pass ... ok
+test probe::tests::existing_stage_is_not_proof_that_rename_would_refuse_replacement ... ok
+test probe::tests::missing_or_torn_names_never_become_a_successful_reopen ... ok
+test probe::tests::handoff_and_restart_and_collision_do_not_claim_durability ... ok
+test probe::tests::full_mutation_record_and_segment_truncation_tail_alias_and_id_swap ... ok
+test probe::tests::disk::actual_lease_flush_no_clobber_close_and_reopen ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

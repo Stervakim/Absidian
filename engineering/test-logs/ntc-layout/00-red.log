@@ -1,0 +1,8 @@
+error: couldn't read `<scratch>/layout-work/crates/larp-gpu/src/stable_ntc/layout_diagnostic.rs`: No such file or directory (os error 2)
+ --> <scratch>/layout-harness.rs:1:75
+  |
+1 | #[path="layout-work/crates/larp-gpu/src/stable_ntc/layout_diagnostic.rs"] mod layout_diagnostic;
+  |                                                                           ^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 1 previous error
+
