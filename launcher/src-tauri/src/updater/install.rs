@@ -8,7 +8,7 @@ pub(super) struct Package {
     vodka: bool,
 }
 
-pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
+pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<Package> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut launcher_bytes: Option<Vec<u8>> = None;
@@ -87,14 +87,14 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     };
     entries.sort_by_key(|(rel, _)| rel != Path::new(core));
 
-    if let Some(tag) = rollback {
+    if let Some(tag) = expected_tag {
         ensure!(
             installed_vodka_exe && !paths.contains("larp.exe"),
             "This release predates paired VODKA builds"
         );
         let launcher = launcher_bytes
             .as_deref()
-            .context("Rollback requires a launcher")?;
+            .context("The release must include a launcher")?;
         history::verify_pair(tag, &entries[0].1, launcher)?;
     }
     Ok(Package {

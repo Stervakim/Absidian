@@ -335,3 +335,23 @@ test('Later survives reload only for that release and manual checks always give 
   await offline
   assert.equal(result.textContent, 'offline')
 })
+
+test('Absidian checks on request and pins installation to the reviewed beta', async () => {
+  const s = fixture()
+  s.boot.platform = { updateMode: 'on-demand' }
+  await s.checkForUpdates(false)
+  await s.installUpdate('v0.0.8-alpha')
+  assert.equal(s.requests.length, 0)
+  const pending = s.checkForUpdates(true)
+  assert.equal(s.requests[0].command, 'check_update')
+  s.requests[0].resolve({ latestVersion: '0.0.9-beta', updateAvailable: true, notes: 'Release notes' })
+  await pending
+  assert.ok(s.dialog.open)
+  await s.installUpdate('v1.0.0')
+  assert.equal(s.requests.length, 1)
+  s.dialog.next.onclick({ detail: 1 })
+  await tick()
+  assert.equal(s.requests[1].command, 'install_update')
+  assert.equal(s.requests[1].args.version, 'v0.0.9-beta')
+  s.requests[1].resolve({})
+})

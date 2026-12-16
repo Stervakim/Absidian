@@ -309,7 +309,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
 test('the Play page keeps preparation results and cancellation available while the data folder needs setup', () => {
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
   const state = {
-    tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
+    tx: esc, getLanguage, icons: { folder: '' }, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     config: { launch: { ntcMode: 'off' } }, boot: { defaultLaunch: { ntcHud: true } },
     renderNtcCoverage: () => 'COVERAGE',
     showFirstRun: () => !state.ready || state.firstRunPending,
@@ -326,9 +326,12 @@ test('the Play page keeps preparation results and cancellation available while t
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
     assert.equal(html.includes('COVERAGE'), false)
+    assert.equal(html.includes('reveal-ntc-reference'), false)
     for (const mode of ['on', 'collect']) {
       state.config.launch.ntcMode = mode
       assert.equal(state.renderPlay().includes('COVERAGE'), state.ready)
+      assert.equal(state.renderPlay().includes('reveal-ntc-reference'), state.ready)
+      assert.equal(state.renderPlay().includes('reference-v1.ntci'), state.ready)
     }
     state.config.launch.ntcMode = 'off'
     const footer = state.actionbar()
@@ -1098,7 +1101,7 @@ test('Play: the first shader scan line is not shown as raw tool output', async (
 test('Updater: a failed download is not shown as a download in progress', async () => {
   // main.rs formats the context chain as "outer: cause" in its IPC reply.
   const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
-  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading vodka-win64.zip'))
+  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading absidian-win64.zip'))
   const cause = 'error sending request for url (https://example.invalid/file)'
   for (const code of languages) {
     await setLanguage(code, null)
@@ -1160,4 +1163,23 @@ test('updater lines without a version are translated whole, never as a file name
     }
   }
   await setLanguage('en', null)
+})
+
+test('Absidian branding survives a language change without rewriting paths or the original catalogs', async () => {
+  const root = document.documentElement
+  const previous = root.dataset
+  try {
+    root.dataset = { brand: 'absidian' }
+    await setLanguage('ru', null)
+    assert.equal(t('Set up VODKA'), 'Настроить Absidian')
+    assert.equal(t('{0}', 'D:\\VODKA'), 'D:\\VODKA')
+    await setLanguage('en', null)
+    assert.equal(t('Set up VODKA'), 'Set up Absidian')
+    delete root.dataset.brand
+    await setLanguage('ru', null)
+    assert.equal(t('Set up VODKA'), 'Настроить VODKA')
+  } finally {
+    root.dataset = previous
+    await setLanguage('en', null)
+  }
 })

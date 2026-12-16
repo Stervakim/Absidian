@@ -1,10 +1,10 @@
-# Absidian 0.7.6 Local
+# Absidian 0.0.8 Beta · ядро 0.7.6 NTC
 
 Локальная сборка для Windows x64 на основе [Vodka v0.7.6](https://github.com/skuza-oss/vodka/tree/0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc). Патч GPU и оформление перенесены из [Absidian 0.0.8 Alpha](https://github.com/Stervakim/Absidian/tree/ee41dabfbdf8b092c85dccae371da77953f53047). Сохранена интеграция [DualSense PS5 Parity](https://github.com/Chris346logo/dualsense-ps5-parity) из локальной Vodka. Исходный код распространяется по условиям GPL, см. LICENSE и уведомления авторов в файлах. У внешних библиотек свои лицензии.
 
 ## Запуск
 
-Откройте `vodka-launcher.exe` из каталога этой сборки. В заголовке окна должна быть версия 0.7.6 Local. Имена обоих EXE сохранены для совместимости. Перед игрой закройте другую запущенную копию игры. Встроенное обновление из канала Vodka отключено, чтобы оно не заменило локальные файлы.
+Откройте `vodka-launcher.exe` из каталога этой сборки. В боковой панели указана версия лаунчера 0.0.8-beta. Имена обоих EXE сохранены для совместимости. Перед игрой закройте другую запущенную копию игры. Кнопка «Обновления» проверяет только Stervakim/Absidian. Перед установкой лаунчер сверяет архив absidian-win64.zip с SHA256SUMS.txt и проверяет соответствие ядра и лаунчера.
 
 Файл `vodka-portable.txt` указывает лаунчеру хранить настройки рядом с EXE. В поставленной копии пути к `data`, `cache` и `shader-replace` заданы в `launcher-config.json`. После перемещения каталога проверьте абсолютные пути в настройках. Лаунчер открывает исходные файлы установленной игры. Сейвы в папке `data` независимы с момента копирования. Для переноса более свежего прогресса используйте импорт сохранений, предварительно сделав резервную копию.
 
@@ -37,8 +37,8 @@
 Проверенная среда использует Rust 1.98.1, MSVC x64, Windows SDK с DXC, Node.js 24 и pnpm 11.25. Понадобится консоль разработчика PowerShell с доступными cargo, dxc и pnpm. Для повторной сборки с уже скачанными зависимостями можно заменить `--locked` на `--frozen` в командах Cargo.
 
 ```powershell
-$env:VODKA_BUILD_ID = 'absidian-076-local-ntc-r8'
 $env:VODKA_SOURCE_COMMIT = (git rev-parse HEAD)
+$env:VODKA_BUILD_ID = $env:VODKA_SOURCE_COMMIT.Substring(0,12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
 $env:DXC = (Get-Command dxc.exe).Source
 $env:CARGO_ENCODED_RUSTFLAGS = $null
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
@@ -65,3 +65,28 @@ cargo test --locked -p larp-gpu --lib --features v8-texture-route-seam,abcent-pr
 ```
 
 В отдельном каталоге с ресурсами версии 0.7.6 разместите собранные `vodka.exe` и `larp-launcher.exe`. Последний должен называться `vodka-launcher.exe`. Создайте рядом пустой файл `vodka-portable.txt`. Сохранения, настройки, сторонние библиотеки и кеш в Git не входят.
+
+## Состав архива 0.0.8 Beta
+
+Публичная бета собрана кросс-компиляцией с Linux для `x86_64-pc-windows-gnu`. Для воспроизведения используйте Rust 1.98.1, MinGW-w64 GCC 14.2, DXC 1.10.2611, Node.js 24 и pnpm 11.25. Лаунчер и ядро должны иметь один идентификатор сборки. Скрипт PowerShell выше описывает вариант MSVC для Windows.
+
+```bash
+export VODKA_SOURCE_COMMIT=$(git rev-parse HEAD)
+export VODKA_BUILD_ID="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+target=x86_64-pc-windows-gnu
+features=ntc-onload,v8-texture-cache-v2-bcn
+mkdir -p target/static
+cp "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)" target/static/
+printf 'EXPORTS\nD3D12SDKPath DATA\nD3D12SDKVersion DATA\n' > target/agility.def
+RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=$PWD/target/agility.def -C link-arg=-static" \
+  cargo rustc --release --locked --target "$target" -p larp --features "$features" --bin vodka -- -L "native=$PWD/target/static"
+RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-static" \
+  cargo rustc --release --locked --target "$target" -p larp-gpu --features "$features" --example ntc_archive -- -L "native=$PWD/target/static"
+(cd launcher && pnpm install --frozen-lockfile && pnpm run build && pnpm test)
+(cd launcher/src-tauri && CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --locked --release --target "$target")
+```
+
+В архив входят оба EXE, WebView2Loader.dll x64 из webview2-com-sys 0.39.1, ntc_archive.exe, файлы shader-replace, маркер vodka-portable.txt, документация и лицензии. В каталоге ntc находятся скрипты из tools/ntc. Для ntc/runtime использован [встраиваемый Python 3.12.10 x64](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip) с Windows-версиями библиотек из requirements.txt. В python312._pth перечислены python312.zip, точка и две точки на отдельных строках. Комплект NVIDIA RTXNTC устанавливается отдельно. Сбор образцов и отображение счётчика обходятся без него.

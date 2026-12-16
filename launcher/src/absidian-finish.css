@@ -81,7 +81,8 @@
   font-weight: 700;
   font-style: normal;
   font-stretch: normal;
-  letter-spacing: -.02em;
+  text-transform: none;
+  letter-spacing: -.025em;
   line-height: 1.32;
 }
 :root[data-brand="absidian"] .wordmark-v8 .wordmark-by {
@@ -112,31 +113,38 @@
 }
 :root[data-brand="absidian"] .settings-sections b:empty { display: none; }
 
-@media (max-width: 820px) {
-  /* The original 68px icon rail split both language names and clipped Absidian. */
-  :root[data-brand="absidian"] { --rail-width: 124px; }
+/* Keep all six labels in view at the minimum window width. */
+@media (max-width: 980px) {
   :root[data-brand="absidian"] .wordmark-v8 {
-    grid-template-columns: 1fr;
-    justify-items: center;
-    padding: 0 0 8px;
+    grid-template-columns: 30px minmax(0, 1fr);
+    gap: 2px 7px;
+    padding-inline: 1px;
   }
-  :root[data-brand="absidian"] .wordmark-v8 .wordmark-name { font-size: 17px; }
+  :root[data-brand="absidian"] .wordmark-v8::before { width: 30px; height: 30px; }
+  :root[data-brand="absidian"] .wordmark-v8 .wordmark-name { font-size: 19px; }
+}
+@media (max-width: 820px) {
+  :root[data-brand="absidian"] { --rail-width: 176px; }
+  :root[data-brand="absidian"] .wordmark-by { display: block; }
+  :root[data-brand="absidian"] .nav-item { justify-content: flex-start; padding-inline: 9px; gap: 8px; }
+  :root[data-brand="absidian"] .nav-label { position: static; width: auto; height: auto; clip-path: none; }
 }
 
 /* The glass highlight belongs to the navigation rim, not the reading plane. */
 @media (forced-colors: none) {
   :root[data-brand="absidian"][data-theme="ember"] {
-    --line: color-mix(in srgb, var(--border) 32%, transparent);
+    --line: color-mix(in srgb, var(--fg) 10%, transparent);
+    --control-edge: color-mix(in srgb, var(--border) 40%, transparent);
   }
   :root[data-brand="absidian"][data-theme="ember"] :is(.input, .select-native) {
-    border-color: var(--border);
+    border-color: var(--control-edge);
   }
   :root[data-brand="absidian"][data-theme="ember"] :is(.input, .select-native):enabled:hover {
     border-color: var(--border-strong);
   }
   :root[data-brand="absidian"][data-theme="ember"] :is(.segmented, .switch input:not(:checked) + .switch-track,
       .btn:not(.primary, .ghost, [aria-pressed="true"]), .theme-chip:not([aria-pressed="true"])) {
-    box-shadow: inset 0 0 0 1px var(--border);
+    box-shadow: inset 0 0 0 1px var(--control-edge);
   }
   :root[data-brand="absidian"][data-theme="ember"] :is(.btn.primary, .seg-btn[aria-checked="true"]):disabled {
     background: var(--surface);
@@ -193,4 +201,134 @@
   opacity: 1;
   border-color: var(--border-strong);
   background: var(--surface);
+}
+
+/* Faceted header and controls for the default Absidian palette. */
+@media (forced-colors: none) {
+  :root[data-brand="absidian"][data-theme="ember"] {
+    --r: 10px;
+    --r-in: 7px;
+    --page: var(--bg-elevated);
+    --well: color-mix(in srgb, var(--bg) 82%, var(--surface));
+    --gutter: clamp(18px, 2.7vw, 36px);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .workspace {
+    border-start-start-radius: 18px;
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .canvas-inner {
+    padding-inline: var(--gutter);
+    max-width: 1160px;
+    margin-inline: auto;
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .page-title {
+    letter-spacing: -.028em;
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .shell:not(:has(#tab-Play[aria-selected="true"])) .page-title::before {
+    content: "";
+    display: inline-block;
+    vertical-align: .08em;
+    width: .18em;
+    height: .63em;
+    margin-inline-end: .38em;
+    background: linear-gradient(var(--accent), transparent 130%);
+    transform: skew(-16deg);
+  }
+
+  /* Keep the artwork behind the title only, clear of the readiness actions. */
+  :root[data-brand="absidian"][data-theme="ember"] .shell:has(#tab-Play[aria-selected="true"]) {
+    & .canvas-inner { padding-block-start: 0; }
+    & .page-head {
+      position: relative;
+      isolation: isolate;
+      padding-top: clamp(22px, 5vh, 60px);
+      margin-bottom: 12px;
+    }
+    & .page-head::before {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      inset: 0 calc(-1 * var(--gutter));
+      height: min(100%, clamp(106px, 20vh, 212px));
+      border-start-start-radius: 18px;
+      background:
+        linear-gradient(to top, var(--page), transparent 48%),
+        linear-gradient(90deg, var(--page) 10%, color-mix(in srgb, var(--page) 88%, transparent) 39%, transparent 76%),
+        url(./obsidian.webp) center 44% / cover;
+      pointer-events: none;
+    }
+    & .page-title { font-size: clamp(30px, 3.6vw, 46px); line-height: 1.15; }
+    & .page-meta { max-width: 56%; overflow-wrap: anywhere; }
+    & .facts-bar { margin-top: clamp(14px, 3vh, 40px); gap: 4px 14px; }
+    & .fact-item { font-size: 12px; font-weight: 500; gap: 7px; }
+    & .fact-item.clickable:hover { color: var(--accent); }
+    & .play-stack { gap: 12px; }
+    & .ntc-coverage {
+      padding: 12px 17px;
+      gap: 6px;
+      background: linear-gradient(115deg, var(--absidian-glass-tint), transparent 65%), var(--raise);
+      box-shadow: inset 0 0 0 1px var(--line);
+      border-radius: 14px;
+    }
+    & .ntc-summary > b { font-size: 15px; }
+    & .ntc-track > div {
+      background: linear-gradient(100deg, #9070d3, var(--accent-hi));
+      border-radius: inherit;
+    }
+    & .quick-card .section-head { padding-bottom: 4px; }
+    & .quick-card .section-title {
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: -.01em;
+      text-transform: none;
+      color: var(--fg);
+    }
+    & .quick-card .link-btn { color: var(--accent); }
+    & .quick-item { min-height: 46px; padding-block: 4px; }
+    & .quick-item:last-child { border-bottom: none; }
+    & .quick-hint { line-height: 1.35; }
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .seg-btn[aria-checked="true"]:enabled {
+    background: color-mix(in srgb, var(--accent) 21%, var(--well));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 46%, transparent);
+    color: var(--fg);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .settings-sections button[aria-selected="true"] {
+    color: var(--accent);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .actionbar { padding-inline-end: var(--gutter); }
+  :root[data-brand="absidian"][data-theme="ember"] .launch-group:has(.btn-launch.primary:enabled:not(.is-running)) {
+    border-radius: var(--r);
+    box-shadow: 0 4px 24px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  :root[data-brand="absidian"][data-theme="ember"] .btn.primary.btn-launch:enabled:not(.is-running) {
+    background: linear-gradient(110deg, var(--accent-hi), var(--accent));
+  }
+}
+
+/* The reference action stays mounted while live coverage numbers refresh. */
+.ntc-coverage { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+#ntc-coverage { display: contents; }
+#ntc-coverage > :not(:first-child), #ntc-reference-status { grid-column: 1 / -1; }
+#ntc-reference-status:empty { display: none; }
+.ntc-reference {
+  grid-area: 1 / 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-block: -3px;
+  margin-inline-start: 10px;
+  padding: 5px 8px;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--r-in);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ntc-reference svg { width: 15px; height: 15px; }
+.ntc-reference:hover:enabled { background: var(--raise-hi); border-color: var(--accent); }
+@media (max-width: 780px) {
+  .ntc-reference { grid-area: auto / 1 / auto / -1; margin: 0; justify-self: start; }
 }

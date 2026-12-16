@@ -21,6 +21,27 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
 type Locale = Exclude<Language, 'auto'>
 type Messages = Readonly<Record<string, string>>
 
+// Only launcher copy is branded. Keep technical names, paths, logs and user data intact.
+const absidianLabels = [
+  'Set up VODKA',
+  'VODKA finds most things on its own.',
+  'VODKA backs up your saves before every import or update.',
+  'VODKA version',
+  'VODKA update',
+  'VODKA {0} is available',
+  'VODKA will verify the download against the SHA-256 checksum from {0}.',
+  'Stop VODKA before installing an update.',
+  'Downloading VODKA v{0}…',
+  'Installing VODKA v{0}…',
+  'Updated to v{0} — restarting VODKA…',
+  'VODKA core',
+  'VODKA core found',
+  'Path to the VODKA core',
+  'Choose the VODKA core from your installation.',
+  'Check the VODKA core in Settings → Folders first.',
+  'Check the game folder and VODKA core in Settings → Folders.',
+] as const
+
 // Load only the language the player needs.
 const catalogs: Record<Locale, () => Promise<Messages>> = {
   en: async () => ({}),
@@ -65,7 +86,13 @@ export async function setLanguage(value: string, system: string | null): Promise
   const next = preference === 'auto' ? systemLocale(system ? [system] : navigator.languages) : preference
   const table = await catalogs[next]()
   if (serial !== request) return null
-  messages = table
+  if (document.documentElement.dataset?.brand === 'absidian') {
+    const branded = { ...table }
+    for (const key of absidianLabels) branded[key] = (table[key] ?? key).replaceAll('VODKA', 'Absidian')
+    messages = branded
+  } else {
+    messages = table
+  }
   language = next
   document.documentElement.lang = next
   document.documentElement.dir = next === 'ar' ? 'rtl' : 'ltr'

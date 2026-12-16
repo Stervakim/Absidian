@@ -345,7 +345,13 @@ function renderPlay(): string {
         </dl>
       </div>
 
-      ${coverage ? `<section id="ntc-coverage" class="ntc-coverage">${renderNtcCoverage(null)}</section>` : ''}
+      ${coverage ? `<section class="ntc-coverage">
+        <div id="ntc-coverage">${renderNtcCoverage(null)}</div>
+        <button type="button" class="ntc-reference" data-action="reveal-ntc-reference">
+          ${icons.folder}${getLanguage() === 'ru' ? 'Показать' : 'Show'} reference-v1.ntci
+        </button>
+        <span class="ntc-note" id="ntc-reference-status" role="status"></span>
+      </section>` : ''}
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Graphics')}</h2>

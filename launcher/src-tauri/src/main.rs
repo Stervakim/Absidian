@@ -502,7 +502,10 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://github.com/skuza-oss/vodka/releases"),
+    ("releases", "https://github.com/Stervakim/Absidian/releases"),
+    ("absidian-readme", "https://github.com/Stervakim/Absidian/blob/main/README.md"),
+    ("absidian-readme-ru", "https://github.com/Stervakim/Absidian/blob/main/README.ru.md"),
+    ("absidian-license", "https://github.com/Stervakim/Absidian/blob/main/LICENSE"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
@@ -704,6 +707,7 @@ fn main() {
             platform::import_launcher_settings,
             hardware_info,
             ntc_coverage::ntc_coverage,
+            ntc_coverage::reveal_ntc_reference,
             check_path,
             first_run::inspect_game_dir,
             save_config,

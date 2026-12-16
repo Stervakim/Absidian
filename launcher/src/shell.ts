@@ -605,6 +605,23 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await invoke<void>('open_cache', { path: state.config.paths.cacheDir })
       break
     }
+    case 'reveal-ntc-reference': {
+      const status = el('ntc-reference-status')
+      const larpExe = state.config.paths.larpExe
+      if (!status || !triggerBtn || triggerBtn.disabled) break
+      triggerBtn.disabled = true
+      try {
+        const found = await invoke<boolean>('reveal_ntc_reference', { larpExe })
+        if (larpExe === state.config.paths.larpExe) {
+          status.textContent = found ? '' : getLanguage() === 'ru'
+            ? 'Индекс ntc/reference-v1.ntci пока не найден рядом с ядром. Он создаётся на эталонном ПК после проверки текстур и экспорта.'
+            : 'No ntc/reference-v1.ntci next to the engine yet. The reference PC creates this index after texture validation and export.'
+        }
+      } finally {
+        triggerBtn.disabled = false
+      }
+      break
+    }
     case 'open-logs':
       await invoke<void>('open_logs')
       break
@@ -669,7 +686,7 @@ async function syncWindowMaxState(): Promise<void> {
 function absidianLanguageSwitch(): string {
   return `<div data-absidian-language-switch role="group" aria-label="${tx('Launcher Language')}">
     ${([['en', 'English'], ['ru', 'Русский']] as const).map(([code, label]) =>
-      `<button type="button" data-absidian-language="${code}" lang="${code}" aria-pressed="${getLanguage() === code}">${label}</button>`).join('')}
+      `<button type="button" data-absidian-language="${code}" lang="${code}" title="${label}" aria-label="${label}" aria-pressed="${getLanguage() === code}">${code.toUpperCase()}</button>`).join('')}
   </div>`
 }
 
@@ -677,7 +694,7 @@ function mountShell(): void {
   const title = esc(state.boot?.displayName ?? 'VODKA')
   const absidian = isAbsidianBrand()
   const branded = absidian ? ' wordmark-v8' : ''
-  const name = absidian ? (getLanguage() === 'ru' ? 'Абсидиан' : 'Absidian') : title
+  const name = absidian ? 'Absidian' : title
   state.tab = normalizeTab(state.tab)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -693,9 +710,8 @@ function mountShell(): void {
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
           <div class="wordmark${branded}" data-tauri-drag-region aria-label="${title}">
             <span class="wordmark-name" data-tauri-drag-region>${name}</span>
-            <span class="wordmark-by" data-tauri-drag-region>${absidian ? title.replace(/^Absidian /, '') : tx('by skuza')}</span>
+            <span class="wordmark-by" data-tauri-drag-region>${absidian ? esc(state.boot.appVersion) : tx('by skuza')}</span>
           </div>
-          ${absidian ? absidianLanguageSwitch() : ''}
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${Object.entries(pages).map(
               ([id, item]) => `
@@ -711,7 +727,12 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <div class="rail-links">
+            ${absidian ? `
+              <div class="absidian-docs">
+                <button type="button" data-action="open-link" data-link="${getLanguage() === 'ru' ? 'absidian-readme-ru' : 'absidian-readme'}">README</button>
+                <button type="button" data-action="open-link" data-link="absidian-license" title="GNU GPL v3">${getLanguage() === 'ru' ? 'Лицензия' : 'License'}</button>
+              </div>
+              ${absidianLanguageSwitch()}` : `<div class="rail-links">
               <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
                 <span class="rail-link-icon">${icons.fluxer}</span>
                 <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
@@ -720,7 +741,7 @@ function mountShell(): void {
                 <span class="rail-link-icon">${icons.kofi}</span>
                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
               </button>
-            </div>
+            </div>`}
             ${updateMenu()}
           </div>
         </aside>

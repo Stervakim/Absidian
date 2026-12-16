@@ -18,7 +18,8 @@ function dismissUpdate(): void {
   state.dismissedVersion = version
   try { localStorage.setItem(laterKey, version) } catch { /* session only */ }
   drawUpdateUi()
-  el('rail-update-btn')?.focus({ preventScroll: true })
+  const button = el('rail-update-btn') ?? el('absidian-update')
+  button?.focus({ preventScroll: true })
 }
 
 function updateBusy(): boolean {
@@ -33,6 +34,11 @@ function releaseSummary(info: UpdateInfo): string {
 
 function updateMenu(): string {
   if (state.boot.platform?.updateMode === 'disabled') return ''
+  if (state.boot.platform?.updateMode === 'on-demand') {
+    return `<button type="button" id="absidian-update" data-action="check-update" title="GitHub · Stervakim/Absidian">
+      ${icons.refresh}<span>${tx('Updates')}</span>
+    </button>`
+  }
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
       aria-label="${tx('VODKA version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
@@ -54,6 +60,16 @@ function drawUpdateUi(): void {
   const info = state.updateInfo
   const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
   const version = state.boot.appVersion
+  const button = el<HTMLButtonElement>('absidian-update')
+  if (button) {
+    button.disabled = state.updateChecking || updateBusy()
+    button.classList.toggle('has-update', !!available)
+    button.dataset.action = available ? 'review-update' : 'check-update'
+    const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
+      : available ? t('Update v{0}', available.latestVersion) : t('Updates')
+    button.innerHTML = (available ? icons.download : icons.refresh) + '<span>' + esc(label) + '</span>'
+    button.title = (available ? label : t('Check for updates')) + ' · GitHub · Stervakim/Absidian'
+  }
   const rail = el<HTMLButtonElement>('rail-update-btn')
   if (rail) {
     rail.disabled = state.updateInstalling
@@ -128,7 +144,10 @@ function drawInstallProgress(banner: HTMLElement): void {
 
 function showCheckResult(text: string, error = false, pending = false): void {
   const result = el('update-result')
-  if (!result) return
+  if (!result) {
+    if (!pending && state.boot.platform?.updateMode === 'on-demand') setNotice(text, error)
+    return
+  }
   result.hidden = false
   result.classList.toggle('error', error)
   result.textContent = text
@@ -136,8 +155,10 @@ function showCheckResult(text: string, error = false, pending = false): void {
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
-  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+  const mode = state.boot?.platform?.updateMode ?? 'automatic'
+  if (mode !== 'automatic' && !(manual && mode === 'on-demand')) return
   if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
+  if (mode === 'on-demand' && state.notice?.text === t("You're up to date")) setNotice()
   state.updateChecking = true
   if (manual) showCheckResult(t('Checking…'), false, true)
   drawUpdateUi()
@@ -147,15 +168,17 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     if (!state.dismissedVersion) {
       try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
     }
-    if (manual) showCheckResult(info.updateAvailable
+    if (manual && !(mode === 'on-demand' && info.updateAvailable)) showCheckResult(info.updateAvailable
       ? t('VODKA {0} is available', info.latestVersion)
       : t("You're up to date"))
   } catch (error) {
     if (manual) showCheckResult(backendText(String(error)), true)
+    return
   } finally {
     state.updateChecking = false
     drawUpdateUi()
   }
+  if (mode === 'on-demand' && state.updateInfo?.updateAvailable) showUpdate()
 }
 
 function guardRepeat(event: KeyboardEvent): void {
@@ -163,7 +186,8 @@ function guardRepeat(event: KeyboardEvent): void {
 }
 
 function showUpdate(): void {
-  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+  const mode = state.boot?.platform?.updateMode ?? 'automatic'
+  if (mode !== 'automatic' && mode !== 'on-demand') return
   const info = state.updateInfo
   if (!info?.updateAvailable || state.updateChecking || updateBusy() || document.querySelector('dialog.version-picker')) return
   const dialog = document.createElement('dialog')
@@ -187,7 +211,7 @@ function showUpdate(): void {
   next.onclick = event => {
     if (!dialog.open || event.detail > 1 || info.latestVersion !== state.updateInfo?.latestVersion) return
     dialog.close()
-    void installUpdate()
+    void installUpdate(mode === 'on-demand' ? 'v' + info.latestVersion : undefined)
   }
   document.querySelector('#app')!.append(dialog)
   dialog.showModal()
@@ -281,7 +305,8 @@ async function showPreviousVersions(): Promise<void> {
 }
 
 async function installUpdate(version?: string): Promise<void> {
-  if ((state.boot?.platform?.updateMode ?? 'automatic') !== 'automatic') return
+  const mode = state.boot?.platform?.updateMode ?? 'automatic'
+  if (mode !== 'automatic' && !(mode === 'on-demand' && state.updateInfo?.updateAvailable && version === 'v' + state.updateInfo.latestVersion)) return
   if (state.updateInstalling) return
   if (state.modsBusy || state.setupBusy) {
     setNotice(t('Wait for the current task to finish before updating.'), true)

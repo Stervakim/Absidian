@@ -22,12 +22,10 @@ use tauri::{State, async_runtime};
 
 /// The Linux shell owns the guest lifecycle, paths and preparation output.
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
-pub(crate) const UPDATES: bool = false;
+pub(crate) const UPDATES: bool = cfg!(windows);
 pub(crate) fn authorize_update() -> Reply<()> {
     if UPDATES {
         Ok(())
-    } else if cfg!(windows) {
-        Err("This local build is updated manually.".into())
     } else {
         Err("Use the manual Linux release archive".into())
     }
@@ -63,8 +61,8 @@ pub(crate) struct Capabilities {
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
-        update_mode: "disabled",
-        archive: "vodka-win64.zip",
+        update_mode: "on-demand",
+        archive: crate::updater::ASSET_NAME,
         profile: true,
         agility: true,
         shortcut: true,
@@ -140,11 +138,12 @@ pub(crate) fn import_launcher_settings(state: State<'_, Launcher>, import: bool)
 
 #[cfg(windows)]
 #[test]
-fn local_launcher_never_offers_upstream_binary_updates() {
+fn windows_only_offers_on_demand_absidian_updates() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::initial(dir.path());
     let facts = capabilities(dir.path(), &config);
-    assert_eq!(facts.update_mode, "disabled");
+    assert_eq!(facts.update_mode, "on-demand");
     assert!(!facts.actions.contains(&"update"));
-    assert!(authorize_update().is_err());
+    assert!(authorize_update().is_ok());
+    assert_eq!(crate::updater::REPO, "Stervakim/Absidian");
 }

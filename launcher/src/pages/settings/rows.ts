@@ -101,7 +101,7 @@ function gameRows(): string {
           <span class="setting-label">${tx('VODKA version')}</span>
         </div>
         <div class="setting-control-cell">
-          ${state.boot?.platform?.updateMode === 'disabled' ? esc(state.boot.appVersion) : state.boot?.platform?.updateMode === 'manual'
+          ${state.boot?.platform?.updateMode === 'disabled' || state.boot?.platform?.updateMode === 'on-demand' ? esc(state.boot.appVersion) : state.boot?.platform?.updateMode === 'manual'
             ? `<button type="button" class="btn sm" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
             : `<button type="button" class="btn sm" data-action="previous-versions">
             ${icons.revert}<span>${tx('Other versions')}</span>

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.8-beta - Absidian for Windows x64
+
+Absidian pairs the 0.7.6 NTC engine with the redesigned launcher. This beta includes texture collection and coverage, experimental Texture Cache v2, and user-initiated updates from Stervakim/Absidian. See [the guide](README.md) for testing and reporting.
+
+# Upstream VODKA history
+
 ## 0.7.6 - Driving texture streaming & freeze fix, promoted-cache hardening, SMT/hybrid audio hardening, Auto Perf Alerts & stability fixes
 
 **Upgrading from v0.7.2, v0.7.3, v0.7.4, or v0.7.5?** Keep your existing shader cache. v0.7.6 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
