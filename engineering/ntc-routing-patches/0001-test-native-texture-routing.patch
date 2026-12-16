@@ -1,0 +1,819 @@
+diff --git a/crates/larp-gpu/src/mip_loaded_route.rs b/crates/larp-gpu/src/mip_loaded_route.rs
+index d298081..828c9b1 100644
+--- a/crates/larp-gpu/src/mip_loaded_route.rs
++++ b/crates/larp-gpu/src/mip_loaded_route.rs
+@@ -62,3 +62,22 @@ mod tests {
+         assert!(OriginalPublication::new(&h, &l, (), ()).take(None, &l).is_none());
+     }
+ }
++
++// Detached request/observation checks only, no production call site.
++#[cfg(test)]
++#[path = "mip_route_policy.rs"]
++mod policy;
++
++#[cfg(test)]
++pub(super) trait OriginalCheck<H, U> {
++    fn complete(&self, hosted: &Arc<H>, upload: &U, mip: u16, slice: u16) -> bool;
++}
++
++#[cfg(test)]
++pub(super) fn complete_footprints<F: PartialEq>(
++    levels: u16, mip: u16, slice: u16, upload: &[(u32, F)], readback: &[(u32, F)],
++) -> bool {
++    (1..=16).contains(&levels) && mip < levels && slice == 0
++        && upload.len() == usize::from(levels) && upload == readback
++        && upload.iter().enumerate().all(|(i, (sub, _))| *sub == i as u32)
++}
+diff --git a/crates/larp-gpu/src/mip_route_policy.rs b/crates/larp-gpu/src/mip_route_policy.rs
+new file mode 100644
+index 0000000..5599a6f
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_route_policy.rs
+@@ -0,0 +1,361 @@
++//! Abcent V8: detached request, original-owner handoff and observation contract.
++//! No host issuer exists yet. The containing module includes this only in tests.
++//! No permission to bind a candidate, retire an owner or reset an allocator.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use super::{OriginalCheck, OriginalPublication};
++use super::super::parts;
++use std::{num::NonZeroU64, sync::Arc};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++enum Request {
++    #[default]
++    Off,
++    Hybrid,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Method { Feedback, OnSample }
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Observed { Unknown, OriginalBcn, NoSample }
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Reason {
++    Disabled,
++    NotEligible,
++    NoCandidate,
++    Pending,
++    Decode,
++    Quality,
++    InvalidReceipt,
++    StaleCandidate,
++    NoReaderProof(Method),
++    NoCurrentOriginal,
++    DeviceLost,
++    Quarantined,
++}
++
++// Private stand-ins for sidecar identities issued by the trusted renderer at
++// creation, distinct from COM addresses. No serialized claimant can make them.
++struct Provider;
++struct Device;
++struct Fence;
++
++#[derive(Clone, Copy)]
++enum Queue { Graphics, Compute, Copy }
++enum Event { Completed(u64), Removed, Timeout, SignalFailed }
++
++struct Domain {
++    generation: NonZeroU64,
++    device: Arc<Device>,
++    fences: [Arc<Fence>; 3],
++}
++
++struct Authority {
++    issuer: Arc<Provider>,
++    current: Option<Arc<Domain>>,
++    blocked: Option<Reason>,
++}
++
++type Digest = [u8; 32];
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Permit {
++    method: Method,
++    expected_receipt: Digest,
++}
++
++// The host must bind the *whole* material/pass/role/format/LOD/shader,
++// profile, policy, source, sampler footprint and request nonce in scope.
++// ordinal is a fresh, session-local log number, never a pointer or a hash.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Key {
++    ordinal: NonZeroU64,
++    handle: u64,
++    material: NonZeroU64,
++    mip: u16,
++    slice: u16,
++    source: Digest,
++    scope: Digest,
++    permit: Option<Permit>,
++}
++
++struct Ticket<'a, H, L> {
++    provider: &'a Arc<Provider>,
++    epoch: &'a Arc<Domain>,
++    hosted: &'a Arc<H>,
++    landing: &'a Arc<L>,
++    key: Key,
++}
++
++impl<H, L> Copy for Ticket<'_, H, L> {}
++impl<H, L> Clone for Ticket<'_, H, L> {
++    fn clone(&self) -> Self { *self }
++}
++
++// The independently current, complete, typed, healthy BCn original. A job,
++// preference, candidate or cached receipt does NOT supply this observation.
++struct Current<'a, H, L> {
++    issuer: &'a Arc<Provider>,
++    binding: Ticket<'a, H, L>,
++}
++
++enum Diagnostic {
++    Pending,
++    DecodeFailure,
++    QualityFailure,
++    Suggested(Method, Digest),
++}
++
++struct Proposal<'a, H, L> {
++    binding: Ticket<'a, H, L>,
++    result: Diagnostic,
++}
++
++struct Report<'a, H, L> {
++    job: Ticket<'a, H, L>,
++    reason: Reason,
++}
++
++impl<H, L> Copy for Report<'_, H, L> {}
++impl<H, L> Clone for Report<'_, H, L> {
++    fn clone(&self) -> Self { *self }
++}
++
++// The wrapper stamps the exact pending pair when prepared, not on delivery.
++// Do not replace its stamp or relabel an old pair with the current epoch.
++struct Captured<'a,H,L,U,R> {
++    job: Ticket<'a,H,L>,
++    pair: OriginalPublication<'a,H,L,Option<U>,R>,
++    complete: bool,
++}
++
++impl<'a,H,L,U,R: OriginalCheck<H, U>> Captured<'a,H,L,U,R> {
++    fn new(job: Ticket<'a,H,L>, pair: OriginalPublication<'a,H,L,Option<U>,R>) -> Self {
++        // Prepare out of lock; callback is an internal typed shape check.
++        let complete = pair.upload.as_ref().is_some_and(|op| {
++            pair.readback.complete(pair.hosted, op, job.key.mip, job.key.slice)
++        });
++        Self { job, pair, complete }
++    }
++}
++
++#[must_use]
++struct Handoff<'a, H, L, U, R> {
++    job: Ticket<'a, H, L>,
++    handed_off: bool,
++    original: Option<(Option<U>, R)>,
++    reason: Reason,
++}
++
++// Distinct provider observation *after* a verified original sample.
++// This is neither a queue-completion token nor an ownership release.
++struct Sampled<'a, H, L> {
++    issuer: &'a Arc<Provider>,
++    binding: Ticket<'a, H, L>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++struct Entry { ordinal: NonZeroU64, reason: Reason }
++
++#[derive(Default)]
++struct Journal {
++    domain: std::sync::Weak<Domain>,
++    entries: [Option<Entry>; 32],
++    next: usize,
++}
++
++impl From<Option<bool>> for Request {
++    fn from(requested: Option<bool>) -> Self {
++        match requested {
++            Some(true) => Self::Hybrid,
++            _ => Self::Off,
++        }
++    }
++}
++
++impl Journal {
++    fn record(&mut self, domain: &Arc<Domain>, entry: Entry) {
++        let stamp = Arc::downgrade(domain);
++        if !self.domain.ptr_eq(&stamp) {
++            *self = Self { domain: stamp, ..Self::default() };
++        }
++        self.entries[self.next] = Some(entry);
++        self.next = (self.next + 1) % self.entries.len();
++    }
++
++    fn recent(&self, age: usize) -> Option<Entry> {
++        let n = self.entries.len();
++        if age >= n { return None; }
++        self.entries[(self.next + n - 1 - age) % n]
++    }
++}
++
++impl<H, L> Ticket<'_, H, L> {
++    fn matches(&self, other: &Self) -> bool {
++        self.key == other.key
++            && Arc::ptr_eq(self.provider, other.provider)
++            && Arc::ptr_eq(self.epoch, other.epoch)
++            && Arc::ptr_eq(self.hosted, other.hosted)
++            && Arc::ptr_eq(self.landing, other.landing)
++    }
++
++    // A withdrawn candidate grant is not a revoked original.
++    fn same_original(&self, other: &Self) -> bool {
++        let mut current = *other;
++        current.key.permit = self.key.permit;
++        self.matches(&current)
++    }
++
++    fn permit(&self) -> Option<Permit> {
++        let p = self.key.permit?;
++        (self.key.source != [0; 32] && self.key.scope != [0; 32]
++            && p.expected_receipt != [0; 32]).then_some(p)
++    }
++}
++
++impl Authority {
++    fn new(issuer: Arc<Provider>) -> Self {
++        Self { issuer, current: None, blocked: None }
++    }
++
++    // Only verified device bootstrap can call this. Stamp is allocated here,
++    // never reconstructed from a candidate, equal handles or a numeric epoch.
++    fn install(
++        &mut self, issuer: &Arc<Provider>, generation: NonZeroU64,
++        device: Arc<Device>, fences: [Arc<Fence>; 3],
++    ) -> Option<Arc<Domain>> {
++        if !Arc::ptr_eq(&self.issuer, issuer) || generation.get() == u64::MAX
++            || fences.iter().enumerate().any(|(i,f)| fences[..i].iter().any(|g| Arc::ptr_eq(f,g)))
++            || self.current.as_ref().is_some_and(|old| {
++                generation <= old.generation || Arc::ptr_eq(&device, &old.device)
++                    || fences.iter().any(|f| old.fences.iter().any(|g| Arc::ptr_eq(f,g)))
++            })
++        {
++            return None;
++        }
++        let domain = Arc::new(Domain { generation, device, fences });
++        self.current = Some(domain.clone());
++        self.blocked = None;
++        Some(domain)
++    }
++
++    fn current(&self, issuer: &Arc<Provider>, epoch: &Arc<Domain>) -> bool {
++        Arc::ptr_eq(&self.issuer, issuer)
++            && self.current.as_ref().is_some_and(|live| Arc::ptr_eq(live, epoch))
++    }
++
++    // Only trusted, capture-stamped host events. A non-sentinel value is
++    // NOT a last-reader token. No completion can clear removal or uncertainty.
++    fn observe(
++        &mut self, issuer: &Arc<Provider>, captured: &Arc<Domain>,
++        queue: Queue, fence: &Arc<Fence>, event: Event,
++    ) -> bool {
++        if !self.current(issuer, captured) || !Arc::ptr_eq(fence, &captured.fences[queue as usize]) {
++            return false;
++        }
++        match event {
++            Event::Completed(u64::MAX) | Event::Removed => self.blocked = Some(Reason::DeviceLost),
++            Event::SignalFailed | Event::Timeout => { self.blocked.get_or_insert(Reason::Quarantined); }
++            Event::Completed(_) => {}
++        }
++        true
++    }
++
++    fn valid<H,L>(&self, t: &Ticket<'_,H,L>) -> bool {
++        self.blocked.is_none() && self.current(t.provider, t.epoch)
++            && parts(t.key.handle).is_some_and(|(_, generation)| generation != 0)
++    }
++
++    // The returned token never borrows Authority. The host can unlock,
++    // lose its device or recreate it while an off-thread probe is running.
++    fn plan<'a,H,L>(&self, request: Request, job: Ticket<'a,H,L>) -> Option<Probe<'a,H,L>> {
++        if request == Request::Off || !self.valid(&job) { return None; }
++        job.permit()?;
++        Some(Probe(job))
++    }
++
++    // Under the existing live owner transaction. No callbacks, allocations,
++    // locks, decoder, cache lookup or GPU calls. On any refusal *pending
++    // stays owned by the caller*. The caller must not drop quarantined work.
++    fn take<'a,H,L,U,R>(
++        &self, request: Request, job: Ticket<'a,H,L>, live: Option<Current<'a,H,L>>,
++        report: Option<Report<'a,H,L>>, pending: &mut Option<Captured<'a,H,L,U,R>>,
++        journal: &mut Journal,
++    ) -> Handoff<'a,H,L,U,R> {
++        let original = live.as_ref().and_then(|now| {
++            let captured = pending.as_ref()?;
++            if !captured.complete || !captured.job.matches(&job) { return None; }
++            let pair = &captured.pair;
++            if !self.valid(&job) || !Arc::ptr_eq(&self.issuer, now.issuer)
++                || !job.same_original(&now.binding) || pair.upload.is_none()
++                || !pair.owns_hosted(Some(now.binding.hosted)) || !pair.owns_landing(now.binding.landing)
++            {
++                return None;
++            }
++            pending.take()?.pair.take(Some(now.binding.hosted), now.binding.landing)
++        });
++        let reason = if original.is_none() {
++            self.blocked.unwrap_or(Reason::NoCurrentOriginal)
++        } else if request == Request::Off {
++            Reason::Disabled
++        } else if live.as_ref().is_none_or(|now| now.binding.permit().is_none()) {
++            Reason::NotEligible
++        } else if live.as_ref().is_some_and(|now| !job.matches(&now.binding)) {
++            Reason::StaleCandidate
++        } else {
++            match report {
++                None => Reason::NoCandidate,
++                Some(r) if r.job.matches(&job) => r.reason,
++                Some(_) => Reason::StaleCandidate,
++            }
++        };
++        if request == Request::Hybrid && self.current(job.provider, job.epoch) {
++            journal.record(job.epoch, Entry { ordinal: job.key.ordinal, reason });
++        }
++        Handoff { job, handed_off: original.is_some(), original, reason }
++    }
++
++    // Request, solver and ownership transfer do not prove any sample.
++    // Nothing here has an "active NTC" or "retire now" representation.
++    fn observed<H,L,U,R>(
++        &self, out: &Handoff<'_,H,L,U,R>, sample: Option<Sampled<'_,H,L>>,
++    ) -> Observed {
++        if !out.handed_off || !self.valid(&out.job) { return Observed::NoSample; }
++        match sample {
++            Some(s) if Arc::ptr_eq(&self.issuer, s.issuer) && s.binding.same_original(&out.job)
++                => Observed::OriginalBcn,
++            _ => Observed::Unknown,
++        }
++    }
++}
++
++struct Probe<'a, H, L>(Ticket<'a,H,L>);
++
++// Worker only. Keep the provider call lazy, outside all host locks.
++// The top possible verdict is "receipt matches; last reader unknown".
++fn inspect<'a, H, L>(
++    plan: Option<Probe<'a,H,L>>,
++    probe: impl FnOnce() -> Option<Proposal<'a,H,L>>,
++) -> Option<Report<'a,H,L>> {
++    let Probe(job) = plan?;
++    let permit = job.permit()?;
++    let reason = match probe() {
++        None => Reason::NoCandidate,
++        Some(p) if !p.binding.matches(&job) => Reason::StaleCandidate,
++        Some(p) => match p.result {
++            Diagnostic::Pending => Reason::Pending,
++            Diagnostic::DecodeFailure => Reason::Decode,
++            Diagnostic::QualityFailure => Reason::Quality,
++            Diagnostic::Suggested(method, digest)
++                if method == permit.method && digest == permit.expected_receipt =>
++                    Reason::NoReaderProof(method),
++            Diagnostic::Suggested(..) => Reason::InvalidReceipt,
++        }
++    };
++    Some(Report { job, reason })
++}
++
++#[cfg(test)]
++#[path = "mip_route_policy_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/mip_route_policy_tests.rs b/crates/larp-gpu/src/mip_route_policy_tests.rs
+new file mode 100644
+index 0000000..7aab7fd
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_route_policy_tests.rs
+@@ -0,0 +1,385 @@
++use super::*;
++use super::super::super::handle_of;
++
++struct Owner(u8);
++fn nz(n: u64) -> NonZeroU64 { NonZeroU64::new(n).unwrap() }
++fn provider() -> Arc<Provider> { Arc::new(Provider) }
++fn fences() -> [Arc<Fence>; 3] { std::array::from_fn(|_| Arc::new(Fence)) }
++
++struct Fixture {
++    issuer: Arc<Provider>,
++    epoch: Arc<Domain>,
++    hosted: Arc<Owner>,
++    landing: Arc<Owner>,
++}
++
++impl Fixture {
++    fn new() -> (Self, Authority) {
++        let issuer = provider();
++        let mut host = Authority::new(issuer.clone());
++        let epoch = host.install(&issuer, nz(1), Arc::new(Device), fences()).unwrap();
++        (Self { issuer, epoch, hosted: Arc::new(Owner(7)), landing: Arc::new(Owner(8)) }, host)
++    }
++
++    fn task(&self) -> Ticket<'_, Owner, Owner> {
++        Ticket {
++            provider: &self.issuer,
++            epoch: &self.epoch,
++            hosted: &self.hosted,
++            landing: &self.landing,
++            key: Key {
++                ordinal: nz(7), handle: handle_of(1, 23), material: nz(6), mip: 1, slice: 0,
++                source: [1; 32], scope: [2; 32],
++                permit: Some(Permit { method: Method::Feedback, expected_receipt: [3; 32] }),
++            },
++        }
++    }
++}
++
++type Pending<'a> = Option<Captured<'a, Owner, Owner, Box<u8>, Box<u8>>>;
++
++impl OriginalCheck<Owner, Box<u8>> for Box<u8> {
++    fn complete(&self, _: &Arc<Owner>, upload: &Box<u8>, _: u16, _: u16) -> bool {
++        **self == 3 && **upload == 2
++    }
++}
++
++fn pending<'a>(t: Ticket<'a, Owner, Owner>) -> Pending<'a> {
++    Some(Captured::new(t, OriginalPublication::new(t.hosted, t.landing, Some(Box::new(2)), Box::new(3))))
++}
++
++fn addresses(p: &Pending<'_>) -> (*const u8, *const u8) {
++    let p = &p.as_ref().unwrap().pair;
++    (&**p.upload.as_ref().unwrap(), &*p.readback)
++}
++
++fn suggested(t: Ticket<'_, Owner, Owner>) -> Proposal<'_, Owner, Owner> {
++    Proposal { binding: t, result: Diagnostic::Suggested(Method::Feedback, [3;32]) }
++}
++
++fn live(t: Ticket<'_, Owner, Owner>) -> Option<Current<'_, Owner, Owner>> {
++    Some(Current { issuer: t.provider, binding: t })
++}
++
++const ON: Request = Request::Hybrid;
++
++#[test]
++fn default_invalid_and_disabled_are_lazy_preserve_both_owners_and_emit_no_journal() {
++    let (f, h) = Fixture::new();
++    let t = f.task();
++    let mut journal = Journal::default();
++    let before = (Arc::strong_count(t.hosted), Arc::strong_count(t.landing));
++    for request in [Request::default(), Request::from(None), Request::from(Some(false))] {
++        assert_eq!(request, Request::Off);
++        let mut p = pending(t);
++        let same = addresses(&p);
++        let report = inspect(h.plan(request, t), || panic!("disabled reached a codec/cache provider"));
++        assert!(report.is_none());
++        let out = h.take(request, t, live(t), report, &mut p, &mut journal);
++        assert_eq!(out.reason, Reason::Disabled);
++        let (Some(u), r) = out.original.unwrap() else { panic!("lost upload") };
++        assert_eq!((&*u as *const u8, &*r as *const u8), same);
++        assert!(p.is_none());
++        assert_eq!(journal.recent(0), None);
++    }
++    assert_eq!(before, (Arc::strong_count(t.hosted), Arc::strong_count(t.landing)));
++}
++
++#[test]
++fn explicit_hybrid_is_per_material_and_neither_solver_nor_request_is_sampling() {
++    let (f, h) = Fixture::new();
++    let mut journal = Journal::default();
++    let t = f.task();
++    let denied = Ticket { key: Key { material: nz(9), permit: None, ordinal: nz(8), ..t.key }, ..t };
++    let sample = Ticket { key: Key { material: nz(10), ordinal: nz(9),
++        permit: Some(Permit { method: Method::OnSample, expected_receipt: [4;32] }), ..t.key }, ..t };
++    let mut lookups = 0;
++    for (job, reason) in [(t, Reason::NoReaderProof(Method::Feedback)),
++                          (denied, Reason::NotEligible),
++                          (sample, Reason::NoReaderProof(Method::OnSample))] {
++        let mut p = pending(job);
++        let ids = addresses(&p);
++        let report = inspect(h.plan(Request::from(Some(true)), job), || {
++            lookups += 1;
++            let a = job.key.permit.expect("denied texture must not be queried");
++            Some(Proposal { binding: job, result: Diagnostic::Suggested(a.method, a.expected_receipt) })
++        });
++        let out = h.take(ON, job, live(job), report, &mut p, &mut journal);
++        assert_eq!(out.reason, reason);
++        assert_eq!(h.observed(&out, None), Observed::Unknown);
++        let (Some(u), r) = out.original.unwrap() else { panic!() };
++        assert_eq!((&*u as *const u8, &*r as *const u8), ids);
++        assert!(p.is_none());
++        assert_eq!(journal.recent(0), Some(Entry { ordinal: job.key.ordinal, reason }));
++    }
++    assert_eq!(lookups, 2);
++}
++
++#[test]
++fn healthy_original_survives_each_local_rejection_without_rerouting_neighbors() {
++    let (f, h) = Fixture::new();
++    let t = f.task();
++    for (result, expected) in [(None, Reason::NoCandidate),
++        (Some(Diagnostic::Pending), Reason::Pending),
++        (Some(Diagnostic::QualityFailure), Reason::Quality),
++        (Some(Diagnostic::DecodeFailure), Reason::Decode),
++        (Some(Diagnostic::Suggested(Method::Feedback, [0;32])), Reason::InvalidReceipt),
++        (Some(Diagnostic::Suggested(Method::Feedback, [9;32])), Reason::InvalidReceipt),
++        (Some(Diagnostic::Suggested(Method::OnSample, [3;32])), Reason::InvalidReceipt)] {
++        let report = inspect(h.plan(ON, t), || result.map(|result| Proposal { binding: t, result }));
++        let mut p = pending(t);
++        let ids = addresses(&p);
++        let out = h.take(ON, t, live(t), report, &mut p, &mut Journal::default());
++        assert_eq!(out.reason, expected);
++        let (Some(u), r) = out.original.unwrap() else { panic!() };
++        assert_eq!((&*u as *const u8, &*r as *const u8), ids);
++    }
++}
++
++#[test]
++fn stale_positive_or_negative_candidate_is_not_a_current_decision() {
++    let (f, h) = Fixture::new();
++    let (stale, _) = Fixture::new();
++    let t = f.task();
++    let k = t.key;
++    for foreign in [Ticket { hosted: &stale.hosted, ..t }, Ticket { landing: &stale.landing, ..t },
++        Ticket { epoch: &stale.epoch, ..t }, Ticket { provider: &stale.issuer, ..t },
++        Ticket { key: Key { handle: handle_of(1,24), ..k }, ..t },
++        Ticket { key: Key { ordinal: nz(4), ..k }, ..t },
++        Ticket { key: Key { material: nz(4), ..k }, ..t },
++        Ticket { key: Key { mip: 2, ..k }, ..t }, Ticket { key: Key { slice: 1, ..k }, ..t },
++        Ticket { key: Key { source: [7;32], ..k }, ..t },
++        Ticket { key: Key { scope: [8;32], ..k }, ..t },
++        Ticket { key: Key { permit: None, ..k }, ..t }] {
++        for result in [Diagnostic::QualityFailure, Diagnostic::Suggested(Method::Feedback,[3;32])] {
++            let report = inspect(h.plan(ON, t), || Some(Proposal { binding: foreign, result }));
++            let mut p = pending(t);
++            let out = h.take(ON, t, live(t), report, &mut p, &mut Journal::default());
++            assert_eq!(out.reason, Reason::StaleCandidate);
++            assert!(out.original.is_some());
++        }
++    }
++}
++
++#[test]
++fn stale_original_missing_live_invalid_generation_or_other_pending_owner_stays_in_custody() {
++    let (f, h) = Fixture::new();
++    let (replacement, _) = Fixture::new();
++    let t = f.task();
++    assert_eq!(t.hosted.0, replacement.hosted.0);
++    for current in [None, Some(Current { issuer: &replacement.issuer, binding: t }), live(Ticket { epoch: &replacement.epoch, ..t }),
++        live(Ticket { provider: &replacement.issuer, ..t }),
++        live(Ticket { key: Key { handle: handle_of(1,24), ..t.key }, ..t }),
++        live(Ticket { hosted: &replacement.hosted, ..t }),
++        live(Ticket { landing: &replacement.landing, ..t })] {
++        let mut p = pending(t);
++        let ids = addresses(&p);
++        let out = h.take(ON, t, current, None, &mut p, &mut Journal::default());
++        assert!(out.original.is_none());
++        assert_eq!(h.observed(&out, None), Observed::NoSample);
++        assert_eq!(addresses(&p), ids);
++    }
++    for handle in [0, handle_of(1,0), handle_of(1,2) | (1 << 60)] {
++        let bad = Ticket { key: Key { handle, ..t.key }, ..t };
++        let mut p = pending(bad);
++        assert!(inspect(h.plan(ON, bad), || panic!()).is_none());
++        assert!(h.take(ON,bad,live(bad), None,&mut p,&mut Journal::default()).original.is_none());
++        assert!(p.is_some());
++    }
++    for wrong in [Ticket { hosted: &replacement.hosted, ..t }, Ticket { landing: &replacement.landing, ..t }] {
++        let mut p = pending(wrong);
++        let ids = addresses(&p);
++        let out = h.take(ON, t, live(t), None, &mut p, &mut Journal::default());
++        assert!(out.original.is_none());
++        assert_eq!(addresses(&p), ids);
++    }
++    let mut absent: Pending<'_> = Some(Captured::new(t, OriginalPublication::new(t.hosted, t.landing, None, Box::new(3))));
++    assert!(h.take(ON, t, live(t), None, &mut absent, &mut Journal::default()).original.is_none());
++    assert!(absent.is_some());
++}
++
++#[test]
++fn no_zero_manifest_can_probe_and_disabled_revokes_prefetched_diagnostics() {
++    let (f, h) = Fixture::new();
++    let t = f.task();
++    for key in [Key { source: [0;32], ..t.key }, Key { scope: [0;32], ..t.key },
++        Key { permit: Some(Permit { method: Method::Feedback, expected_receipt: [0;32] }), ..t.key }] {
++        let bad = Ticket { key, ..t };
++        let r = inspect(h.plan(ON, bad), || panic!("invalid proof reached provider"));
++        let out = h.take(ON, bad, live(bad), r, &mut pending(bad), &mut Journal::default());
++        assert_eq!(out.reason, Reason::NotEligible);
++        assert!(out.original.is_some());
++    }
++    let pre = inspect(h.plan(ON, t), || Some(suggested(t)));
++    let mut j = Journal::default();
++    let out = h.take(Request::Off, t, live(t), pre, &mut pending(t), &mut j);
++    assert_eq!(out.reason, Reason::Disabled);
++    assert!(out.original.is_some());
++    assert_eq!(j.recent(0), None);
++}
++
++#[test]
++fn removal_timeout_and_signal_failure_during_lookup_block_all_queues_including_off() {
++    for q in [Queue::Graphics, Queue::Compute, Queue::Copy] {
++        for (event, expected) in [(Event::Completed(u64::MAX), Reason::DeviceLost),
++            (Event::Removed, Reason::DeviceLost), (Event::Timeout, Reason::Quarantined),
++            (Event::SignalFailed, Reason::Quarantined)] {
++            let (f, mut h) = Fixture::new();
++            let job = f.task();
++            let pre = inspect(h.plan(ON, job), || Some(suggested(job)));
++            let issuer = f.issuer.clone();
++            let epoch = f.epoch.clone();
++            assert!(h.observe(&issuer,&epoch,q,&epoch.fences[q as usize],event));
++            assert!(h.observe(&issuer,&epoch,q,&epoch.fences[q as usize],Event::Completed(7)));
++            for mode in [Request::Off,ON] {
++                assert!(inspect(h.plan(mode, job), || panic!()).is_none());
++                let mut p = pending(job);
++                let ids = addresses(&p);
++                let mut j = Journal::default();
++                let out = h.take(mode,job,live(job), pre,&mut p,&mut j);
++                assert!(out.original.is_none());
++                assert_eq!(out.reason, expected);
++                assert_eq!(h.observed(&out,None), Observed::NoSample);
++                assert_eq!(addresses(&p),ids);
++                if mode == Request::Off { assert_eq!(j.recent(0),None); }
++            }
++        }
++    }
++}
++
++#[test]
++fn stale_loss_cannot_poison_reused_device_and_old_preparation_cannot_follow_rebind() {
++    let (f, mut h) = Fixture::new();
++    let a = f.task();
++    let old_report = inspect(h.plan(ON, a), || Some(suggested(a)));
++    let old = &f.epoch;
++    let q = Queue::Graphics;
++    assert!(!h.observe(&provider(),old,q,&old.fences[0],Event::Removed));
++    assert!(!h.observe(&f.issuer,old,q,&old.fences[1],Event::Removed));
++    assert!(h.observe(&f.issuer,old,q,&old.fences[0],Event::Removed));
++    assert!(h.install(&provider(),nz(2),Arc::new(Device),fences()).is_none());
++    assert!(h.install(&f.issuer,nz(1),Arc::new(Device),fences()).is_none());
++    assert!(h.install(&f.issuer,nz(2),old.device.clone(),fences()).is_none());
++    assert!(h.install(&f.issuer,nz(2),Arc::new(Device),old.fences.clone()).is_none());
++    let alias = Arc::new(Fence);
++    assert!(h.install(&f.issuer,nz(2),Arc::new(Device),[alias.clone(),alias,Arc::new(Fence)]).is_none());
++    let _b = h.install(&f.issuer,nz(2),Arc::new(Device),fences()).unwrap();
++    let new = h.install(&f.issuer,nz(3),old.device.clone(),old.fences.clone()).unwrap();
++    assert!(!h.observe(&f.issuer,old,q,&old.fences[0],Event::Completed(u64::MAX)));
++    let (newer, _) = Fixture::new();
++    let rebound = Ticket { epoch: &new, hosted: &newer.hosted, landing: &newer.landing, ..a };
++    assert!(h.take(ON,a,live(rebound), old_report,&mut pending(a),&mut Journal::default()).original.is_none());
++    let out = h.take(ON,rebound,live(rebound), old_report,&mut pending(rebound),&mut Journal::default());
++    assert_eq!(out.reason,Reason::StaleCandidate);
++    assert!(out.original.is_some());
++}
++
++#[test]
++fn only_current_provider_can_confirm_original_and_handoff_cannot_repeat() {
++    let (f, mut h) = Fixture::new();
++    let t = f.task();
++    let mut p = pending(t);
++    let mut out = h.take(ON,t,live(t), None,&mut p,&mut Journal::default());
++    let _submitted_pair = out.original.take().unwrap();
++    let alternate = Ticket { key: Key { ordinal: nz(8), ..t.key }, ..t };
++    assert_eq!(h.observed(&out,None),Observed::Unknown);
++    assert_eq!(h.observed(&out,Some(Sampled { issuer: &provider(), binding: t })), Observed::Unknown);
++    assert_eq!(h.observed(&out,Some(Sampled { issuer: &f.issuer, binding: alternate })), Observed::Unknown);
++    assert_eq!(h.observed(&out,Some(Sampled { issuer: &f.issuer, binding: t })), Observed::OriginalBcn);
++    assert!(h.take(ON,t,live(t), None,&mut p,&mut Journal::default()).original.is_none());
++    assert!(h.observe(&f.issuer,&f.epoch,Queue::Copy,&f.epoch.fences[2],Event::Removed));
++    assert_eq!(h.observed(&out,Some(Sampled { issuer: &f.issuer, binding: t })), Observed::NoSample);
++}
++
++#[test]
++fn journal_for_hybrid_wraps_without_storing_owner_data_and_suppresses_off() {
++    let (f, h) = Fixture::new();
++    let base = f.task();
++    let mut j = Journal::default();
++    for i in 1..=100 {
++        let t = Ticket { key: Key { ordinal:nz(i), ..base.key }, ..base };
++        let out = h.take(ON,t,live(t), None,&mut pending(t),&mut j);
++        assert!(out.original.is_some());
++    }
++    let _ = h.take(Request::Off,base,live(base), None,&mut pending(base),&mut j);
++    assert_eq!(j.recent(0),Some(Entry { ordinal:nz(100), reason:Reason::NoCandidate }));
++    assert_eq!(j.recent(31),Some(Entry { ordinal:nz(69), reason:Reason::NoCandidate }));
++    assert_eq!(j.recent(32),None);
++    assert_eq!(j.recent(usize::MAX),None);
++}
++
++#[test]
++fn same_host_and_landing_cannot_relabel_an_old_or_incomplete_upload() {
++    let (f, h) = Fixture::new();
++    let t = f.task();
++    let earlier = Ticket { key: Key { ordinal: nz(4), ..t.key }, ..t };
++    let invalid = OriginalPublication::new(t.hosted,t.landing,Some(Box::new(2)),Box::new(0));
++    for mut p in [pending(earlier), Some(Captured::new(t, invalid))] {
++        let ids = addresses(&p);
++        let out = h.take(ON,t,live(t),None,&mut p,&mut Journal::default());
++        assert!(out.original.is_none());
++        assert_eq!(addresses(&p), ids);
++    }
++}
++
++#[test]
++fn rejected_job_never_writes_to_newer_session_journal() {
++    let (f, mut h) = Fixture::new();
++    let t = f.task();
++    let mut j = Journal::default();
++    let _ = h.take(ON, t, live(t), None, &mut pending(t), &mut j);
++    let next = h.install(&f.issuer,nz(2),Arc::new(Device),fences()).unwrap();
++    let (newer, _) = Fixture::new();
++    let changed = Ticket { epoch: &next, hosted: &newer.hosted, landing: &newer.landing, ..t };
++    let _ = h.take(ON,changed,live(changed),None,&mut pending(changed),&mut j);
++    let _ = h.take(ON,t,live(t),None,&mut pending(t),&mut j);
++    assert_eq!(j.recent(0),Some(Entry { ordinal:nz(7), reason:Reason::NoCandidate }));
++    assert_eq!(j.recent(1),None);
++}
++
++#[test]
++fn full_loaded_bcn_needs_every_level_in_order_and_same_readback_footprints() {
++    use super::super::complete_footprints;
++    let valid = [(0, 512), (1, 1024), (2, 1536)];
++    assert!(complete_footprints(3, 2, 0, &valid, &valid));
++    for (mips, mip, slice) in [(0,0,0), (17,2,0), (3,3,0), (3,1,1)] {
++        assert!(!complete_footprints(mips, mip, slice, &valid, &valid));
++    }
++    assert!(!complete_footprints(3, 1, 0, &valid[..2], &valid[..2]));
++    assert!(!complete_footprints(3, 1, 0, &valid, &[(0,512), (1, 1024), (2, 2048)]));
++    for bad in [[(0,512),(1,1024),(1,1536)], [(1,512),(0,1024),(2,1536)]] {
++        assert!(!complete_footprints(3,1,0,&bad,&bad));
++    }
++}
++
++#[test]
++fn revoked_policy_during_lookup_rejects_candidate_without_discarding_healthy_original() {
++    let (f, h) = Fixture::new();
++    let t = f.task();
++    let report = inspect(h.plan(ON, t), || Some(suggested(t)));
++    let changed = Some(Permit { method: Method::OnSample, expected_receipt: [7;32] });
++    for (permit, expected) in [(None, Reason::NotEligible), (changed, Reason::StaleCandidate)] {
++        let now = Ticket { key: Key { permit, ..t.key }, ..t };
++        let mut p = pending(t);
++        let ids = addresses(&p);
++        let out = h.take(ON, t, live(now), report, &mut p, &mut Journal::default());
++        assert_eq!(out.reason, expected);
++        let (Some(u),r) = out.original.unwrap() else { panic!() };
++        assert_eq!((&*u as *const u8, &*r as *const u8), ids);
++    }
++}
++
++#[test]
++fn loss_delivered_inside_worker_is_visible_before_handoff() {
++    let (f, mut h) = Fixture::new();
++    let t = f.task();
++    let plan = h.plan(ON,t);
++    let r = inspect(plan, || {
++        assert!(h.observe(&f.issuer, &f.epoch, Queue::Compute, &f.epoch.fences[1], Event::Removed));
++        Some(suggested(t))
++    });
++    let mut p = pending(t);
++    let out = h.take(ON,t,live(t),r,&mut p,&mut Journal::default());
++    assert_eq!(out.reason, Reason::DeviceLost);
++    assert!(p.is_some() && out.original.is_none());
++}
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 7f282e7..08b0f6f 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -2841,6 +2841,29 @@ struct Unsent {
+ unsafe impl Send for Unsent {}
+ unsafe impl Sync for Unsent {}
+ 
++// Classification only: a mismatch excludes this original from the detached
++// pilot. It must not change vanilla publishing of unsupported textures.
++#[cfg(test)]
++impl mip_loaded_route::OriginalCheck<Hosted, Op> for Readback<Hosted, Unsent> {
++    fn complete(&self, hosted: &Arc<Hosted>, op: &Op, mip: u16, slice: u16) -> bool {
++        use windows::core::Interface;
++        use windows::Win32::Graphics::Dxgi::Common::{
++            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
++        };
++
++        let (Op::Upload { into, buffer, copies }, Readback::Upload(src, None)) = (op, self) else {
++            return false;
++        };
++        let desc = hosted.desc();
++        Arc::ptr_eq(hosted, into) && !src.base.is_null()
++            && buffer.as_raw() == src._buffer.as_raw()
++            && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++            && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
++            && matches!(desc.Format, DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB)
++            && mip_loaded_route::complete_footprints(desc.MipLevels, mip, slice, copies, &src.copies)
++    }
++}
++
+ thread_local! {
+     /// The loaded textures handed out on this thread since its last place
+     /// ended ([`placed_pages`]): handle, memory, bytes.

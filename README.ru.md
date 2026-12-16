@@ -2,6 +2,8 @@
 
 [English](README.md) · [Скачать 0.0.8 Alpha](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-alpha)
 
+[Исходники разработки: NTC и Texture Cache v2](engineering/)
+
 Absidian — неофициальный предрелиз Windows-лаунчера для проекта совместимости с GTA VI, основанный на [VODKA](https://github.com/skuza-oss/vodka). Это не релиз GTA VI и не проект Rockstar Games.
 
 ## Что можно скачать

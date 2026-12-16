@@ -1,0 +1,167 @@
+//! Owned private CAV2 for exact original-BCn detiler results, not an NTC decoder.
+//! SPDX-License-Identifier: GPL-3.0-or-later
+use crate::texture_layout::{Dimension,Layout};
+use std::{path::PathBuf,sync::{Arc,Mutex,mpsc},thread};
+#[cfg(windows)] #[path="windows.rs"] mod os;
+#[cfg(all(test,target_os="linux",target_arch="x86_64",target_env="gnu"))] #[path="linux.rs"] mod os;
+mod record;
+#[cfg(test)] mod tests;
+
+#[cfg(not(windows))]
+pub(super) const NAMESPACE:&str="Absidian-TextureCache-v2";
+#[cfg(windows)]
+pub(super) const NAMESPACE:&str="Abcent-CAV2-0010-Owned-Synthetic-Test";
+#[cfg(not(windows))]
+pub(super) const OWNER:&[u8]=b"Absidian CAV2/owned detiled BCn/1\n";
+#[cfg(windows)]
+pub(super) const OWNER:&[u8]=b"Abcent CAV2/0010 owned synthetic test only/1\n";
+pub(super) const LIMIT:usize=4*1024*1024;
+type Digest=[u8;32];
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+#[repr(u8)]
+pub(super) enum Stop{Off,Busy,Io,Unsafe,Corrupt,Occupied,Pressure}
+impl Stop {
+    #[cfg(windows)]
+    pub(super) fn code(self)->&'static str {
+        match self {
+            Self::Off=>"disabled",Self::Busy=>"busy",Self::Io=>"io-failed",Self::Unsafe=>"unsafe",
+            Self::Corrupt=>"invalid-entry",Self::Occupied=>"slot-occupied",Self::Pressure=>"budget-refused",
+        }
+    }
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(super) enum Used{
+    Hit,
+    #[cfg(test)]
+    Written,
+    Original,
+    Rejected(Stop),
+    Queued,
+}
+pub(super) struct Store{disk:os::Disk,serial:Mutex<()>}
+pub(super) struct TexturePlan{pub len:usize,pub key:Digest}
+
+fn element(format:u32)->Option<u32>{
+    match format{70..=72|79..=81=>Some(8),73..=78|82..=84|94..=99=>Some(16),_=>None}
+}
+
+/// Hash only initialized authored BC blocks in canonical level/row/column
+/// order. No title addresses, padding, GPU handles or timestamps.
+pub(super) fn qualify(layout:&Layout,source:&[u8],format:u32,recipe:Digest)->Option<TexturePlan>{
+    let d=layout.desc;
+    if recipe==[0;32]||element(format)?!=d.element_bytes||d.block!=4||
+       d.dimension!=Dimension::Tex2d||d.depth!=1||d.samples!=1||layout.slices!=1||layout.thick||
+       !(1..=16_384).contains(&d.width)||!(1..=16_384).contains(&d.height)||
+       !(1..=32-d.width.max(d.height).leading_zeros()).contains(&d.mips)||
+       d.mips as usize!=layout.mips.len()||layout.size>source.len() as u64||
+       !layout.addressable(){return None}
+    let mut total=0usize;
+    for (i,m) in layout.mips.iter().enumerate(){
+        if m.depth!=1||m.width!=(d.width>>i).max(1).div_ceil(4)||m.height!=(d.height>>i).max(1).div_ceil(4){return None}
+        total=total.checked_add((m.width as usize).checked_mul(m.height as usize)?.checked_mul(d.element_bytes as usize)?)?;
+    }
+    if !(1..=LIMIT).contains(&total){return None}
+    let mut h=blake3::Hasher::new_derive_key("Absidian CAV2 canonical loaded BCn results 2026-12-16 v1");
+    h.update(&recipe);
+    for v in [format,d.width,d.height,d.mips,d.element_bytes,d.swizzle.0]{h.update(&v.to_le_bytes());}
+    for (i,m) in layout.mips.iter().enumerate(){
+        h.update(&(i as u32).to_le_bytes());h.update(&m.width.to_le_bytes());h.update(&m.height.to_le_bytes());
+        for y in 0..m.height{for x in 0..m.width{
+            let begin=usize::try_from(layout.offset(i as u32,x,y,0).ok()?).ok()?;
+            let end=begin.checked_add(d.element_bytes as usize)?;
+            if end as u64>layout.size{return None}
+            h.update(source.get(begin..end)?);
+        }}
+    }
+    Some(TexturePlan{len:total,key:*h.finalize().as_bytes()})
+}
+
+pub(super) fn start(opt_in:bool,parent:impl FnOnce()->Option<PathBuf>)->Result<Store,Stop>{
+    if !opt_in{return Err(Stop::Off)}
+    let supplied=parent().ok_or(Stop::Unsafe)?;
+    Ok(Store{disk:os::open(&supplied)?,serial:Mutex::new(())})
+}
+impl Store{
+    fn fetch_locked(&self,plan:&TexturePlan)->Result<Option<Vec<u8>>,Stop>{
+        let id=format!("{:02x}",plan.key[0]);
+        let Some(index)=self.disk.read(&format!("{id}.idx"),record::INDEX)? else{return Ok(None)};
+        let digest=record::checked_index(&index,&plan.key,plan.len)?;
+        let bytes=self.disk.read(&format!("{id}.seg"),plan.len)?.ok_or(Stop::Corrupt)?;
+        record::checked_payload(&index,&bytes,digest)?;
+        Ok(Some(bytes))
+    }
+    fn lookup(&self,plan:&TexturePlan)->Result<Option<Vec<u8>>,Stop>{
+        let _in_process=self.serial.try_lock().map_err(|_|Stop::Busy)?;
+        self.fetch_locked(plan)
+    }
+    fn put(&self,plan:&TexturePlan,bytes:&[u8])->Result<(),Stop>{
+        // Only the background publisher (or an isolated contract test) calls this.
+        let _in_process=self.serial.lock().map_err(|_|Stop::Io)?;
+        if !self.disk.headroom(){return Err(Stop::Pressure)}
+        if self.fetch_locked(plan)?.is_some(){return Err(Stop::Occupied)}
+        let record=record::encode(&plan.key,bytes).ok_or(Stop::Corrupt)?;
+        if bytes.len()!=plan.len{return Err(Stop::Corrupt)}
+        let id=format!("{:02x}",plan.key[0]);
+        // Fixed slots cap our own data across restarts. No eviction or repair.
+        self.disk.publish(&format!("{id}.seg.stage"),&format!("{id}.seg"),bytes)?;
+        self.disk.publish(&format!("{id}.idx.stage"),&format!("{id}.idx"),&record)?;
+        if self.fetch_locked(plan)?.as_deref()!=Some(bytes){return Err(Stop::Corrupt)}
+        Ok(())
+    }
+}
+
+/// No path, plan, or cache access when OFF. A miss or refusal runs the
+/// original fill once. A hit means the caller really filled the live rows.
+pub(super) fn render_with(cache:Option<&Store>,plan:impl FnOnce()->Option<TexturePlan>,
+    scatter:impl FnOnce(&[u8])->bool,origin:impl FnOnce()->bool,
+    collect:impl FnOnce()->Option<Vec<u8>>,
+    commit:impl FnOnce(&Store,TexturePlan,Vec<u8>)->Result<Used,Stop>)->(bool,Used){
+    let Some(c)=cache else{return (origin(),Used::Original)};
+    let Some(p)=plan() else{return (origin(),Used::Original)};
+    match c.lookup(&p){
+        Ok(Some(bytes)) if scatter(&bytes)=>(true,Used::Hit),
+        Ok(Some(_))=>(origin(),Used::Rejected(Stop::Corrupt)),
+        Err(why)=>(origin(),Used::Rejected(why)),
+        Ok(None)=>{
+            let ok=origin();
+            if !ok{return (false,Used::Original)}
+            let result=collect().ok_or(Stop::Pressure).and_then(|bytes|commit(c,p,bytes));
+            (true,result.unwrap_or_else(Used::Rejected))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn render(cache:Option<&Store>,plan:impl FnOnce()->Option<TexturePlan>,
+    scatter:impl FnOnce(&[u8])->bool,origin:impl FnOnce()->bool,
+    collect:impl FnOnce()->Option<Vec<u8>>)->(bool,Used){
+    render_with(cache,plan,scatter,origin,collect,|c,p,b|c.put(&p,&b).map(|()|Used::Written))
+}
+
+pub(super) struct Writer(mpsc::SyncSender<(TexturePlan,Vec<u8>)>);
+impl Writer{
+    pub(super) fn try_submit(&self,plan:TexturePlan,bytes:Vec<u8>)->Result<Used,Stop>{
+        if bytes.len()!=plan.len||!(1..=LIMIT).contains(&plan.len){return Err(Stop::Corrupt)}
+        self.0.try_send((plan,bytes)).map(|()|Used::Queued).map_err(|e|match e{
+            mpsc::TrySendError::Full(_)=>Stop::Busy,
+            mpsc::TrySendError::Disconnected(_)=>Stop::Io,
+        })
+    }
+}
+
+/// At most two waiting payloads and one in progress, all owned, CPU-only;
+/// no title upload/GPU allocation, command, or fence retained by the writer.
+pub(super) fn spawn_writer(store:Arc<Store>,receipt:impl Fn(Result<(),Stop>)+Send+'static)
+    ->Result<(Writer,thread::JoinHandle<()>),Stop>{
+    let (request,input)=mpsc::sync_channel::<(TexturePlan,Vec<u8>)>(2);
+    let worker=thread::Builder::new().name("abcent-cav2-write".into()).spawn(move||{
+        while let Ok((plan,bytes))=input.recv(){receipt(store.put(&plan,&bytes));}
+    }).map_err(|_|Stop::Io)?;
+    Ok((Writer(request),worker))
+}
+
+#[cfg(windows)]
+pub(super) fn local_cache() -> Result<Store,Stop> {
+    start(true,os::local_base)
+}
+

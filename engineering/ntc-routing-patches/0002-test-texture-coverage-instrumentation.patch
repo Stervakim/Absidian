@@ -1,0 +1,683 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d7b3074..811bd08 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -5283,6 +5283,11 @@ fn prove_host_fence(completed: u64, target: u64) -> Result<(), HostFenceProof> {
+     }
+ }
+ 
++#[cfg(test)]
++pub(crate) fn coverage_fence_fact(completed: u64, target: u64) -> bool {
++    target != 0 && prove_host_fence(completed, target).is_ok()
++}
++
+ fn check_fence_after_wake(fence: &ID3D12Fence, target: u64) -> windows::core::Result<()> {
+     // SAFETY: the live fence whose event was armed and waited for.
+     match prove_host_fence(unsafe { fence.GetCompletedValue() }, target) {
+diff --git a/crates/larp-gpu/src/mip_coverage_instrumentation.rs b/crates/larp-gpu/src/mip_coverage_instrumentation.rs
+new file mode 100644
+index 0000000..f595403
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_coverage_instrumentation.rs
+@@ -0,0 +1,351 @@
++//! Test-only texture coverage extraction. No pickup of a live renderer route.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use super::{Authority, Domain, Event, Fence, Handoff, Provider, Queue, Reason, Report, Request, Ticket};
++use super::super::super::Readback;
++use std::{fmt, num::NonZeroU64, sync::Arc};
++
++const DETAIL_LIMIT: usize = 64;
++const FAULT_KINDS: usize = 15;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum CacheStep { Worker, Probe, Open, Read, Write }
++
++#[derive(PartialEq, Eq, Debug, Default)]
++struct CacheCounters { attempts: [u64; 5], overflow: bool }
++
++#[derive(Clone, Copy)]
++enum CacheGate { Off, ExplicitOn }
++
++#[derive(Clone, Copy)]
++struct Run<'a> {
++    provider: &'a Arc<Provider>,
++    epoch: &'a Arc<Domain>,
++    // Independent capture identity, allocated fresh by future verifier;
++    // never from title asset IDs, request ordinal or reported frame count.
++    scope: &'a Arc<()>,
++}
++
++// One independent inventory entry for one original logical texture-version,
++// not one request, descriptor, mip, upload or frame. Keep Arc borrows only.
++struct Encounter<'a,H> { run: Run<'a>, original: &'a Arc<H>, ordinal: NonZeroU64 }
++impl<H> Copy for Encounter<'_,H> {}
++impl<H> Clone for Encounter<'_,H> { fn clone(&self) -> Self { *self } }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum SourceProgress { Missing, Partial, Staged, Submitted }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Eligibility { SourceUnproven, LifetimeUnproven }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Actual { Unknown, NoSample(StopCode) }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LocalCode { Decode, Allocation, Upload, Map, Io, Bind }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum StopCode { Removed, Signal, Timeout }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum FaultKind { Local(LocalCode), Queue(Queue, StopCode) }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Fault {
++    ordinal: Option<NonZeroU64>,
++    event: NonZeroU64,
++    kind: FaultKind,
++}
++
++struct Texture<'a,'b,H,L,U,R,V> {
++    inventory: Encounter<'a,H>,
++    live: Ticket<'a,H,L>,
++    readback: &'b Readback<H,V>,
++    handoff: Option<&'b Handoff<'a,H,L,U,R>>,
++    diagnostic: Option<&'b Report<'a,H,L>>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Row {
++    ordinal: NonZeroU64,
++    source: SourceProgress,
++    solver_only: bool,
++    handoff_only: bool,
++    eligibility: Eligibility,
++    actual: Actual,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
++struct Totals {
++    textures: u64,
++    source: [u64; 4],
++    solver_only: u64,
++    handoff_only: u64,
++    unknown: u64,
++    no_sample: u64,
++    events: u64,
++    by_kind: [u64; FAULT_KINDS],
++    detail_suppressed: u64,
++    dropped_texture_rows: u64,
++    dropped_fault_events: u64,
++    incomplete: bool,
++}
++
++struct Ledger<'a> {
++    run: Run<'a>,
++    totals: Totals,
++    detail: [Option<Fault>; DETAIL_LIMIT],
++    last: Option<NonZeroU64>,
++    stop: Option<StopCode>,
++}
++
++struct Claim<'a,H,L> {
++    inventory: Encounter<'a,H>,
++    captured: Ticket<'a,H,L>,
++}
++
++struct LocalFault<'a,'b,H,L> {
++    claim: &'b Claim<'a,H,L>,
++    job: Ticket<'a,H,L>,
++    current: Ticket<'a,H,L>,
++    event: NonZeroU64,
++    code: LocalCode,
++}
++
++struct QueueFault<'a> {
++    run: Run<'a>,
++    fence: &'a Arc<Fence>,
++    event: NonZeroU64,
++    queue: Queue,
++    observed: Event,
++}
++
++impl CacheGate {
++    // INDEPENDENT of the NTC selector: a Hybrid request cannot turn this on.
++    // Count attempts before work, including a failed worker start/Open, and
++    // don't even evaluate the OFF callback that would resolve a path.
++    fn attempt<T>(self, stage: CacheStep, stats: &mut CacheCounters, start: impl FnOnce() -> T) -> Option<T> {
++        if matches!(self, Self::Off) { return None; }
++        bump(&mut stats.attempts[stage as usize], &mut stats.overflow);
++        Some(start())
++    }
++}
++
++fn bump(v: &mut u64, overflow: &mut bool) {
++    match v.checked_add(1) {
++        Some(next) => *v = next,
++        None => *overflow = true,
++    }
++}
++
++impl Run<'_> {
++    fn matches(self, other: Self) -> bool {
++        Arc::ptr_eq(self.provider,other.provider) && Arc::ptr_eq(self.epoch,other.epoch)
++            && Arc::ptr_eq(self.scope,other.scope)
++    }
++
++    fn current(self, authority: &Authority) -> bool {
++        authority.current(self.provider,self.epoch)
++    }
++}
++
++impl LocalCode {
++    fn wire(self) -> (&'static str,&'static str) {
++        match self {
++            Self::Decode => ("decode","decode-failed"),
++            Self::Allocation => ("upload","allocation-failed"),
++            Self::Upload => ("upload","upload-failed"),
++            Self::Map => ("stream","map-failed"),
++            Self::Io => ("stream","io-failed"),
++            Self::Bind => ("binding","bind-failed"),
++        }
++    }
++}
++
++impl StopCode {
++    fn wire(self) -> &'static str {
++        match self { Self::Removed => "device-removed", Self::Signal => "signal-after-execute", Self::Timeout => "timeout" }
++    }
++}
++
++impl FaultKind {
++    fn index(self) -> usize {
++        match self {
++            Self::Local(code) => code as usize,
++            Self::Queue(queue,code) => 6 + queue as usize * 3 + code as usize,
++        }
++    }
++
++    fn wire(self) -> (&'static str,&'static str) {
++        match self {
++            Self::Local(code) => code.wire(),
++            Self::Queue(queue,code) => (["graphics","compute","copy"][queue as usize],code.wire()),
++        }
++    }
++}
++
++impl<'a> Ledger<'a> {
++    fn start(request: Request, begin: impl FnOnce() -> Run<'a>) -> Option<Self> {
++        if request == Request::Off { return None; }
++        Some(Self { run: begin(), totals: Totals::default(), detail: [None;DETAIL_LIMIT],
++            last: None, stop: None })
++    }
++
++    // Finalize ordered *inventory* entries, not individual requests. The
++    // inventory issuer must deduplicate real aliases before it mints a row.
++    fn texture<H,L,U,R,V>(
++        &mut self, auth: &Authority, input: Texture<'a,'_,H,L,U,R,V>,
++    ) -> Option<(Row, Claim<'a,H,L>)> {
++        let Texture { inventory, live, readback, handoff, diagnostic } = input;
++        if !self.inventory_current(auth,inventory,&live) { return None; }
++        let t = &mut self.totals;
++        if t.textures.checked_add(1) != Some(inventory.ordinal.get()) {
++            t.incomplete = true;
++            return None;
++        }
++        let source = match readback {
++            Readback::Unavailable => SourceProgress::Missing,
++            Readback::Upload(_,None) => SourceProgress::Staged,
++            Readback::Upload(_,Some(_)) => SourceProgress::Partial,
++            Readback::Card(src,partial) if Arc::ptr_eq(src,inventory.original) => {
++                if partial.is_none() && readback.on_card(inventory.original) {
++                    SourceProgress::Submitted
++                } else {
++                    SourceProgress::Partial
++                }
++            }
++            Readback::Card(..) => SourceProgress::Missing,
++        };
++        let solver_only = diagnostic.is_some_and(|r| r.job.matches(&live) && matches!(r.reason,Reason::NoReaderProof(_)));
++        let handoff_only = handoff.is_some_and(|o| o.handed_off && o.job.same_original(&live));
++        let eligibility = if matches!(source,SourceProgress::Staged|SourceProgress::Submitted) {
++            Eligibility::LifetimeUnproven
++        } else {
++            Eligibility::SourceUnproven
++        };
++        // Completely deliberate: neither an upload, CPU readback bookkeeping,
++        // queue signal, scalar completion, handoff, nor Present is a shader sample.
++        // This detached path has no target variant for "BCn sampled" or "NTC sampled".
++        if (auth.blocked.is_some() && self.stop.is_none())
++            || (auth.blocked == Some(Reason::DeviceLost) && self.stop != Some(StopCode::Removed))
++        {
++            // Existing authority knows a failure, but this capture has not
++            // received the corresponding stamped event. Don't invent its stage.
++            t.incomplete = true;
++        }
++        let actual = self.stop.map_or(Actual::Unknown, Actual::NoSample);
++        t.textures = inventory.ordinal.get();
++        self.last = Some(inventory.ordinal);
++        t.source[source as usize] += 1;
++        t.solver_only += u64::from(solver_only);
++        t.handoff_only += u64::from(handoff_only);
++        match actual { Actual::Unknown => t.unknown += 1, Actual::NoSample(_) => t.no_sample += 1 }
++        Some((Row { ordinal: inventory.ordinal, source, solver_only, handoff_only, eligibility, actual },
++              Claim { inventory, captured: live }))
++    }
++
++    fn inventory_current<H,L>(&self, auth: &Authority, entry: Encounter<'a,H>, binding: &Ticket<'a,H,L>) -> bool {
++        self.run.current(auth) && self.run.matches(entry.run)
++            && Arc::ptr_eq(entry.original,binding.hosted)
++            && Arc::ptr_eq(self.run.provider,binding.provider) && Arc::ptr_eq(self.run.epoch,binding.epoch)
++            && super::super::super::parts(binding.key.handle).is_some_and(|(_,generation)|generation != 0)
++    }
++
++    // Capture-time job and read-side current binding must both match the
++    // preceding emitted row. A detached solver result cannot stand in for
++    // this typed trusted observer. A native issuer is still missing.
++    fn local<H,L>(&mut self, auth: &Authority, local: LocalFault<'a,'_,H,L>) -> Option<Fault> {
++        let LocalFault { claim,job,current,event,code } = local;
++        let entry = claim.inventory;
++        if !self.inventory_current(auth,entry,&current) || !claim.captured.matches(&current) || !job.matches(&current) {
++            return None;
++        }
++        if self.last != Some(entry.ordinal) {
++            self.totals.incomplete = true;
++            return None;
++        }
++        self.fault(Some(entry.ordinal),event,FaultKind::Local(code))
++    }
++
++    // All-queue identity is modeled, not yet available from the real Host.
++    // The test provider stamps this event at capture and preserves the
++    // same physical fence. A successful fence observation is not a fault
++    // and will never contribute a sample record.
++    fn queue(&mut self, auth: &Authority, row: QueueFault<'a>) -> Option<Fault> {
++        let QueueFault { run,fence,event,queue,observed } = row;
++        let q = queue as usize;
++        if !self.run.current(auth) || !self.run.matches(run) || !Arc::ptr_eq(fence,&self.run.epoch.fences[q]) {
++            return None;
++        }
++        let reason = match observed {
++            Event::Completed(u64::MAX) | Event::Removed => StopCode::Removed,
++            Event::SignalFailed => StopCode::Signal,
++            Event::Timeout => StopCode::Timeout,
++            Event::Completed(_) => return None,
++        };
++        if self.stop.is_none() || reason == StopCode::Removed {
++            self.stop = Some(reason);
++        }
++        self.fault(None,event,FaultKind::Queue(queue,reason))
++    }
++
++    fn fault(&mut self, ordinal: Option<NonZeroU64>, event: NonZeroU64, kind: FaultKind) -> Option<Fault> {
++        let t = &mut self.totals;
++        if t.events.checked_add(1) != Some(event.get()) {
++            t.incomplete = true;
++            return None;
++        }
++        let fault = Fault { ordinal, event, kind };
++        if let Some(slot) = usize::try_from(t.events).ok().and_then(|i|self.detail.get_mut(i)) {
++            *slot = Some(fault);
++        } else {
++            t.detail_suppressed += 1;
++        }
++        t.events = event.get();
++        t.by_kind[kind.index()] += 1;
++        Some(fault)
++    }
++
++    // Optional serializer, outside the renderer transaction. A broken
++    // sink marks incomplete coverage; it cannot change the render decision.
++    fn write_texture(&mut self, row: Row, sink: &mut impl fmt::Write) -> fmt::Result {
++        let result = row.wire(sink);
++        if result.is_err() {
++            bump(&mut self.totals.dropped_texture_rows, &mut self.totals.incomplete);
++            self.totals.incomplete = true;
++        }
++        result
++    }
++
++    fn write_fault(&mut self, fault: Fault, sink: &mut impl fmt::Write) -> fmt::Result {
++        let result = fault.wire(sink);
++        if result.is_err() {
++            bump(&mut self.totals.dropped_fault_events, &mut self.totals.incomplete);
++            self.totals.incomplete = true;
++        }
++        result
++    }
++
++    fn reconciles(&self, inventory: u64, observed_faults: u64) -> bool {
++        !self.totals.incomplete && self.totals.textures == inventory && self.totals.events == observed_faults
++    }
++}
++
++impl Row {
++    fn wire(self, out: &mut impl fmt::Write) -> fmt::Result {
++        let gate = match self.eligibility { Eligibility::SourceUnproven => "source-unproven", Eligibility::LifetimeUnproven => "lifetime-unproven" };
++        let (outcome, reason) = match self.actual { Actual::Unknown => ("unknown","unobserved"), Actual::NoSample(reason) => ("no-sample",reason.wire()) };
++        writeln!(out,"{{\"type\":\"texture\",\"ordinal\":{},\"gate\":\"{gate}\",\"method\":null,\"outcome\":\"{outcome}\",\"reason\":\"{reason}\"}}",self.ordinal)
++    }
++}
++
++impl Fault {
++    fn wire(self, out: &mut impl fmt::Write) -> fmt::Result {
++        let (stage,code)=self.kind.wire();
++        write!(out,"{{\"type\":\"fault\",\"ordinal\":")?;
++        match self.ordinal { Some(ordinal) => write!(out,"{ordinal}")?, None => out.write_str("null")? }
++        writeln!(out,",\"event\":{},\"stage\":\"{stage}\",\"code\":\"{code}\"}}",self.event)
++    }
++}
++
++#[path = "mip_coverage_instrumentation_tests.rs"]
++mod tests;
+diff --git a/crates/larp-gpu/src/mip_coverage_instrumentation_tests.rs b/crates/larp-gpu/src/mip_coverage_instrumentation_tests.rs
+new file mode 100644
+index 0000000..b8d43ad
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_coverage_instrumentation_tests.rs
+@@ -0,0 +1,282 @@
++use super::*;
++use super::super::{Captured, Current, Device, Diagnostic, Key, Method, Permit, Proposal, inspect};
++use super::super::super::{OriginalCheck, OriginalPublication};
++use super::super::super::super::handle_of;
++
++struct Hosted(u8);
++
++impl OriginalCheck<Hosted, Box<u8>> for Box<u8> {
++    fn complete(&self, _: &Arc<Hosted>, upload: &Box<u8>, _: u16, _: u16) -> bool {
++        **self == 3 && **upload == 2
++    }
++}
++
++struct Fixture {
++    authority: Authority,
++    issuer: Arc<Provider>,
++    epoch: Arc<Domain>,
++    token: Arc<()>,
++    hosted: Arc<Hosted>,
++    landing: Arc<()>,
++}
++
++fn nz(i: u64) -> NonZeroU64 { NonZeroU64::new(i).unwrap() }
++
++impl Fixture {
++    fn new() -> Self {
++        let issuer = Arc::new(Provider);
++        let mut authority = Authority::new(issuer.clone());
++        let epoch = authority.install(&issuer,nz(5),Arc::new(Device),std::array::from_fn(|_|Arc::new(Fence))).unwrap();
++        Self { authority, issuer, epoch, token: Arc::new(()), hosted: Arc::new(Hosted(1)), landing: Arc::new(()) }
++    }
++
++    fn key(&self) -> Ticket<'_,Hosted,()> {
++        Ticket { provider: &self.issuer, epoch: &self.epoch, hosted: &self.hosted,
++            landing: &self.landing, key: Key { ordinal: nz(23), handle: handle_of(2, 19), material: nz(3),
++            mip: 1, slice: 0, source: [1;32], scope: [2;32], permit: Some(Permit {
++                method: Method::Feedback, expected_receipt: [3;32],
++            }) } }
++    }
++
++    fn run(&self) -> Run<'_> {
++        Run { provider: &self.issuer, epoch: &self.epoch, scope: &self.token }
++    }
++
++    fn encounter(&self, n: u64) -> Encounter<'_, Hosted> {
++        Encounter { run: self.run(), original: &self.hosted, ordinal: nz(n) }
++    }
++}
++
++type FakeRowProbe<'a,'b> = Texture<'a,'b,Hosted,(),Box<u8>,Box<u8>,()>;
++fn input<'a,'b>(f: &'a Fixture,n: u64,r: &'b Readback<Hosted,()>) -> FakeRowProbe<'a,'b> {
++    Texture { inventory:f.encounter(n), live:f.key(), readback:r, handoff:None, diagnostic:None }
++}
++
++#[test]
++fn off_does_not_create_ledger_or_touch_any_cache_boundary() {
++    for req in [Request::default(),Request::from(None),Request::from(Some(false))] {
++        assert!(Ledger::start(req, || panic!("OFF allocated capture context")).is_none());
++    }
++    let mut c = CacheCounters::default();
++    for op in [CacheStep::Worker,CacheStep::Probe,CacheStep::Open,CacheStep::Read,CacheStep::Write] {
++        assert!(CacheGate::Off.attempt(op,&mut c,|| panic!("Cache v2 OFF touched a boundary")).is_none());
++        assert_eq!(CacheGate::ExplicitOn.attempt(op,&mut c,|| Some(3)),Some(Some(3)));
++    }
++    assert_eq!(c.attempts,[1,1,1,1,1]);
++    assert!(!c.overflow);
++}
++
++#[test]
++fn exact_native_readback_progress_and_routing_handoff_are_not_a_sample() {
++    let f=Fixture::new();
++    let t=f.key();
++    let rep=inspect(f.authority.plan(Request::Hybrid,t),|| Some(Proposal {
++        binding:t,result:Diagnostic::Suggested(Method::Feedback,[3;32]),
++    })).unwrap();
++    let mut original=Some(Captured::new(t,OriginalPublication::new(&f.hosted,&f.landing,Some(Box::new(2)),Box::new(3))));
++    let out=f.authority.take(Request::Hybrid,t,Some(Current { issuer:&f.issuer,binding:t }),
++        Some(rep),&mut original,&mut super::super::Journal::default());
++    assert!(out.handed_off && original.is_none());
++    let mut r=Readback::Upload((),None);
++    let mut journal=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    {
++        let a=journal.texture(&f.authority, Texture {
++            handoff:Some(&out), diagnostic:Some(&rep), ..input(&f,1,&r)
++        }).unwrap().0;
++        assert_eq!(a.source,SourceProgress::Staged);
++        assert!(a.solver_only && a.handoff_only);
++        assert_eq!((a.eligibility,a.actual),(Eligibility::LifetimeUnproven,Actual::Unknown));
++    }
++    r.submitted(&f.hosted);
++    assert!(r.on_card(&f.hosted));
++    // The existing scalar host proof succeeds nevertheless, not shader/readback evidence.
++    assert!(crate::host::coverage_fence_fact(19,17));
++    assert!(!crate::host::coverage_fence_fact(10,17));
++    assert!(!crate::host::coverage_fence_fact(u64::MAX,17));
++    assert!(!crate::host::coverage_fence_fact(19,0));
++    let b=journal.texture(&f.authority,input(&f,2,&r)).unwrap().0;
++    assert_eq!(b.source,SourceProgress::Submitted);
++    assert_eq!(b.actual,Actual::Unknown);
++    assert_eq!((journal.totals.solver_only,journal.totals.handoff_only,journal.totals.unknown),(1,1,2));
++    let mut wire=String::new();
++    b.wire(&mut wire).unwrap();
++    assert_eq!(wire,"{\"type\":\"texture\",\"ordinal\":2,\"gate\":\"lifetime-unproven\",\"method\":null,\"outcome\":\"unknown\",\"reason\":\"unobserved\"}\n");
++    assert!(journal.reconciles(2,0));
++}
++
++#[test]
++fn compaction_partial_chain_wrong_arc_and_solver_fault_are_not_runtime_faults() {
++    let f=Fixture::new();
++    let t=f.key();
++    let mut journal=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let mut partial=Readback::Upload((),Some(vec![0].into_boxed_slice()));
++    partial.submitted(&f.hosted);
++    let original=journal.texture(&f.authority,input(&f,1,&partial)).unwrap().0;
++    assert_eq!((original.source,original.eligibility,original.actual),(SourceProgress::Partial,Eligibility::SourceUnproven,Actual::Unknown));
++    let h=Arc::new(Hosted(1));
++    assert_eq!(h.0,f.hosted.0);
++    let mut moved=Readback::Upload((),None);
++    moved.submitted(&h);
++    assert!(moved.on_card(&h) && !moved.on_card(&f.hosted));
++    let decline=inspect(f.authority.plan(Request::Hybrid,t),||Some(Proposal{binding:t,result:Diagnostic::DecodeFailure})).unwrap();
++    let v=journal.texture(&f.authority,Texture{diagnostic:Some(&decline),..input(&f,2,&moved)}).unwrap().0;
++    assert_eq!((v.source,v.eligibility,v.actual),(SourceProgress::Missing,Eligibility::SourceUnproven,Actual::Unknown));
++    assert!(!v.solver_only && journal.reconciles(2,0));
++}
++
++#[test]
++fn authoritative_stop_is_global_but_does_not_relabel_foreign_or_successful_fence() {
++    for (q,index) in [(Queue::Graphics,0),(Queue::Compute,1),(Queue::Copy,2)] {
++        for (observed, code) in [(Event::Completed(u64::MAX),StopCode::Removed),
++          (Event::SignalFailed,StopCode::Signal),(Event::Timeout,StopCode::Timeout)] {
++            let f=Fixture::new();
++            let foreign=Fixture::new();
++            let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++            let make=|run,fence,observed,event|QueueFault{run,fence,observed,event,queue:q};
++            assert!(j.queue(&f.authority,make(foreign.run(),&foreign.epoch.fences[index],Event::Removed,nz(1))).is_none());
++            assert!(j.queue(&f.authority,make(f.run(),&f.epoch.fences[(index+1)%3],Event::Removed,nz(1))).is_none());
++            assert!(j.queue(&f.authority,make(f.run(),&f.epoch.fences[index],Event::Completed(19),nz(1))).is_none());
++            let fact=j.queue(&f.authority,make(f.run(),&f.epoch.fences[index],observed,nz(1))).unwrap();
++            assert!(fact.ordinal.is_none());
++            let r=Readback::Card(f.hosted.clone(),None);
++            for n in 1..=3 {
++                let row=j.texture(&f.authority,input(&f,n,&r)).unwrap().0;
++                assert_eq!(row.actual,Actual::NoSample(code));
++                assert_eq!(row.source,SourceProgress::Submitted);
++            }
++            assert_eq!(j.totals.no_sample,3);
++            assert!(j.reconciles(3,1));
++            let (mut wire, mut expected)=(String::new(),String::new());
++            j.write_fault(fact,&mut wire).unwrap();
++            let name=["graphics","compute","copy"][index];
++            let failure=match code { StopCode::Removed=>"device-removed",StopCode::Signal=>"signal-after-execute",StopCode::Timeout=>"timeout"};
++            use std::fmt::Write;
++            writeln!(expected,"{{\"type\":\"fault\",\"ordinal\":null,\"event\":1,\"stage\":\"{name}\",\"code\":\"{failure}\"}}").unwrap();
++            assert_eq!(wire,expected);
++            // Capture is observational, never mutates the render authority.
++            assert!(f.authority.valid(&f.key()));
++        }
++    }
++}
++
++#[test]
++fn detailed_records_cap_without_capping_inventory_or_faults() {
++    let f=Fixture::new();
++    let t=f.key();
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let r=Readback::Unavailable;
++    let codes=[LocalCode::Decode,LocalCode::Allocation,LocalCode::Upload,LocalCode::Map,LocalCode::Io,LocalCode::Bind];
++    for n in 1..=1024u64 {
++        let (_,claim)=j.texture(&f.authority,input(&f,n,&r)).unwrap();
++        assert!(j.local(&f.authority,LocalFault {
++            claim:&claim,job:t,current:t,event:nz(n),code:codes[(n as usize-1)%codes.len()],
++        }).is_some());
++    }
++    assert!(j.reconciles(1024,1024));
++    assert!(!j.reconciles(1025,1024) && !j.reconciles(1024,1025));
++    assert_eq!(j.totals.source,[1024,0,0,0]);
++    assert_eq!(j.totals.by_kind[..6],[171,171,171,171,170,170]);
++    assert_eq!(j.detail.iter().flatten().count(),DETAIL_LIMIT);
++    assert_eq!(j.totals.detail_suppressed,1024-DETAIL_LIMIT as u64);
++    let mut wire=String::new();
++    j.detail[0].unwrap().wire(&mut wire).unwrap();
++    assert_eq!(wire,"{\"type\":\"fault\",\"ordinal\":1,\"event\":1,\"stage\":\"decode\",\"code\":\"decode-failed\"}\n");
++}
++
++#[test]
++fn foreign_run_texture_replay_and_event_gaps_never_count_as_valid_complete() {
++    let f=Fixture::new();
++    let other=Fixture::new();
++    let r=Readback::Upload((),None);
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let foreign=input(&other,1,&r);
++    assert!(j.texture(&other.authority,foreign).is_none());
++    let exact=f.key();
++    let wrong=Ticket{hosted:&other.hosted,..exact};
++    assert!(j.texture(&f.authority,Texture{live:wrong,..input(&f,1,&r)}).is_none());
++    let (_,claim)=j.texture(&f.authority,input(&f,1,&r)).unwrap();
++    let l=LocalFault{claim:&claim,job:wrong,current:exact,event:nz(1),code:LocalCode::Bind};
++    assert!(j.local(&f.authority,l).is_none());
++    assert!(j.reconciles(1,0));
++    assert!(j.texture(&f.authority,input(&f,1,&r)).is_none());
++    assert!(j.totals.incomplete && !j.reconciles(1,0));
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let (_,claim)=j.texture(&f.authority,input(&f,1,&r)).unwrap();
++    let l=LocalFault{claim:&claim,job:exact,current:exact,event:nz(2),code:LocalCode::Bind};
++    assert!(j.local(&f.authority,l).is_none());
++    assert!(j.totals.incomplete && !j.reconciles(1,0));
++}
++
++#[test]
++fn reporting_failure_does_not_mutate_handoff_or_count_as_sampling() {
++    struct Closed;
++    impl fmt::Write for Closed {
++        fn write_str(&mut self, _: &str) -> fmt::Result { Err(fmt::Error) }
++    }
++    let f=Fixture::new();
++    let r=Readback::Unavailable;
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let row=j.texture(&f.authority,input(&f,1,&r)).unwrap().0;
++    assert!(j.write_texture(row,&mut Closed).is_err());
++    assert_eq!(j.totals.dropped_texture_rows,1);
++    assert_eq!(j.totals.textures,1);
++    assert!(!j.reconciles(1,0));
++    assert!(f.authority.valid(&f.key()));
++    assert_eq!(row.actual,Actual::Unknown);
++}
++
++#[test]
++fn fresh_incarnation_and_capture_identity_ignore_old_faults() {
++    let mut f=Fixture::new();
++    let old_epoch=f.epoch.clone();
++    let old_scope=f.token.clone();
++    let stale_at=Run { provider:&f.issuer,epoch:&old_epoch,scope:&old_scope };
++    let choose=|_| Arc::new(Fence);
++    let _mid=f.authority.install(&f.issuer,nz(6),Arc::new(Device),std::array::from_fn(choose)).unwrap();
++    f.epoch=f.authority.install(&f.issuer,nz(7),old_epoch.device.clone(),old_epoch.fences.clone()).unwrap();
++    f.token=Arc::new(());
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    for run in [stale_at,Run{scope:&old_scope,..f.run()}] {
++        assert!(j.queue(&f.authority,QueueFault {
++            run,fence:&old_epoch.fences[2],event:nz(1),queue:Queue::Copy,observed:Event::Removed,
++        }).is_none());
++    }
++    let r=Readback::Upload((),None);
++    let row=j.texture(&f.authority,input(&f,1,&r)).unwrap().0;
++    assert_eq!(row.actual,Actual::Unknown);
++    assert!(j.reconciles(1,0));
++}
++
++#[test]
++fn known_removal_without_matching_queue_capture_is_incomplete_not_a_minted_sample() {
++    let mut f=Fixture::new();
++    assert!(f.authority.observe(&f.issuer,&f.epoch,Queue::Copy,&f.epoch.fences[2],Event::Removed));
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let r=Readback::Card(f.hosted.clone(),None);
++    let out=j.texture(&f.authority,input(&f,1,&r)).unwrap().0;
++    assert_eq!(out.actual,Actual::Unknown);
++    assert!(!j.reconciles(1,0));
++    assert!(j.totals.incomplete);
++}
++
++#[test]
++fn python_interop_wire_rows_come_from_same_instrumentation() {
++    let f=Fixture::new();
++    let mut j=Ledger::start(Request::Hybrid,||f.run()).unwrap();
++    let stock=Readback::Card(f.hosted.clone(),None);
++    let (a,t)=j.texture(&f.authority,input(&f,1,&stock)).unwrap();
++    let decode=j.local(&f.authority,LocalFault {
++        claim:&t,job:f.key(),current:f.key(),event:nz(1),code:LocalCode::Decode,
++    }).unwrap();
++    let stopped=j.queue(&f.authority,QueueFault {
++        run:f.run(),fence:&f.epoch.fences[2],event:nz(2),queue:Queue::Copy,observed:Event::Timeout,
++    }).unwrap();
++    let (b,_)=j.texture(&f.authority,input(&f,2,&stock)).unwrap();
++    let mut out=String::new();
++    j.write_texture(a,&mut out).unwrap();
++    j.write_fault(decode,&mut out).unwrap();
++    j.write_fault(stopped,&mut out).unwrap();
++    j.write_texture(b,&mut out).unwrap();
++    assert!(j.reconciles(2,2));
++    for line in out.lines() { println!("COVERAGE_TEST_ONLY {line}"); }
++}
+diff --git a/crates/larp-gpu/src/mip_route_policy.rs b/crates/larp-gpu/src/mip_route_policy.rs
+index 5599a6f..6961843 100644
+--- a/crates/larp-gpu/src/mip_route_policy.rs
++++ b/crates/larp-gpu/src/mip_route_policy.rs
+@@ -41,7 +41,7 @@ struct Provider;
+ struct Device;
+ struct Fence;
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Queue { Graphics, Compute, Copy }
+ enum Event { Completed(u64), Removed, Timeout, SignalFailed }
+ 
+@@ -359,3 +359,8 @@ fn inspect<'a, H, L>(
+ #[cfg(test)]
+ #[path = "mip_route_policy_tests.rs"]
+ mod tests;
++
++// Detached observation only: not compiled into non-test builds.
++#[cfg(test)]
++#[path = "mip_coverage_instrumentation.rs"]
++mod instrumentation;

@@ -1,0 +1,692 @@
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+index 631cefa..3c32ed8 100644
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -32,6 +32,7 @@ tracing.workspace = true
+ 
+ [features]
+ replay = ["larp-gpu/replay"]
++v8-ntc-runtime-preflight = ["larp-gpu/v8-ntc-runtime-preflight"]
+ # Debug-level logs and the debugging switches (frame capture, stack dumps,
+ # the host debug layer, scripted keys). Off in a plain release build.
+ diagnostics = [
+diff --git a/apps/larp/src/mips.rs b/apps/larp/src/mips.rs
+index 9285a9e..9ed87a2 100644
+--- a/apps/larp/src/mips.rs
++++ b/apps/larp/src/mips.rs
+@@ -1634,7 +1634,7 @@ fn finish_readback(t: &At, item: usize) {
+ /// What `tex_create_d3d_resource` does with the handle is the title's own;
+ /// once it has returned the layer is told whether the memory field names
+ /// the handle (a handle nothing names is released there by the layer).
+-extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
++extern "system" fn init_loaded<const PREFLIGHT: bool>(texture: u64, map: u64) -> u64 {
+     let t = at();
+     let c = &t.m.calls;
+     let tex = texture as usize;
+@@ -1683,13 +1683,22 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+             let mut desc = Block::<56>::new();
+             t.d3d_desc(&mut desc, tex + 0x38, bind);
+             let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
+-            Some(layer::hand_out_loaded(&layer::Loaded {
++            let placed = layer::Loaded {
+                 texture: tex,
+                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
+                 memory: memory as usize,
+                 size: u64::from(size),
+                 row_prefix_len: (rows * words * 4) as usize,
+-            }))
++            };
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            let handle = if PREFLIGHT {
++                layer::hand_out_loaded_v8_preflight(&placed)
++            } else {
++                layer::hand_out_loaded(&placed)
++            };
++            #[cfg(not(feature = "v8-ntc-runtime-preflight"))]
++            let handle = layer::hand_out_loaded(&placed);
++            Some(handle)
+         };
+         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
+         let mut placement = Block::<48>::new();
+@@ -2645,7 +2654,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+         ("desc_write_texture_srv", &m.write_view, write_view as *const () as usize),
+         ("desc_rewrite_texture_srv_mip_range", &m.rewrite_view, rewrite_view as *const () as usize),
+         ("tex_hashed_texture_readback_once_q", &m.readback_once, readback_once as *const () as usize),
+-        ("tex_init_loaded_q", &m.init_loaded, init_loaded as *const () as usize),
++        ("tex_init_loaded_q", &m.init_loaded, init_loaded::<false> as *const () as usize),
+         ("tex_release", &m.release, release as *const () as usize),
+         ("tex_bc_readback_sync_level0_q", &m.bc_level0, bc_level0 as *const () as usize),
+         ("tex_wind_entry_level_readbacks_create_q", &m.wind_levels, wind_levels as *const () as usize),
+@@ -2679,6 +2688,14 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+             site.rva
+         ));
+     }
++    // After both exact image/entry checks, choose a monomorphic handler once.
++    // The false handler and ordinary placements have no per-texture mode lookup.
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    if layer::select_v8_loaded_texture_preflight() {
++        let loaded = replacements.iter_mut().find(|(name, _, _)| *name == "tex_init_loaded_q")
++            .expect("validated loaded texture hook");
++        loaded.2 = init_loaded::<true> as *const () as usize;
++    }
+     let _ = AT.set(At { m, base });
+     for (name, site, hook) in sites {
+         // SAFETY: a direct call of this exact image, compared above; the
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index 248a03a..38ee791 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -42,6 +42,8 @@ diagnostics = []
+ replay = []
+ # Source-only CPU upload seam. No runtime NTC candidate is available.
+ v8-texture-route-seam = []
++# Private loaded-texture metadata preflight; never enables a GPU/cache provider.
++v8-ntc-runtime-preflight = []
+ # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+ aftermath = []
+ 
+diff --git a/crates/larp-gpu/src/mip_ntc_admission.rs b/crates/larp-gpu/src/mip_ntc_admission.rs
+new file mode 100644
+index 0000000..2885841
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_ntc_admission.rs
+@@ -0,0 +1,101 @@
++//! Metadata-only admission for the opt-in loaded-texture path. No decoded candidate or bind authority.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use std::ffi::OsStr;
++
++pub(super) fn requested(value: Option<&OsStr>) -> bool {
++    value == Some(OsStr::new("1"))
++}
++
++pub(super) struct ShapeBits {
++    pub(super) only_2d: bool,
++    pub(super) one_slice: bool,
++    pub(super) sample_count_one: bool,
++    pub(super) read_only: bool,
++    pub(super) bcn: bool,
++    pub(super) consistent: bool,
++    pub(super) width: u32,
++    pub(super) height: u32,
++    pub(super) mips: u16,
++}
++
++/// A possible BCn control, *not* NTC format, sampler, material or quality eligibility.
++pub(super) fn plausible(s: &ShapeBits) -> bool {
++    let edge = s.width.max(s.height);
++    s.only_2d && s.one_slice && s.sample_count_one && s.read_only && s.bcn && s.consistent
++        && (1..=16_384).contains(&s.width) && (1..=16_384).contains(&s.height)
++        && (1..=32 - edge.leading_zeros()).contains(&u32::from(s.mips))
++}
++
++/// Copies only descriptive facts. No addresses, D3D interfaces, descriptor/DLL/cache paths,
++/// transient bytes, or authorization can cross this CPU advisory interface.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) struct Source {
++    pub(super) format: i32,
++    pub(super) width: u32,
++    pub(super) height: u32,
++    pub(super) mips: u16,
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum OriginalPhase {
++    Deferred,
++    Incomplete,
++    Complete(Source), // original inline upload pieces only, never terminal fence/sample
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Input {
++    MissingOriginal,
++    Stale,
++    NotApplicable,
++    Original(OriginalPhase),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(usize)]
++pub(super) enum Reason {
++    MissingOriginal,
++    Stale,
++    NotApplicable,
++    WaitingForOriginal,
++    IncompleteOriginal,
++    ProviderUnavailable,
++    ProviderRejectedTexture,
++    AwaitingRendererEvidence,
++}
++pub(super) const N_REASONS: usize = Reason::AwaitingRendererEvidence as usize + 1;
++
++/// Deliberately only negative/pending states. A later real provider must be separately
++/// compiled and approved alongside native custody; there is no registration or loader.
++#[derive(Clone, Copy)]
++#[allow(dead_code)] // Graph boundary, not a provider in the shipped variant.
++pub(super) enum CandidateState { LocalRejected, Pending }
++
++pub(super) trait CandidateSource {
++    fn consider(&self, source: Source) -> CandidateState;
++}
++
++pub(super) struct Gate<'a> {
++    provider: Option<&'a dyn CandidateSource>,
++}
++
++pub(super) fn choose<'a>(on: bool, provider: impl FnOnce() -> Option<&'a dyn CandidateSource>) -> Option<Gate<'a>> {
++    on.then(|| Gate { provider: provider() })
++}
++
++impl Gate<'_> {
++    pub(super) fn classify(&self, input: Input) -> Reason {
++        match input {
++            Input::MissingOriginal => Reason::MissingOriginal,
++            Input::Stale => Reason::Stale,
++            Input::NotApplicable => Reason::NotApplicable,
++            Input::Original(OriginalPhase::Deferred) => Reason::WaitingForOriginal,
++            Input::Original(OriginalPhase::Incomplete) => Reason::IncompleteOriginal,
++            Input::Original(OriginalPhase::Complete(source)) => match self.provider.map(|p| p.consider(source)) {
++                None => Reason::ProviderUnavailable,
++                Some(CandidateState::LocalRejected) => Reason::ProviderRejectedTexture,
++                Some(CandidateState::Pending) => Reason::AwaitingRendererEvidence,
++            },
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/mip_ntc_admission_tests.rs b/crates/larp-gpu/src/mip_ntc_admission_tests.rs
+new file mode 100644
+index 0000000..fbd40e2
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_ntc_admission_tests.rs
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++use super::mip_ntc_admission::*;
++use std::cell::Cell;
++use std::ffi::OsStr;
++
++const EXACT: ShapeBits = ShapeBits {
++    only_2d: true, one_slice: true, sample_count_one: true, read_only: true, bcn: true,
++    consistent: true, width: 512, height: 256, mips: 10,
++};
++const SOURCE: Source = Source { format: 80, width: 512, height: 256, mips: 10 };
++
++struct Provider(Cell<u64>);
++impl CandidateSource for Provider {
++    fn consider(&self, source: Source) -> CandidateState {
++        self.0.set(self.0.get()+1);
++        if source.width == 512 { CandidateState::LocalRejected } else { CandidateState::Pending }
++    }
++}
++
++#[test]
++fn request_is_exact_default_off_with_no_activation_for_partial_values() {
++    assert_eq!(N_REASONS, 8);
++    assert!(!requested(None));
++    for v in ["0","true","on","enabled","01"," 1","1 ","1;cache=on","bcn",""] {
++        assert!(!requested(Some(OsStr::new(v))),"{v:?}");
++    }
++    assert!(requested(Some(OsStr::new("1"))));
++}
++
++#[test]
++fn boot_off_and_missing_provider_do_not_touch_an_external_source() {
++    let calls=Cell::new(0);
++    let resolve=||{calls.set(calls.get()+1);None};
++    assert!(choose(false,resolve).is_none());
++    assert_eq!(calls.get(),0);
++    let gate=choose(true,resolve).unwrap();
++    assert_eq!(calls.get(),1);
++    assert_eq!(gate.classify(Input::Original(OriginalPhase::Complete(SOURCE))), Reason::ProviderUnavailable);
++    assert_eq!(gate.classify(Input::Original(OriginalPhase::Deferred)), Reason::WaitingForOriginal);
++    assert_eq!(gate.classify(Input::Original(OriginalPhase::Incomplete)), Reason::IncompleteOriginal);
++    assert_eq!(gate.classify(Input::MissingOriginal), Reason::MissingOriginal);
++    assert_eq!(gate.classify(Input::NotApplicable), Reason::NotApplicable);
++    assert_eq!(gate.classify(Input::Stale), Reason::Stale);
++}
++
++#[test]
++fn only_native_looking_cpu_complete_source_is_considered_and_failure_is_local() {
++    let provider=Provider(Cell::new(0));
++    let g=choose(true,||Some(&provider)).unwrap();
++    for input in [Input::MissingOriginal,Input::NotApplicable,Input::Stale,
++                  Input::Original(OriginalPhase::Deferred),Input::Original(OriginalPhase::Incomplete)] {
++        let _=g.classify(input);
++    }
++    assert_eq!(provider.0.get(),0);
++    assert_eq!(g.classify(Input::Original(OriginalPhase::Complete(SOURCE))),Reason::ProviderRejectedTexture);
++    let other=Source { width: 1024, ..SOURCE };
++    assert_eq!(g.classify(Input::Original(OriginalPhase::Complete(other))),Reason::AwaitingRendererEvidence);
++    assert_eq!(provider.0.get(),2);
++}
++
++#[test]
++fn unknown_or_invalid_shape_never_reaches_probe() {
++    assert!(plausible(&EXACT));
++    for bad in [ShapeBits { only_2d: false, ..EXACT },ShapeBits { one_slice: false, ..EXACT },
++                ShapeBits { sample_count_one: false, ..EXACT },ShapeBits { read_only: false, ..EXACT },
++                ShapeBits { bcn: false, ..EXACT },ShapeBits { consistent: false, ..EXACT },
++                ShapeBits {width: 0,..EXACT},ShapeBits {height:0,..EXACT},ShapeBits {mips:0,..EXACT},
++                ShapeBits {mips:11,..EXACT}] {
++        assert!(!plausible(&bad));
++    }
++}
+diff --git a/crates/larp-gpu/src/mip_ntc_preflight.rs b/crates/larp-gpu/src/mip_ntc_preflight.rs
+new file mode 100644
+index 0000000..aaa8926
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_ntc_preflight.rs
+@@ -0,0 +1,94 @@
++//! Lives at the real loaded handle's insertion. This observer is not descriptor selection.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use super::{Hosted, Mips, Readback, mip_ntc_admission as admission, record_ref};
++use larp_formats::texture::Dimension;
++use std::sync::Arc;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use windows::Win32::Graphics::Direct3D12::*;
++
++pub(super) const REQUEST: &str = "ABCENT_NTC_PREFLIGHT_V1";
++static SELECTED: OnceLock<bool> = OnceLock::new();
++#[derive(Clone, Copy, Debug)]
++#[repr(usize)]
++pub(super) enum Stage { Placement, DeferredUpload }
++static COUNTS: [[AtomicU64; admission::N_REASONS]; 2] =
++    [const { [const { AtomicU64::new(0) }; admission::N_REASONS] }; 2];
++
++pub(super) fn select_for_install() -> bool {
++    *SELECTED.get_or_init(|| {
++        let on = admission::requested(std::env::var_os(REQUEST).as_deref());
++        if on {
++            tracing::info!(
++                request = "hybrid", effective = "original", actual_sample = "unknown",
++                cache_v2_connected = false, scope = "loaded-texture-placement", reason = "provider-unavailable",
++                "Abcent texture preflight: advisory only"
++            );
++        }
++        on
++    })
++}
++
++pub(super) fn enabled() -> bool { SELECTED.get().copied() == Some(true) }
++
++/// Called inside the existing registry transaction only by the chosen opt-in hook.
++/// Copy just observations after authenticating the slot/generation and exact original
++/// Arc. No provider, locks, I/O, new COM calls, or selector edits are made here.
++pub(super) fn observe_locked(
++    mips: &Mips,
++    handle: u64,
++    expected: Option<&Arc<Hosted>>,
++    bytes: usize,
++) -> admission::Input {
++    use admission::{Input, OriginalPhase as Phase, ShapeBits, Source};
++    let Ok(r) = record_ref(mips, handle) else { return Input::Stale };
++    let Some(loading) = &r.loaded else { return Input::Stale };
++    if bytes == 0 { return Input::MissingOriginal; }
++    let Some((_, shape, actual)) = &r.shown else { return Input::MissingOriginal };
++    if !expected.is_some_and(|h| Arc::ptr_eq(h, actual)) { return Input::Stale; }
++
++    let desc = actual.desc(); // metadata accessor; never call texture(), footprints(), or Host
++    let layout = shape.layout();
++    let resource_family = desc.Format.0;
++    let flags = desc.Flags;
++    let shape_only = ShapeBits {
++        only_2d: desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && layout.desc.dimension == Dimension::Tex2d,
++        one_slice: desc.DepthOrArraySize == 1 && layout.slices == 1 && layout.desc.depth == 1,
++        sample_count_one: desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0 && layout.desc.samples == 1,
++        read_only: flags == D3D12_RESOURCE_FLAG_NONE,
++        bcn: matches!(resource_family, 70..=84 | 94..=99) && layout.desc.block == 4,
++        consistent: desc.Width == u64::from(layout.desc.width)
++            && desc.Height == layout.desc.height
++            && u32::from(desc.MipLevels) == layout.desc.mips,
++        width: layout.desc.width, height: desc.Height, mips: desc.MipLevels,
++    };
++    if !admission::plausible(&shape_only) { return Input::NotApplicable; }
++    if u64::try_from(bytes).ok().is_none_or(|n| n < layout.size) {
++        return Input::Original(Phase::Incomplete);
++    }
++
++    match &loading.readback {
++        Readback::Unavailable if loading.landing.is_some() => Input::Original(Phase::Deferred),
++        Readback::Upload(_, None) if loading.landing.is_none() => Input::Original(Phase::Complete(Source {
++            format: resource_family, width: shape_only.width, height: shape_only.height, mips: shape_only.mips,
++        })),
++        Readback::Card(..) => Input::Stale, // not observable at this insertion; don't reinterpret submit as sample
++        _ => Input::Original(Phase::Incomplete),
++    }
++}
++
++/// Outside registry lock. The real provider remains deliberately absent. No
++/// per-material record, cache access, loader, descriptor choice, or event receipt.
++pub(super) fn note(stage: Stage, input: admission::Input) {
++    let Some(gate) = admission::choose(enabled(), || None) else { return };
++    let reason = gate.classify(input);
++    let count = COUNTS[stage as usize][reason as usize].fetch_update(Relaxed, Relaxed, |n| n.checked_add(1));
++    if let Ok(before) = count
++        && (before == 0 || (before + 1) % 4096 == 0)
++    {
++        tracing::info!(
++            ?stage, ?reason, seen_stage_observations_with_reason = before+1, effective = "original",
++            actual_sample = "unknown", "Abcent: loaded-texture preflight, not coverage"
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 08b0f6f..23cab28 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -252,6 +252,18 @@ mod mip_cpu_route;
+ #[path = "mip_loaded_route.rs"]
+ mod mip_loaded_route;
+ 
++#[cfg(any(test, feature = "v8-ntc-runtime-preflight"))]
++#[path = "mip_ntc_admission.rs"]
++mod mip_ntc_admission;
++
++#[cfg(test)]
++#[path = "mip_ntc_admission_tests.rs"]
++mod mip_ntc_admission_tests;
++
++#[cfg(feature = "v8-ntc-runtime-preflight")]
++#[path = "mip_ntc_preflight.rs"]
++mod mip_ntc_preflight;
++
+ /// The bit every handle has set and no address has.
+ pub const HANDLE: u64 = 1 << 62;
+ 
+@@ -2875,7 +2887,29 @@ thread_local! {
+ /// At the end of the place the title's source pages may be given up, so the
+ /// worker owns the snapshot. If it cannot be staged, detiling runs inline.
+ /// The texture rests in shader-read and copy-source states. Never returns 0.
++#[inline]
+ pub fn hand_out_loaded(l: &Loaded) -> u64 {
++    hand_out_loaded_impl::<false>(l)
++}
++
++/// Select the private metadata observer once, at confirmed title-hook install.
++/// Request is not a GPU capability and this does not initialize the host/cache.
++#[cfg(feature = "v8-ntc-runtime-preflight")]
++pub fn select_v8_loaded_texture_preflight() -> bool {
++    mip_ntc_preflight::select_for_install()
++}
++
++/// Loaded placement variant for the explicitly selected hook. Always produces
++/// the same original resource/descriptor path: this reports advisory states only.
++#[cfg(feature = "v8-ntc-runtime-preflight")]
++pub fn hand_out_loaded_v8_preflight(l: &Loaded) -> u64 {
++    if !mip_ntc_preflight::enabled() {
++        return hand_out_loaded(l);
++    }
++    hand_out_loaded_impl::<true>(l)
++}
++
++fn hand_out_loaded_impl<const PREFLIGHT: bool>(l: &Loaded) -> u64 {
+     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
+     add(LOADED_HANDED, 1);
+     let key = crate::resource::placed_desc_key(&l.desc);
+@@ -2950,8 +2984,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+             )
+         });
+     }
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    let mut observation = None;
+     let handle = with_mips(|m| {
+         let handle = insert(m, record);
++        #[cfg(feature = "v8-ntc-runtime-preflight")]
++        if PREFLIGHT {
++            observation = Some(mip_ntc_preflight::observe_locked(m, handle, hosted.as_ref(), bytes.len()));
++        }
+         if handle != HANDLE
+             && has_bytes
+             && let (Some(shape), Some(hosted)) = (shape, hosted)
+@@ -2967,13 +3007,17 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+         }
+         handle
+     });
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    if PREFLIGHT && let Some(input) = observation {
++        mip_ntc_preflight::note(mip_ntc_preflight::Stage::Placement, input);
++    }
+     if handle != HANDLE {
+         if let Some(job) = job {
+-            match send_loaded_detile(handle, job) {
++            match send_loaded_detile::<PREFLIGHT>(handle, job) {
+                 Ok(()) => add(DEFERRED, 1),
+                 Err(job) => {
+                     add(FALLBACK, 1);
+-                    run_loaded_detile(handle, job);
++                    run_loaded_detile::<PREFLIGHT>(handle, job);
+                 }
+             }
+         }
+@@ -3035,16 +3079,25 @@ struct LoadedDetile {
+     landing: Arc<Landing>,
+ }
+ 
+-fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+-    static WORKER: OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>> = OnceLock::new();
+-    let sender = WORKER.get_or_init(|| {
++fn send_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
++    // A static in a generic function is shared across monomorphizations, so
++    // use distinct cells. Only the installed title handler starts its worker.
++    type Worker = OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>>;
++    static WORKER: Worker = OnceLock::new();
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    static PREFLIGHT_WORKER: Worker = OnceLock::new();
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    let worker = if PREFLIGHT { &PREFLIGHT_WORKER } else { &WORKER };
++    #[cfg(not(feature = "v8-ntc-runtime-preflight"))]
++    let worker = &WORKER;
++    let sender = worker.get_or_init(|| {
+         let (send, receive) = mpsc::channel();
+         match std::thread::Builder::new().name("larp-detile".into()).spawn(move || {
+             if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
+                 tracing::warn!("mips: detile worker frame-thread setup panicked");
+             }
+             for (handle, job) in receive {
+-                run_loaded_detile(handle, job);
++                run_loaded_detile::<PREFLIGHT>(handle, job);
+             }
+         }) {
+             Ok(_) => Some(send),
+@@ -3060,35 +3113,43 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
+     }
+ }
+ 
+-fn run_loaded_detile(handle: u64, job: LoadedDetile) {
++fn run_loaded_detile<const PREFLIGHT: bool>(handle: u64, job: LoadedDetile) {
+     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
+             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.bytes);
+-            publish_loaded_detile(
++            publish_loaded_detile::<PREFLIGHT>(
+                 handle, &job.hosted,
+-                #[cfg(feature = "v8-texture-route-seam")]
++                #[cfg(any(feature = "v8-texture-route-seam", feature = "v8-ntc-runtime-preflight"))]
+                 &job.landing,
++                #[cfg(feature = "v8-ntc-runtime-preflight")]
++                if PREFLIGHT { job.snapshot.bytes.len() } else { 0 },
+                 upload, readback,
+             );
+         }
+     }));
+     if finished.is_err() {
+         tracing::warn!(handle, "mips: loaded texture detiling panicked");
+-        publish_loaded_detile(
++        publish_loaded_detile::<PREFLIGHT>(
+             handle, &job.hosted,
+-            #[cfg(feature = "v8-texture-route-seam")]
++            #[cfg(any(feature = "v8-texture-route-seam", feature = "v8-ntc-runtime-preflight"))]
+             &job.landing,
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            if PREFLIGHT { job.snapshot.bytes.len() } else { 0 },
+             None, Readback::Unavailable,
+         );
+     }
+     job.landing.finish();
+ }
+ 
+-fn publish_loaded_detile(
++fn publish_loaded_detile<const PREFLIGHT: bool>(
+     handle: u64, hosted: &Arc<Hosted>,
+-    #[cfg(feature = "v8-texture-route-seam")] landing: &Arc<Landing>,
++    #[cfg(any(feature = "v8-texture-route-seam", feature = "v8-ntc-runtime-preflight"))]
++    landing: &Arc<Landing>,
++    #[cfg(feature = "v8-ntc-runtime-preflight")] source_bytes: usize,
+     upload: Option<Op>, readback: Readback<Hosted, Unsent>,
+ ) {
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    let mut observation = mip_ntc_admission::Input::Stale;
+     #[cfg(feature = "v8-texture-route-seam")]
+     let mut original = Some(mip_loaded_route::OriginalPublication::new(hosted, landing, upload, readback));
+     #[cfg(feature = "v8-texture-route-seam")]
+@@ -3098,6 +3159,10 @@ fn publish_loaded_detile(
+             && let Some(loading) = r.loaded.as_mut()
+             && loading.landing.is_some()
+         {
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            let observe_exact_landing = PREFLIGHT
++                && loading.landing.as_ref().is_some_and(|live| Arc::ptr_eq(live, landing))
++                && r.shown.as_ref().is_some_and(|(_, _, live)| Arc::ptr_eq(live, hosted));
+             #[cfg(feature = "v8-texture-route-seam")]
+             let (upload, readback) = {
+                 let Some(live_landing) = loading.landing.as_ref() else { return };
+@@ -3129,10 +3194,18 @@ fn publish_loaded_detile(
+                 loading.landing = None;
+             }
+             queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
++            #[cfg(feature = "v8-ntc-runtime-preflight")]
++            if observe_exact_landing {
++                observation = mip_ntc_preflight::observe_locked(m, handle, Some(hosted), source_bytes);
++            }
+         }
+     });
+     #[cfg(feature = "v8-texture-route-seam")]
+     drop((original, retired));
++    #[cfg(feature = "v8-ntc-runtime-preflight")]
++    if PREFLIGHT {
++        mip_ntc_preflight::note(mip_ntc_preflight::Stage::DeferredUpload, observation);
++    }
+ }
+ 
+ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
+diff --git a/launcher/src-tauri/Cargo.toml b/launcher/src-tauri/Cargo.toml
+index 311d4fe..8a56727 100644
+--- a/launcher/src-tauri/Cargo.toml
++++ b/launcher/src-tauri/Cargo.toml
+@@ -8,6 +8,8 @@ edition = "2024"
+ [features]
+ r1-portable = []
+ v8-ntc-preference = []
++# Explicit companion to the private renderer's source-only advisory mode.
++v8-ntc-runtime-preflight = ["v8-ntc-preference"]
+ 
+ [build-dependencies]
+ tauri-build = { version = "2", features = [] }
+diff --git a/launcher/src-tauri/src/ntc_preference.rs b/launcher/src-tauri/src/ntc_preference.rs
+index b6d94aa..89f227f 100644
+--- a/launcher/src-tauri/src/ntc_preference.rs
++++ b/launcher/src-tauri/src/ntc_preference.rs
+@@ -1,4 +1,4 @@
+-//! V8 launcher intent only. Renderer, process environment and ordinary caches are not inputs.
++//! V8 launcher intent only. A private Play-build may pass a one-bit advisory request; effective state is not read from it.
+ use std::{
+     fs::{self, File, Metadata},
+     io::{ErrorKind, Read},
+@@ -173,6 +173,24 @@ pub fn load(root: &Path) -> Status {
+     Status::original(file(root).and_then(|path| read_here(&path)).ok())
+ }
+ 
++#[cfg(any(test, all(windows, feature = "v8-ntc-runtime-preflight")))]
++fn apply_play_request(
++    child: &mut std::process::Command,
++    play: bool,
++    read_saved: impl FnOnce() -> Option<bool>,
++) {
++    use crate::platform::V8_NTC_PREFLIGHT_ENV as KEY;
++    child.env_remove(KEY);
++    if play && read_saved() == Some(true) {
++        child.env(KEY, "1");
++    }
++}
++
++#[cfg(all(windows, feature = "v8-ntc-runtime-preflight"))]
++pub(crate) fn apply_runtime_request(child: &mut std::process::Command, base: &Path, play: bool) {
++    apply_play_request(child, play, || load(base).requested);
++}
++
+ pub fn set(root: &Path, requested: bool) -> Result<Status> {
+     let path = file(root)?;
+     let previous = read_here(&path)?;
+@@ -188,6 +206,27 @@ pub fn set(root: &Path, requested: bool) -> Result<Status> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_a_valid_explicit_play_request_is_forwarded_never_effective_or_cache() {
++        use crate::platform::V8_NTC_PREFLIGHT_ENV as KEY;
++        let mut child = std::process::Command::new("not-executed");
++        child.env(KEY, "stale");
++        apply_play_request(&mut child, false, || panic!("non-Play may not read the preference"));
++        let read = |cmd: &std::process::Command| {
++            assert_eq!(cmd.get_envs().count(), 1);
++            cmd.get_envs().find(|(name, _)| *name == KEY).map(|(_, v)| v.map(|v| v.to_os_string()))
++        };
++        assert_eq!(read(&child), Some(None));
++        for v in [None, Some(false)] {
++            apply_play_request(&mut child, true, || v);
++            assert_eq!(read(&child), Some(None));
++        }
++        apply_play_request(&mut child, true, || Some(true));
++        assert_eq!(read(&child), Some(Some("1".into())));
++        apply_play_request(&mut child, false, || panic!("no file read here"));
++        assert_eq!(read(&child), Some(None));
++    }
++
+     #[test]
+     fn fresh_off_writes_nothing_and_only_explicit_preference_is_persisted() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/launcher/src-tauri/src/platform/mod.rs b/launcher/src-tauri/src/platform/mod.rs
+index 689b0ca..5884041 100644
+--- a/launcher/src-tauri/src/platform/mod.rs
++++ b/launcher/src-tauri/src/platform/mod.rs
+@@ -25,6 +25,8 @@ pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
+ // This separately tested Windows package must not auto-replace itself with upstream.
+ pub(crate) const R1_PORTABLE: bool = cfg!(all(windows, feature = "r1-portable"));
+ pub(crate) const V8_APP_ID: &str = "app.skuza.vodka.v8-ntc";
++#[cfg(any(windows, test))]
++pub(crate) const V8_NTC_PREFLIGHT_ENV: &str = "ABCENT_NTC_PREFLIGHT_V1";
+ pub(crate) const V8_NTC_PREF: bool = cfg!(all(windows, feature = "v8-ntc-preference"));
+ pub(crate) const UPDATES: bool = cfg!(windows) && !R1_PORTABLE && !V8_NTC_PREF;
+ pub(crate) fn authorize_update() -> Reply<()> {
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index d37fd5b..6e4218e 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -105,7 +105,10 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+ /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
+ #[cfg(windows)]
+ pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
+-    MANAGED_LARP_ENV_KEYS.contains(&upper_name)
++    // Also scrub the private handoff even if this launcher was built without
++    // the diagnostic mode. It is not a PSO/translation setting or an override.
++    upper_name == crate::platform::V8_NTC_PREFLIGHT_ENV
++        || MANAGED_LARP_ENV_KEYS.contains(&upper_name)
+         || SETTINGS
+             .iter()
+             .filter_map(|def| def.env)
+diff --git a/launcher/src-tauri/src/process/runner.rs b/launcher/src-tauri/src/process/runner.rs
+index 4917414..b5e2039 100644
+--- a/launcher/src-tauri/src/process/runner.rs
++++ b/launcher/src-tauri/src/process/runner.rs
+@@ -124,6 +124,12 @@ impl Runner {
+         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
+         self.check_cancelled()?;
+         let first = planned(&ctx, &config, &root, kind, false)?;
++        #[cfg(all(windows, feature = "v8-ntc-runtime-preflight"))]
++        let first = {
++            let mut first = first;
++            crate::ntc_preference::apply_runtime_request(&mut first, base, kind == Kind::Play);
++            first
++        };
+         self.check_cancelled()?;
+         if kind == Kind::Play {
+             let changes = ctx.settings_changes(&config, changes);
