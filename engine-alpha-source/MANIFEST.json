@@ -1,0 +1,96 @@
+{
+  "schema": "absidian-alpha-engine-owned-source-delta-v1",
+  "license": "GPL-3.0-or-later",
+  "base": {
+    "repository": "https://github.com/Stervakim/Absidian",
+    "ref": "v7-r1-source",
+    "commit": "3083639e18f00c75bcfc79bf45232500c8504c12",
+    "tree": "77ee46ecea06115bf182f4ae509dc64224f5dcca",
+    "upstream": "https://github.com/skuza-oss/vodka"
+  },
+  "result": {
+    "tree": "cfbdc810bf53c7af6c92f2e98607315194d53b70",
+    "cargo_lock_sha256": "92672e5fb02e91b9ee7dd80bf828872b821bfe7753391bdec31b33cc90306975",
+    "patch_sha256": "e89a4fe02bbcff6c1aa7377f06078a8ab44db30abddeb262d5a18bf10226ef58",
+    "files": [
+      {
+        "path": "apps/larp/Cargo.toml",
+        "kind": "modify",
+        "sha256_before": "b6aa5fa5c1f204be6a6d54574456fe33a849d15ee81e0df92110bee5bb8d076d",
+        "sha256_after": "83b4891943e4f0b210cbb60de8152b082fe7daa9cc40b7a600fa7e5f92b41bb5"
+      },
+      {
+        "path": "apps/larp/src/main.rs",
+        "kind": "modify",
+        "sha256_before": "cf3630559506ae53861723532889fb71b2f3673a81e0f6fd575ae6ab6f3d0a07",
+        "sha256_after": "3ace29e8ffe17cf9e44148db29ee48e2c6326972ddc522213b954ccfa4a16bff"
+      },
+      {
+        "path": "crates/larp-gpu/Cargo.toml",
+        "kind": "modify",
+        "sha256_before": "51ee16088d04b39d5a421269b86e070ea9b8d1fecdbeda3b952d41c42c3543ab",
+        "sha256_after": "01b2022419b61d8b46b774fa2d7c250238242f9714b1fe3c5d8046b5ff6de3bc"
+      },
+      {
+        "path": "crates/larp-gpu/src/dlss/nr.rs",
+        "kind": "modify",
+        "sha256_before": "7999c3db7291c5ef331e7ab7e1087cef1a83840f817e41bedc607c3f22f6c3e0",
+        "sha256_after": "d430340ded174bdefde05da1b32220249d79a260b0627b88306b43b9f8083d92"
+      },
+      {
+        "path": "crates/larp-gpu/src/dlssfg.rs",
+        "kind": "modify",
+        "sha256_before": "f6ac7195006062ce9a4ebc8e9d0fe971044bda9733acd3456d00bc0322101c32",
+        "sha256_after": "1564f37e0bbae330c2eb1930ccc67aa46a0f5e2532e5493fdf32a0cab3172674"
+      },
+      {
+        "path": "crates/larp-gpu/src/host.rs",
+        "kind": "modify",
+        "sha256_before": "d433e09ace4fe01f4894ce6afeafb03de1bce8e29cd7e5953e85a6fa1679cda9",
+        "sha256_after": "536bb7a383b93a48b70fb4e88d1023a80378f5de9698dd5b8b5195480ce91a71"
+      },
+      {
+        "path": "crates/larp-gpu/src/mip_cpu_route.rs",
+        "kind": "add",
+        "sha256_before": null,
+        "sha256_after": "6b877ec05edab6a87565fb0c7db35839d3321c082eec2d9a77d0a45af0686f6a"
+      },
+      {
+        "path": "crates/larp-gpu/src/mip_loaded_route.rs",
+        "kind": "add",
+        "sha256_before": null,
+        "sha256_after": "b39ff3819c407a58795e80434378b963837ed95675084aaab0d522c174407a67"
+      },
+      {
+        "path": "crates/larp-gpu/src/mips.rs",
+        "kind": "modify",
+        "sha256_before": "7597bd86e96d7da779cf7bcc7b4045f7df1e01f817c916e3958fd3d98668df9f",
+        "sha256_after": "9ed84174cb21fee2295b2a1d8fbe4f0ec6a43b6f719f2f1bcac3eda42bb36a39"
+      },
+      {
+        "path": "crates/larp-gpu/src/nvprofile.rs",
+        "kind": "modify",
+        "sha256_before": "42c2798d13b250878e4d89f2d37e6c45a592d1509d8cf1dc629b9e17a6a8fac8",
+        "sha256_after": "c82e4cad161bf55e5ec8f8ea7868fe95476c05a9a77e5cb181924f6376607237"
+      },
+      {
+        "path": "crates/larp-gpu/src/residency.rs",
+        "kind": "modify",
+        "sha256_before": "ea032fdcadf815555f19b1f0c5354700bbd98d9051491ba6ebf2eac675c9a711",
+        "sha256_after": "051dbc1abbe88c6432b31a54251ea5f52d202b7421b0895e5ff70161f257650c"
+      }
+    ]
+  },
+  "verify": {
+    "exact_apply": true,
+    "reverse_replay": true,
+    "text_files": 11,
+    "native_binary_built": false,
+    "standalone_corresponding_source_complete": false,
+    "game_tested": false,
+    "ntc": false,
+    "texture_cache_v2": false,
+    "private_history_included": false,
+    "restricted_payloads_included": false
+  }
+}

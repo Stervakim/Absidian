@@ -1,0 +1,1672 @@
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+index 631cefa03e605abbf035d6b458876a3638667bdc..3b27c9ed3483699a57e9967e7098ec9a020ec310 100644
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -31,6 +31,8 @@ larp-ultrawide.workspace = true
+ tracing.workspace = true
+ 
+ [features]
++# Private baseline: disable application-initiated NVIDIA profile changes.
++abcent-private-playtest = ["larp-gpu/abcent-private-playtest"]
+ replay = ["larp-gpu/replay"]
+ # Debug-level logs and the debugging switches (frame capture, stack dumps,
+ # the host debug layer, scripted keys). Off in a plain release build.
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 5f2995b346bb4c39d9bd36afb4795ad781de4065..2346a3db7f9423217308f75eb002101812d67548 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -345,7 +345,12 @@ fn main() -> Result<()> {
+             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+         }
+         Command::Config => show_config(),
+-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
++        Command::Nvprofile => {
++            #[cfg(feature = "abcent-private-playtest")]
++            return Err(anyhow::anyhow!("NVIDIA profile changes are disabled in this private Abcent playtest"));
++            #[cfg(not(feature = "abcent-private-playtest"))]
++            std::process::exit(larp_hle::nvprofile::command());
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index 6911d006fe382543d12835b4d67714dc86bd7ac2..098b1f26b1da271b71c80b52d11800413d4db5f9 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -36,10 +36,14 @@ windows = { workspace = true, features = [
+ cc = "1"
+ 
+ [features]
++# Private baseline: disable application-initiated NVIDIA profile changes.
++abcent-private-playtest = []
+ # Debugging switches (frame capture, the host debug layer, per-draw data).
+ diagnostics = []
+ # Opt-in recording and standalone execution of supported compute workloads.
+ replay = []
++# Source-only CPU upload seam. No runtime NTC candidate is available.
++v8-texture-route-seam = []
+ # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+ aftermath = []
+ 
+diff --git a/crates/larp-gpu/src/dlss/nr.rs b/crates/larp-gpu/src/dlss/nr.rs
+index 243ad763f20c0e17f4835d76a9805bb9d043dcf9..128322eb23ab09f30e9078c9a16c87d1886ba4fd 100644
+--- a/crates/larp-gpu/src/dlss/nr.rs
++++ b/crates/larp-gpu/src/dlss/nr.rs
+@@ -808,6 +808,9 @@ impl State {
+     /// (`Host::run_own_over_picture`), and signals our fence behind it.
+     /// False if there was no list or it did not run.
+     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
++        let Some(next) = crate::host::next_order_fence_value(self.sent) else {
++            crate::host::fail(format_args!("DLSS neural rendering: submission fence values exhausted"));
++        };
+         let finished = self.reap();
+         let index = match self.lists.iter().position(|l| l.sent <= finished) {
+             Some(i) => i,
+@@ -860,13 +863,13 @@ impl State {
+         }
+         // The queue may have accepted the list before signalling failed:
+         // what it names cannot be let go without the fence.
+-        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
++        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, next) {
+             crate::host::fail(format_args!(
+                 "DLSS neural rendering: a submitted list could not be tracked ({error})"
+             ));
+         }
+-        self.sent += 1;
+-        own.sent = self.sent;
++        self.sent = next;
++        own.sent = next;
+         true
+     }
+ }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 864d5c1ba8b9953ebfb4e6a1037a842f88691453..107bbda00552dc1697a8c39ec5c92aa9d6e6ad2d 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1198,6 +1198,61 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+ /// Told when [`Presenting::waiting`] gains a picture.
+ static WAITING: Condvar = Condvar::new();
+ 
++// An all-ones D3D12 fence value means device removal, not completion.
++#[derive(Debug, PartialEq, Eq)]
++enum FgFenceStatus {
++    Ready,
++    Pending,
++    Removed,
++    TimedOut,
++    InvalidTarget,
++}
++
++fn fg_fence_status(completed: u64, target: u64, deadline_reached: bool) -> FgFenceStatus {
++    if completed == u64::MAX {
++        FgFenceStatus::Removed
++    } else if target == u64::MAX {
++        FgFenceStatus::InvalidTarget
++    } else if completed >= target {
++        FgFenceStatus::Ready
++    } else if deadline_reached {
++        FgFenceStatus::TimedOut
++    } else {
++        FgFenceStatus::Pending
++    }
++}
++
++fn fg_next_fence(sent: u64) -> Option<u64> {
++    sent.checked_add(1).filter(|value| *value != u64::MAX)
++}
++
++#[cfg(test)]
++mod private_fence_tests {
++    use super::{FgFenceStatus::*, fg_fence_status, fg_next_fence};
++
++    #[test]
++    fn removed_is_not_ready_even_at_deadline() {
++        assert_eq!(fg_fence_status(u64::MAX, 0, false), Removed);
++        assert_eq!(fg_fence_status(u64::MAX, 7, true), Removed);
++    }
++
++    #[test]
++    fn pending_and_healthy_timeout_never_prove_completion() {
++        assert_eq!(fg_fence_status(6, 7, false), Pending);
++        assert_eq!(fg_fence_status(6, 7, true), TimedOut);
++        assert_eq!(fg_fence_status(7, 7, true), Ready);
++        assert_eq!(fg_fence_status(0, 0, false), Ready);
++    }
++
++    #[test]
++    fn reserved_target_is_never_valid_or_allocated() {
++        assert_eq!(fg_fence_status(u64::MAX - 1, u64::MAX, false), InvalidTarget);
++        assert_eq!(fg_next_fence(u64::MAX - 2), Some(u64::MAX - 1));
++        assert_eq!(fg_next_fence(u64::MAX - 1), None);
++        assert_eq!(fg_next_fence(u64::MAX), None);
++    }
++}
++
+ impl Presenting {
+     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+         // SAFETY: plain object creation.
+@@ -1227,6 +1282,10 @@ impl Presenting {
+     fn reap(&mut self) -> u64 {
+         // SAFETY: our fence.
+         let finished = unsafe { self.fence.GetCompletedValue() };
++        if matches!(fg_fence_status(finished, self.sent, false), FgFenceStatus::Removed | FgFenceStatus::InvalidTarget) {
++            // Do not retire resources or choose a command allocator on removal.
++            crate::host::fail(format_args!("frame generation: invalid submission fence or device removed"));
++        }
+         self.retiring.retain(|(value, _)| *value > finished);
+         finished
+     }
+@@ -1236,6 +1295,9 @@ impl Presenting {
+     /// signals our fence behind it. False if there was no list or it did
+     /// not run.
+     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
++        let Some(next) = fg_next_fence(self.sent) else {
++            crate::host::fail(format_args!("frame generation: submission fence values exhausted"));
++        };
+         let finished = self.reap();
+         let index = match self.lists.iter().position(|l| l.sent <= finished) {
+             Some(i) => i,
+@@ -1278,11 +1340,11 @@ impl Presenting {
+         }
+         // The queue may have accepted the list before signaling failed.
+         // Its resources cannot be reclaimed without a completion fence.
+-        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
++        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
+         }
+-        self.sent += 1;
+-        own.sent = self.sent;
++        self.sent = next;
++        own.sent = next;
+         true
+     }
+ 
+@@ -1377,13 +1439,27 @@ impl Presenting {
+         }
+     }
+ 
+-    /// Waits until every list of ours has run (bounded: a removed device
+-    /// never signals).
++    /// Waits until every list of ours has run. Never let resize proceed on failure:
++    /// the caller discards resources named by these lists after this returns.
+     fn wait(&self) {
+         let until = Instant::now() + Duration::from_secs(2);
+-        // SAFETY: our fence.
+-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+-            std::thread::sleep(Duration::from_micros(200));
++        loop {
++            // SAFETY: our fence.
++            let completed = unsafe { self.fence.GetCompletedValue() };
++            match fg_fence_status(completed, self.sent, Instant::now() >= until) {
++                FgFenceStatus::Ready => return,
++                FgFenceStatus::Pending => std::thread::sleep(Duration::from_micros(200)),
++                FgFenceStatus::Removed => crate::host::fail(format_args!(
++                    "frame generation: device removed while waiting for resize"
++                )),
++                FgFenceStatus::InvalidTarget => crate::host::fail(format_args!(
++                    "frame generation: invalid resize fence target"
++                )),
++                FgFenceStatus::TimedOut => crate::host::fail(format_args!(
++                    "frame generation: resize fence timed out (completed {completed}, required {})",
++                    self.sent
++                )),
++            }
+         }
+     }
+ 
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 7deaddbd88ca5c47d98a6b5c3a270ec985d84b95..ffbcd0dca237017cd4d78a16273cb1659181cb00 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -9,13 +9,15 @@
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Mutex, OnceLock};
+ 
+-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
++use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
+ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows::Win32::Graphics::Dxgi::*;
+ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
++#[cfg(not(feature = "diagnostics"))]
++use windows::Win32::System::Threading::INFINITE;
++use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+ 
+ use windows::Win32::UI::WindowsAndMessaging::*;
+ use windows::core::{Interface, PCWSTR, w};
+@@ -1311,6 +1313,55 @@ fn stood(since: std::time::Instant) {
+     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+ }
+ 
++// This optional estimate must never look like a measured zero after a fault.
++static CLOCK_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
++static CLOCK_OBSERVED: AtomicBool = AtomicBool::new(false);
++
++fn clock_unavailable(clock: &CardClock) {
++    let state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
++    let first = !CLOCK_UNAVAILABLE.swap(true, Ordering::AcqRel);
++    drop(state);
++    for waiter in clock.sent.iter().chain(&clock.waits) {
++        waiter.notify_all();
++    }
++    if first {
++        tracing::warn!("card's clock: unavailable; optional fence evidence failed");
++    }
++}
++
++fn clock_idle_proven(target: u64, sent: u64, observed: u64) -> bool {
++    target != 0 && target != u64::MAX && sent == target && observed == target
++}
++
++fn clock_wait_proven(wait_ok: bool, value: u64, raw: u64) -> Option<u64> {
++    (wait_ok && value != u64::MAX).then_some(())?;
++    completed_fence_value(raw).filter(|done| *done >= value)
++}
++
++fn clock_advance(previous: u64, signal: impl FnOnce(u64) -> bool) -> Option<u64> {
++    let value = next_order_fence_value(previous)?;
++    signal(value).then_some(value)
++}
++
++// Each worker exclusively uses its event. Failed/timeout registrations may
++// still be live: keep the failed event open until process exit.
++fn clock_wait(fence: &ID3D12Fence, value: u64, event: HANDLE) -> Option<u64> {
++    if value == u64::MAX {
++        return None;
++    }
++    unsafe {
++        let done = completed_fence_value(fence.GetCompletedValue())?;
++        if done >= value {
++            return Some(done);
++        }
++        fence.SetEventOnCompletion(value, event).ok()?;
++        if WaitForSingleObject(event, 30_000) != WAIT_OBJECT_0 {
++            return None;
++        }
++        clock_wait_proven(true, value, fence.GetCompletedValue())
++    }
++}
++
+ /// What [`CARD_CLOCK_US`] is measured with.
+ struct CardClock {
+     /// A fence per host queue.
+@@ -1358,51 +1409,79 @@ fn clock_both(state: &mut ClockState) {
+     }
+ }
+ 
++// UINT64_MAX is device loss, not a position on any D3D12 fence timeline.
++fn completed_fence_value(raw: u64) -> Option<u64> {
++    (raw != u64::MAX).then_some(raw)
++}
++
++pub(crate) fn next_order_fence_value(previous: u64) -> Option<u64> {
++    previous.checked_add(1).and_then(completed_fence_value)
++}
++
+ /// The clock's second thread for host queue `queue`: for each wait for the
+ /// other queue put on it, in order, notes from when the queue stands at
+ /// the wait (what was sent before it has run) until the other queue has
+ /// reached the wait's value.
+ fn card_clock_held(clock: &'static CardClock, queue: usize) {
+-    // SAFETY: a plain event of our own.
+     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
++        clock_unavailable(clock);
+         return;
+     };
+-    let reached = |fence: &ID3D12Fence, value: u64| {
+-        // SAFETY: a plain query; the fence and this thread's event.
+-        unsafe {
+-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+-                WaitForSingleObject(event, INFINITE);
+-            }
+-        }
+-    };
++    let reached = |fence: &ID3D12Fence, value: u64| clock_wait(fence, value, event).is_some();
+     let other = crate::queues::other(queue);
+     loop {
+         let (before, value) = {
+             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+             loop {
++                if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++                    // No registration is outstanding on this normal exit.
++                    let _ = unsafe { CloseHandle(event) };
++                    return;
++                }
+                 if let Some(wait) = state.waits[queue].pop_front() {
+                     break wait;
+                 }
+                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+             }
+         };
+-        reached(&clock.fences[queue], before);
++        if !reached(&clock.fences[queue], before) {
++            clock_unavailable(clock);
++            return;
++        }
+         // SAFETY: a plain query.
+-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
++        let Some(done) = completed_fence_value(unsafe { clock.host[other].GetCompletedValue() }) else {
++            clock_unavailable(clock);
++            return;
++        };
++        if done >= value {
+             continue;
+         }
+         {
+             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
++            if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++                let _ = unsafe { CloseHandle(event) };
++                return;
++            }
+             state.held[queue] = Some(std::time::Instant::now());
+             clock_both(&mut state);
+         }
+-        reached(&clock.host[other], value);
++        let completed = reached(&clock.host[other], value);
+         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+-        if let Some(since) = state.held[queue].take() {
+-            CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
++        if !completed {
++            drop(state);
++            clock_unavailable(clock);
++            return;
+         }
++        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++            let _ = unsafe { CloseHandle(event) };
++            return;
++        }
++        let since = state.held[queue].take();
+         clock_both(&mut state);
++        if let Some(since) = since {
++            CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
++        }
+     }
+ }
+ 
+@@ -1415,8 +1494,8 @@ unsafe impl Sync for CardClock {}
+ /// sent to it and notes when the card got there with nothing newer behind
+ /// it.
+ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
+-    // SAFETY: a plain event of our own.
+     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
++        clock_unavailable(clock);
+         return;
+     };
+     let other = crate::queues::other(queue);
+@@ -1425,22 +1504,35 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
+         let target = {
+             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+-            while state.sent[queue] == seen {
++            while state.sent[queue] == seen && !CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
+                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+             }
++            if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++                let _ = unsafe { CloseHandle(event) };
++                return;
++            }
+             state.sent[queue]
+         };
+-        // SAFETY: the clock's fence and this thread's event.
+-        unsafe {
+-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
+-                WaitForSingleObject(event, INFINITE);
+-            }
+-        }
++        let Some(observed) = clock_wait(&clock.fences[queue], target, event) else {
++            clock_unavailable(clock);
++            return;
++        };
+         seen = target;
+         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+-        if state.sent[queue] == target && state.idle[queue].is_none() {
++        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++            let _ = unsafe { CloseHandle(event) };
++            return;
++        }
++        if observed > state.sent[queue] {
++            drop(state);
++            clock_unavailable(clock);
++            let _ = unsafe { CloseHandle(event) };
++            return;
++        }
++        if clock_idle_proven(target, state.sent[queue], observed) && state.idle[queue].is_none() {
+             let now = std::time::Instant::now();
+             state.idle[queue] = Some(now);
++            CLOCK_OBSERVED.store(true, Ordering::Release);
+             clock_both(&mut state);
+             if state.idle[other].is_some() {
+                 state.none = Some((now, worked()));
+@@ -1530,6 +1622,9 @@ fn presents_ahead_line() {
+ fn card_clock_line(frames: f64, ms: f64) -> f64 {
+     let [idle, behind, stood, both, graphics, compute] =
+         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
++    if CLOCK_UNAVAILABLE.load(Ordering::Acquire) || !CLOCK_OBSERVED.load(Ordering::Acquire) {
++        return f64::NAN;
++    }
+     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+     tracing::debug!(
+         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+@@ -2084,6 +2179,7 @@ fn checked_device(
+             }
+             #[cfg(feature = "aftermath")]
+             crate::aftermath::enable();
++            #[cfg(not(feature = "abcent-private-playtest"))]
+             crate::nvprofile::apply();
+         });
+     }
+@@ -4196,7 +4292,9 @@ impl HeapScatter {
+     /// Under the submission lock. Publish only after the scatter lists go
+     /// to graphics, so a copy-queue wait cannot hold up those same lists.
+     fn signal(&self, host: &Host) {
+-        let value = self.sent.load(Ordering::Relaxed) + 1;
++        let Some(value) = next_order_fence_value(self.sent.load(Ordering::Relaxed)) else {
++            fail(format_args!("exhausted heap scatter fence values"));
++        };
+         // SAFETY: our graphics queue and the scatter fence.
+         if let Err(e) = unsafe { host.queues[crate::queues::GRAPHICS].Signal(&self.fence, value) } {
+             fail(format_args!("heap scatter could not be followed by a signal ({e})"));
+@@ -4212,8 +4310,10 @@ impl HeapScatter {
+             return;
+         }
+         // SAFETY: the signal is already on graphics before this wait.
+-        if unsafe { self.fence.GetCompletedValue() } < value
+-            && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
++        let Some(done) = completed_fence_value(unsafe { self.fence.GetCompletedValue() }) else {
++            fail(format_args!("device removed while ordering heap scatter"));
++        };
++        if done < value && let Err(e) = unsafe { host.copy_queue.Wait(&self.fence, value) }
+         {
+             fail(format_args!("the copy queue could not wait for heap scatter ({e})"));
+         }
+@@ -5163,6 +5263,49 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
+     }
+ }
+ 
++#[derive(Debug, PartialEq, Eq)]
++enum HostFenceProof {
++    DeviceRemoved,
++    InvalidTarget,
++    Incomplete,
++}
++
++/// An event wake is not a GPU completion proof. Check the exact native
++/// fence afterwards, and reject D3D12's removed-device sentinel first.
++fn prove_host_fence(completed: u64, target: u64) -> Result<(), HostFenceProof> {
++    if completed == u64::MAX {
++        Err(HostFenceProof::DeviceRemoved)
++    } else if target == u64::MAX {
++        Err(HostFenceProof::InvalidTarget)
++    } else if completed < target {
++        Err(HostFenceProof::Incomplete)
++    } else {
++        Ok(())
++    }
++}
++
++fn check_fence_after_wake(fence: &ID3D12Fence, target: u64) -> windows::core::Result<()> {
++    // SAFETY: the live fence whose event was armed and waited for.
++    match prove_host_fence(unsafe { fence.GetCompletedValue() }, target) {
++        Ok(()) => Ok(()),
++        Err(HostFenceProof::DeviceRemoved) => {
++            Err(windows::core::Error::new(DXGI_ERROR_DEVICE_REMOVED, "fence reports device removal"))
++        }
++        Err(HostFenceProof::InvalidTarget) => Err(windows::core::Error::new(
++            windows::Win32::Foundation::E_INVALIDARG, "reserved completion fence value",
++        )),
++        Err(HostFenceProof::Incomplete) => Err(windows::core::Error::new(
++            windows::Win32::Foundation::E_FAIL, "fence event woke before the requested work completed",
++        )),
++    }
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum RelayFenceError {
++    DeviceRemoved,
++    InvalidFlightFence,
++}
++
+ /// Of the line's things in order (a flight: its host queue and the value
+ /// signalled on that queue's fence behind it; a write or a signal behind a
+ /// flight: `None`): how many, from the front, can be landed when the card
+@@ -5170,8 +5313,25 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
+ /// first flight it has not run. A later flight never lands before an
+ /// earlier one, whichever queue each ran on, and what follows a flight (its
+ /// bottom-of-pipe writes, signals) never before the flight.
+-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
+-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
++fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Result<usize, RelayFenceError> {
++    // ID3D12Fence::GetCompletedValue reports device removal as UINT64_MAX;
++    // it does not certify that any work on either queue may be retired.
++    if completed.contains(&u64::MAX) {
++        return Err(RelayFenceError::DeviceRemoved);
++    }
++    for (i, flight) in line.iter().enumerate() {
++        let Some((queue, target)) = *flight else { continue };
++        let Some(done) = completed.get(queue) else {
++            return Err(RelayFenceError::InvalidFlightFence);
++        };
++        if target == u64::MAX {
++            return Err(RelayFenceError::InvalidFlightFence);
++        }
++        if target > *done {
++            return Ok(i);
++        }
++    }
++    Ok(line.len())
+ }
+ 
+ /// For one plan of copies in the card's memory, with [`late`]: `flags`
+@@ -7250,7 +7410,15 @@ fn relay_worker() {
+                     .collect();
+                 // SAFETY: plain queries.
+                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+-                let n = landable(&fences, completed);
++                let n = match landable(&fences, completed) {
++                    Ok(n) => n,
++                    Err(error) => {
++                        // Keep all flights owned by LINE. Fatal diagnostics can
++                        // inspect the line, so release its lock before reporting.
++                        drop(line);
++                        fail(format_args!("the relay cannot certify GPU completion ({error:?})"));
++                    }
++                };
+                 if n == 0 {
+                     // The first thing is a flight the card has not run.
+                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+@@ -7277,9 +7445,21 @@ fn relay_worker() {
+                         wait_card(event, "the relay");
+                     })
+                 };
+-                if waited.is_err() {
++                if let Err(error) = waited {
++                    // A removed device can refuse event registration. Do not
++                    // retry the wait as if the fence were merely pending.
++                    // SAFETY: plain queries of the same host device and fence.
++                    let removed = unsafe {
++                        host.fences[queue].GetCompletedValue() == u64::MAX
++                            || host.device.GetDeviceRemovedReason().is_err()
++                    };
++                    if removed {
++                        fail(format_args!("host GPU device removed while arming the relay's wait ({error})"));
++                    }
+                     std::thread::sleep(std::time::Duration::from_millis(1));
+                 }
++                // A wake is not a completion receipt; the next iteration
++                // rereads both fences through landable before draining LINE.
+                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+             }
+         }
+@@ -8123,6 +8303,9 @@ impl Host {
+ 
+     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+     fn card_clock(&self) -> Option<&'static CardClock> {
++        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++            return None;
++        }
+         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
+         static WATCH: std::sync::Once = std::sync::Once::new();
+         let clock = CLOCK
+@@ -8149,12 +8332,14 @@ impl Host {
+         WATCH.call_once(|| {
+             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
+-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
+-                    tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
++                if std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)).is_err() {
++                    clock_unavailable(clock);
++                    return;
+                 }
+                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
+-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
+-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
++                if std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)).is_err() {
++                    clock_unavailable(clock);
++                    return;
+                 }
+             }
+         });
+@@ -8673,7 +8858,9 @@ impl Host {
+     /// [`Host::copy_send`] is.
+     fn signal_copies(&self) {
+         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
++            let Some(value) = next_order_fence_value(self.copy_sent.load(Ordering::Acquire)) else {
++            fail(format_args!("exhausted copy queue fence values"));
++        };
+             // SAFETY: our queue and its fence.
+             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+@@ -8699,17 +8886,23 @@ impl Host {
+         if value <= waited[queue] {
+             return;
+         }
+-        waited[queue] = value;
+         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+         // SAFETY: a plain query.
+-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
++        let Some(done) = completed_fence_value(unsafe { self.copy_fence.GetCompletedValue() }) else {
++            drop(waited);
++            fail(format_args!("device removed while ordering the copy queue"));
++        };
++        if done >= value {
++            waited[queue] = value;
+             return;
+         }
+         // SAFETY: our queue and the copy queue's fence, at a value whose
+         // signal is on the copy queue.
+         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
++            drop(waited);
+             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+         }
++        waited[queue] = value;
+         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+     }
+@@ -9302,9 +9495,22 @@ impl Host {
+         };
+         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
+         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+-        state.sent[queue] += 1;
+-        // SAFETY: our queue and the clock's fence.
+-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
++        if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++            return;
++        }
++        // Serialize Signal and publication on this timeline; no wait under the lock.
++        let Some(value) = clock_advance(state.sent[queue], |value| {
++            unsafe { self.queues[queue].Signal(&clock.fences[queue], value) }.is_ok()
++        }) else {
++            // Disable while the serialization lock is still held, before
++            // another sender can publish against this invalid episode.
++            CLOCK_UNAVAILABLE.store(true, Ordering::Release);
++            drop(state);
++            clock_unavailable(clock);
++            tracing::warn!("card's clock: unavailable; optional queue Signal failed or exhausted");
++            return;
++        };
++        state.sent[queue] = value;
+         if state.idle[queue].take().is_some() {
+             if let Some((since, worked_then)) = state.none.take() {
+                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+@@ -9963,8 +10169,12 @@ impl Host {
+         // SAFETY: D3D12 objects and an event handle, used under the lock.
+         unsafe impl Send for Own {}
+         static OWN: Mutex<Option<Own>> = Mutex::new(None);
++        static OWN_DISABLED: AtomicBool = AtomicBool::new(false);
+         let _zone = larp_tracy::zone!("mips: a level read back");
+         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
++        if OWN_DISABLED.load(Ordering::Acquire) {
++            return None;
++        }
+         if own.is_none() {
+             let list = self.own_pair()?;
+             // SAFETY: plain objects of our own.
+@@ -9976,8 +10186,9 @@ impl Host {
+         }
+         let o = own.as_mut()?;
+         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+-        o.sent += 1;
++        o.sent = o.sent.checked_add(1).filter(|sent| *sent != u64::MAX)?;
+         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
++        let mut issued = false;
+         // SAFETY: the list's last run was waited for under this lock; a live
+         // texture and buffer, footprints inside the buffer, subresources of
+         // the texture; the fence and the event are ours.
+@@ -10001,15 +10212,26 @@ impl Host {
+                 list.Close()?;
+                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                 crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
++                issued = true;
+                 graphics.Signal(fence, sent)?;
+                 self.card_sent(crate::queues::GRAPHICS);
+                 fence.SetEventOnCompletion(sent, event)?;
+                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                 wait_card(event, "a mip level read back");
++                check_fence_after_wake(fence, sent)?;
+                 Ok(())
+             })()
+         };
+         if let Err(e) = ran {
++            if issued {
++                // A failed Signal or wait will not unsend the list. Hold
++                // the allocator/list, fence/event and both resources for
++                // process teardown; never let another read reset this list.
++                OWN_DISABLED.store(true, Ordering::Release);
++                std::mem::forget((own.take(), buffer, texture.clone()));
++                drop(own);
++                fail(format_args!("a mip level read-back was issued without proven completion ({e})"));
++            }
+             tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+             return None;
+         }
+@@ -10120,8 +10342,11 @@ impl Host {
+         let Some((buffer, data, _)) = f.buffer.clone() else {
+             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+         };
+-        f.sent += 1;
+-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
++        let Some(next) = f.sent.checked_add(1).filter(|sent| *sent != u64::MAX) else {
++            fail(format_args!("the relay fetch fence exhausted its signal values"));
++        };
++        f.sent = next;
++        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, next);
+         let waiting = std::time::Instant::now();
+         // SAFETY: the list's last run was waited for by this thread; live
+         // buffers (the copies are held by the plans); the fence and the
+@@ -10162,6 +10387,7 @@ impl Host {
+                 fence.SetEventOnCompletion(sent, event)?;
+                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
+                 wait_card(event, "card copies fetched");
++                check_fence_after_wake(&fence, sent)?;
+                 drop(waiting);
+                 Ok(after)
+             })()
+@@ -10593,6 +10819,7 @@ impl Host {
+                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                     let was_working = working(false);
+                     wait_card(self.event, "a submission waited for at once");
++                    check_fence_after_wake(&self.fences[crate::queues::GRAPHICS], value)?;
+                     stood(waiting);
+                     working(was_working);
+                     Ok(())
+@@ -10650,12 +10877,20 @@ impl Host {
+         }
+         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+         // SAFETY: a plain query.
+-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
++        if value <= waited[queue] {
++            return false;
++        }
++        let Some(done) = completed_fence_value(unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() }) else {
++            drop(waited);
++            fail(format_args!("device removed while ordering the host queues"));
++        };
++        if done >= value {
+             return false;
+         }
+         // SAFETY: our queue and the other queue's fence, at a value whose
+         // signal is on that queue.
+         if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
++            drop(waited);
+             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
+         }
+         waited[queue] = value;
+@@ -10665,6 +10900,9 @@ impl Host {
+         // was sent to it so far has run, until the other reaches `value`.
+         if let Some(clock) = self.card_clock() {
+             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
++            if CLOCK_UNAVAILABLE.load(Ordering::Acquire) {
++                return true;
++            }
+             let before = state.sent[queue];
+             state.waits[queue].push_back((before, value));
+             drop(state);
+@@ -10687,8 +10925,9 @@ impl Host {
+     /// Signals host queue `queue`'s fence behind what was sent to it: the
+     /// value (`submitted` is the submission lock's).
+     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+-        submitted[queue] += 1;
+-        let value = submitted[queue];
++        let value = next_order_fence_value(submitted[queue])
++            .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
++        submitted[queue] = value;
+         // SAFETY: our queue and its fence.
+         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+         self.signalled[queue].store(value, Ordering::Release);
+@@ -10717,8 +10956,9 @@ impl Host {
+             let other = crate::queues::other(queue);
+             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
+             // SAFETY: a plain query.
+-            let done = unsafe { self.fences[other].GetCompletedValue() };
+-            crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
++            if let Some(done) = completed_fence_value(unsafe { self.fences[other].GetCompletedValue() }) {
++                crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
++            }
+         }
+         #[cfg(not(feature = "diagnostics"))]
+         crate::queues::sent(queue, false);
+@@ -10775,7 +11015,9 @@ impl Host {
+             return false;
+         }
+         // SAFETY: a plain query.
+-        let done = unsafe { self.fences[of].GetCompletedValue() };
++        let Some(done) = completed_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
++            fail(format_args!("device removed while checking for host flights"));
++        };
+         latest > floor.max(done)
+     }
+ 
+@@ -10788,7 +11030,9 @@ impl Host {
+         let latest = self.signalled[of].load(Ordering::Acquire);
+         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+         // SAFETY: a plain query.
+-        let done = unsafe { self.fences[of].GetCompletedValue() };
++        let Some(done) = completed_fence_value(unsafe { self.fences[of].GetCompletedValue() }) else {
++            fail(format_args!("device removed while collecting host flights"));
++        };
+         let floor = floor.max(done);
+         if latest <= floor {
+             return None;
+@@ -10883,7 +11127,9 @@ impl Host {
+     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
+     /// the submissions.
+     pub(crate) fn geometry_tiles_sent(&self) {
+-        let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
++        let Some(value) = next_order_fence_value(self.tiles_sent.load(Ordering::Relaxed)) else {
++            fail(format_args!("exhausted tile mappings fence values"));
++        };
+         // SAFETY: our queue and a fence of ours.
+         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
+             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
+@@ -10905,9 +11151,12 @@ impl Host {
+         if value <= self.tiles_waited.load(Ordering::Relaxed) {
+             return;
+         }
+-        self.tiles_waited.store(value, Ordering::Relaxed);
+         // SAFETY: a plain query.
+-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
++        let Some(done) = completed_fence_value(unsafe { self.tiles_fence.GetCompletedValue() }) else {
++            fail(format_args!("device removed while ordering tile mappings"));
++        };
++        if done >= value {
++            self.tiles_waited.store(value, Ordering::Relaxed);
+             return;
+         }
+         // SAFETY: our queue and a fence of ours, at a value whose signal is
+@@ -10915,6 +11164,7 @@ impl Host {
+         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
+             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
+         }
++        self.tiles_waited.store(value, Ordering::Relaxed);
+         crate::pieces::copies_waited();
+     }
+ 
+@@ -11026,15 +11276,24 @@ impl Host {
+             let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+             match mark.as_mut() {
+                 Some(m) if m.told < m.value => {
+-                    m.told = m.value;
+-                    Some((m.fence.clone(), m.value))
++                    // SAFETY: a plain query of the retained fence.
++                    match completed_fence_value(unsafe { m.fence.GetCompletedValue() }) {
++                        Some(done) => {
++                            m.told = m.value;
++                            Ok(Some((m.fence.clone(), m.value, done)))
++                        }
++                        None => Err(()),
++                    }
+                 }
+-                _ => None,
++                _ => Ok(None),
+             }
+         };
+-        let Some((fence, value)) = mark else { return };
+-        // SAFETY: a plain query.
+-        if unsafe { fence.GetCompletedValue() } >= value {
++        let (fence, value, done) = match mark {
++            Ok(Some(mark)) => mark,
++            Ok(None) => return,
++            Err(()) => fail(format_args!("device removed while ordering the relay fetch")),
++        };
++        if done >= value {
+             return;
+         }
+         // SAFETY: our queue and the relay's fence, at a value whose signal
+@@ -11150,6 +11409,9 @@ impl Host {
+     /// own, and writes those and the swap chain's buffer: nothing a flight
+     /// lands, so it is no flight and nothing settles for it.
+     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
++        if completed_fence_value(value).is_none() {
++            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
++        }
+         // SAFETY: a closed list, our queue and the caller's fence.
+         unsafe {
+             crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+@@ -11849,6 +12111,14 @@ impl Host {
+                 self.behind_copies(queue);
+                 self.send_groups(&mut submitted, queue, &lists, &ends)
+             });
++            // Execute may already have accepted some or all of these
++            // lists even when a following Signal fails. Keep the lists,
++            // prelude and all owners live and do not publish progress until
++            // every group has its fence. The fatal path does not unwind.
++            let (marks, fence) = match signalled {
++                Ok(sent) => sent,
++                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
++            };
+             cut_executed.fire();
+             self.card_sent(queue);
+             lists.clear();
+@@ -11858,10 +12128,6 @@ impl Host {
+             ends.clear();
+             SUBMIT_ENDS.set(ends);
+             crate::submitzones::to(crate::submitzones::Place::After);
+-            let (marks, fence) = match signalled {
+-                Ok(sent) => sent,
+-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+-            };
+             if let Some(ref mut prelude) = prelude_sends {
+                 prelude.finish(self);
+             }
+@@ -11951,10 +12217,11 @@ impl Host {
+             unsafe {
+                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                     self.card_sent(crate::queues::GRAPHICS);
+-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
++                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
++                    Ok(value)
+                 });
+                 match waited {
+-                    Ok(()) => {
++                    Ok(value) => {
+                         working(false);
+                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+@@ -11987,6 +12254,9 @@ impl Host {
+                             #[cfg(not(feature = "diagnostics"))]
+                             WaitForSingleObject(self.event, INFINITE);
+                         }
++                        if let Err(error) = check_fence_after_wake(&self.fences[crate::queues::GRAPHICS], value) {
++                            fail(format_args!("a synchronous submission woke without proven completion ({error})"));
++                        }
+                         stood(started);
+                         working(true);
+                     }
+diff --git a/crates/larp-gpu/src/mip_cpu_route.rs b/crates/larp-gpu/src/mip_cpu_route.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f49d82cf76a170205f154accd09e08d644f5cb9
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_cpu_route.rs
+@@ -0,0 +1,118 @@
++//! Source boundary for an ordinary CPU-detiled mip slice; never an NTC decoder.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++
++/// The original console layout, landed bytes and existing D3D copy parts
++/// travel together. Consuming this value offers no alternate byte source.
++pub(crate) struct OriginalSlice<'a, L, P> {
++    layout: &'a L,
++    tiled: &'a [u8],
++    parts: &'a [P],
++}
++
++impl<'a, L, P> OriginalSlice<'a, L, P> {
++    #[inline(always)]
++    pub(crate) fn new(layout: &'a L, tiled: &'a [u8], parts: &'a [P]) -> Self {
++        Self { layout, tiled, parts }
++    }
++
++    /// The caller still owns the original upload buffer and all of the
++    /// existing layout/destination preconditions. This binds the input and
++    /// invokes its existing writer once; no slice over destination padding
++    /// is constructed or exported by the adapter.
++    #[inline(always)]
++    pub(crate) fn fill<O: Observer>(
++        self,
++        destination: *mut u8,
++        observer: O,
++        original_fill: impl FnOnce(&L, &[u8], *mut u8, &[P]) -> bool,
++    ) -> O::Output {
++        observer.original_finished(original_fill(self.layout, self.tiled, destination, self.parts))
++    }
++}
++
++mod sealed {
++    pub(crate) trait Sealed {}
++}
++
++/// The production specialization is `Disabled`. It generates no status
++/// record, never calls a worker, and returns the original bool unchanged.
++pub(crate) trait Observer: sealed::Sealed {
++    type Output;
++    fn original_finished(self, filled: bool) -> Self::Output;
++}
++
++pub(crate) struct Disabled;
++impl sealed::Sealed for Disabled {}
++impl Observer for Disabled {
++    type Output = bool;
++    #[inline(always)]
++    fn original_finished(self, filled: bool) -> bool {
++        filled
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod fixture {
++    use super::{Observer, sealed};
++
++    /// An owned, pointer-free report from a test worker. Even "ready" has no
++    /// receipt, buffer, permission or capability to substitute bytes.
++    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
++    pub(crate) enum WorkerHint {
++        NoCache,
++        Pending,
++        DecodeFailed,
++        SimulatedReady,
++    }
++
++    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
++    pub(crate) struct MockRequest {
++        pub(crate) prefer_ntc: bool,
++        pub(crate) hint: WorkerHint,
++    }
++
++    #[derive(Debug, Eq, PartialEq)]
++    pub(crate) struct Report {
++        pub(crate) requested: bool,
++        pub(crate) hint: WorkerHint,
++        pub(crate) original_fill_succeeded: bool,
++    }
++
++    impl sealed::Sealed for MockRequest {}
++    impl Observer for MockRequest {
++        type Output = Report;
++        fn original_finished(self, filled: bool) -> Report {
++            // Deliberately no effective-NTC enum and no byte-bearing field.
++            Report { requested: self.prefer_ntc, hint: self.hint, original_fill_succeeded: filled }
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn original_input_and_status_specializations_preserve_fill_result() {
++    use fixture::{MockRequest, WorkerHint};
++
++    let layout = 7_u32;
++    let bytes = [9_u8, 2, 1];
++    let parts = [3_u32, 4];
++    let destination = core::ptr::null_mut();
++    let mut called = 0;
++    let mut writer = |r: &u32, tiled: &[u8], data: *mut u8, plan: &[u32]| {
++        assert!(core::ptr::eq(r, &layout));
++        assert!(core::ptr::eq(tiled, &bytes[..]));
++        assert!(core::ptr::eq(plan, &parts[..]));
++        assert_eq!(data, destination);
++        called += 1;
++        false
++    };
++    assert!(!OriginalSlice::new(&layout, &bytes, &parts).fill(destination, Disabled, &mut writer));
++    for hint in [WorkerHint::NoCache, WorkerHint::Pending, WorkerHint::DecodeFailed, WorkerHint::SimulatedReady] {
++        let observer = MockRequest { prefer_ntc: true, hint };
++        let report = OriginalSlice::new(&layout, &bytes, &parts).fill(destination, observer, &mut writer);
++        assert!(report.requested);
++        assert_eq!(report.hint, hint);
++        assert!(!report.original_fill_succeeded);
++    }
++    assert_eq!(called, 5);
++}
+diff --git a/crates/larp-gpu/src/mip_loaded_route.rs b/crates/larp-gpu/src/mip_loaded_route.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d29808121422c97fb79d56fb78546156e906ec88
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_loaded_route.rs
+@@ -0,0 +1,64 @@
++//! Disabled renderer publication: owns the exact original pair, never accepts a candidate.
++//! SPDX-License-Identifier: GPL-3.0-or-later
++use std::sync::Arc;
++
++pub(super) struct OriginalPublication<'a, H, L, U, R> {
++    hosted: &'a Arc<H>,
++    landing: &'a Arc<L>,
++    upload: U,
++    readback: R,
++}
++
++impl<'a, H, L, U, R> OriginalPublication<'a, H, L, U, R> {
++    pub(super) fn new(hosted: &'a Arc<H>, landing: &'a Arc<L>, upload: U, readback: R) -> Self {
++        Self { hosted, landing, upload, readback }
++    }
++
++    pub(super) fn owns_landing(&self, live: &Arc<L>) -> bool { Arc::ptr_eq(live, self.landing) }
++
++    pub(super) fn owns_hosted(&self, live: Option<&Arc<H>>) -> bool {
++        live.is_some_and(|h| Arc::ptr_eq(h, self.hosted))
++    }
++
++    /// The caller already resolved the current handle generation under its
++    /// registry lock. Hold that lock until consuming the returned pair.
++    pub(super) fn take(self, live_hosted: Option<&Arc<H>>, live_landing: &Arc<L>) -> Option<(U, R)> {
++        if self.owns_hosted(live_hosted) && self.owns_landing(live_landing) {
++            Some((self.upload, self.readback))
++        } else {
++            None
++        }
++    }
++}
++
++pub(super) fn already_waited<L>(waited: Option<&Arc<L>>, live: &Arc<L>) -> bool {
++    waited.is_some_and(|prior| Arc::ptr_eq(prior, live))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn moves_the_original_owners_together() {
++        let h = Arc::new(1);
++        let l = Arc::new(2);
++        let upload = Box::new([1u8, 2]);
++        let readback = Box::new([3u8, 4]);
++        let ids = (upload.as_ptr(), readback.as_ptr());
++        let (u, r) = OriginalPublication::new(&h, &l, upload, readback)
++            .take(Some(&h.clone()), &l.clone()).unwrap();
++        assert_eq!((u.as_ptr(), r.as_ptr()), ids);
++    }
++
++    #[test]
++    fn late_landing_and_obsolete_host_refuse_even_with_equal_values() {
++        let h = Arc::new(1);
++        let l = Arc::new(2);
++        let same_value_host = Arc::new(1);
++        let same_value_landing = Arc::new(2);
++        assert!(OriginalPublication::new(&h, &l, (), ()).take(Some(&h), &same_value_landing).is_none());
++        assert!(OriginalPublication::new(&h, &l, (), ()).take(Some(&same_value_host), &l).is_none());
++        assert!(OriginalPublication::new(&h, &l, (), ()).take(None, &l).is_none());
++    }
++}
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index bd5f5e3f11593e3756dd8f2fc841b7eef383e92c..7f282e79d248aecd6224c5a8ca69d987ebbef05d 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -244,6 +244,14 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use crate::descriptor::View;
+ use crate::texevents::{Hosted, Shape};
+ 
++#[cfg(any(test, feature = "v8-texture-route-seam"))]
++#[path = "mip_cpu_route.rs"]
++mod mip_cpu_route;
++
++#[cfg(any(test, feature = "v8-texture-route-seam"))]
++#[path = "mip_loaded_route.rs"]
++mod mip_loaded_route;
++
+ /// The bit every handle has set and no address has.
+ pub const HANDLE: u64 = 1 << 62;
+ 
+@@ -1857,7 +1865,14 @@ fn detile(
+             .iter()
+             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+             .collect();
+-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
++        // The optional seam only carries the original CPU input and fill result.
++        // No candidate source, status worker, or runtime preference is wired here.
++        #[cfg(feature = "v8-texture-route-seam")]
++        let filled = mip_cpu_route::OriginalSlice::new(r, bytes, &detile_parts)
++            .fill(data, mip_cpu_route::Disabled, crate::texture::detile_into);
++        #[cfg(not(feature = "v8-texture-route-seam"))]
++        let filled = crate::texture::detile_into(r, bytes, data, &detile_parts);
++        if !filled {
+             add(NOT_DETILED, 1);
+             continue;
+         }
+@@ -3026,27 +3041,75 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
+     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
+             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.bytes);
+-            publish_loaded_detile(handle, &job.hosted, upload, readback);
++            publish_loaded_detile(
++                handle, &job.hosted,
++                #[cfg(feature = "v8-texture-route-seam")]
++                &job.landing,
++                upload, readback,
++            );
+         }
+     }));
+     if finished.is_err() {
+         tracing::warn!(handle, "mips: loaded texture detiling panicked");
+-        publish_loaded_detile(handle, &job.hosted, None, Readback::Unavailable);
++        publish_loaded_detile(
++            handle, &job.hosted,
++            #[cfg(feature = "v8-texture-route-seam")]
++            &job.landing,
++            None, Readback::Unavailable,
++        );
+     }
+     job.landing.finish();
+ }
+ 
+-fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
++fn publish_loaded_detile(
++    handle: u64, hosted: &Arc<Hosted>,
++    #[cfg(feature = "v8-texture-route-seam")] landing: &Arc<Landing>,
++    upload: Option<Op>, readback: Readback<Hosted, Unsent>,
++) {
++    #[cfg(feature = "v8-texture-route-seam")]
++    let mut original = Some(mip_loaded_route::OriginalPublication::new(hosted, landing, upload, readback));
++    #[cfg(feature = "v8-texture-route-seam")]
++    let mut retired = (None, None);
+     with_mips(|m| {
+         if let Ok(r) = record(m, handle)
+             && let Some(loading) = r.loaded.as_mut()
+             && loading.landing.is_some()
+         {
+-            loading.readback = readback;
+-            loading.landing = None;
++            #[cfg(feature = "v8-texture-route-seam")]
++            let (upload, readback) = {
++                let Some(live_landing) = loading.landing.as_ref() else { return };
++                let live_hosted = r.shown.as_ref().map(|(_, _, hosted)| hosted);
++                let Some(pending) = original.as_ref() else { return };
++                if !pending.owns_landing(live_landing) {
++                    return;
++                }
++                if !pending.owns_hosted(live_hosted) {
++                    // The initial deferred landing owns no readback yet. Only
++                    // detach this exact obsolete token, never inherit an
++                    // unrelated upload or clear a newer landing.
++                    if matches!(loading.readback, Readback::Unavailable) {
++                        retired.0 = loading.landing.take();
++                    }
++                    return;
++                }
++                let Some(pair) = original.take().and_then(|p| p.take(live_hosted, live_landing)) else { return };
++                pair
++            };
++            #[cfg(feature = "v8-texture-route-seam")]
++            {
++                let previous = std::mem::replace(&mut loading.readback, readback);
++                retired = (loading.landing.take(), Some(previous));
++            }
++            #[cfg(not(feature = "v8-texture-route-seam"))]
++            {
++                loading.readback = readback;
++                loading.landing = None;
++            }
+             queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+         }
+     });
++    #[cfg(feature = "v8-texture-route-seam")]
++    drop((original, retired));
+ }
+ 
+ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
+@@ -3341,7 +3404,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+         Card(Arc<Hosted>, Plan),
+         Wait(Arc<Landing>),
+     }
+-    let look = || with_mips(|m| {
++    let look = |#[cfg(feature = "v8-texture-route-seam")] waited: Option<&Arc<Landing>>| with_mips(|m| {
+         let r = record(m, handle).map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {level})")))?;
+         let texinfo = r.range.texinfo;
+         let Some(l) = r.loaded.as_ref() else {
+@@ -3356,6 +3419,10 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+             return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")));
+         };
+         if let Some(landing) = &l.landing {
++            #[cfg(feature = "v8-texture-route-seam")]
++            if mip_loaded_route::already_waited(waited, landing) {
++                return Err(unread(NOT_READ, detail, || format!("loaded handle {handle:#x}: finished landing did not publish")));
++            }
+             return Ok(Got::Wait(landing.clone()));
+         }
+         let Some(plan) = plan(&shape, &hosted, level) else {
+@@ -3388,13 +3455,20 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+             })),
+         }
+     });
++    #[cfg(feature = "v8-texture-route-seam")]
++    let mut waited = None;
+     let (hosted, plan) = loop {
+-        match look()? {
++        match look(
++            #[cfg(feature = "v8-texture-route-seam")]
++            waited.as_ref(),
++        )? {
+             Got::Image(image) => return Ok(image),
+             Got::Card(hosted, plan) => break (hosted, plan),
+             Got::Wait(landing) => {
+                 let began = std::time::Instant::now();
+                 landing.wait();
++                #[cfg(feature = "v8-texture-route-seam")]
++                { waited = Some(landing); }
+                 add(LANDING_US, began.elapsed().as_micros() as u64);
+             }
+         }
+diff --git a/crates/larp-gpu/src/nvprofile.rs b/crates/larp-gpu/src/nvprofile.rs
+index fc1389b235b254244e6045140abecc0167c26e47..27afb47df513cb07f623fffc520fdb4b5af0d439 100644
+--- a/crates/larp-gpu/src/nvprofile.rs
++++ b/crates/larp-gpu/src/nvprofile.rs
+@@ -344,6 +344,9 @@ pub enum Outcome {
+ /// Has the bit in this program's profile (the module's comment), saying
+ /// what was found or done.
+ pub fn ensure() -> Outcome {
++    if cfg!(feature = "abcent-private-playtest") {
++        return Outcome::NotHere("driver profile changes disabled in private Abcent playtest".to_owned());
++    }
+     // GPU unit tests can create a real host. Keep the test executable out
+     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
+     if cfg!(test) {
+@@ -371,6 +374,7 @@ fn gpu_tests_leave_the_driver_profile_alone() {
+ /// Before the host device is made: the setting is in this program's driver
+ /// profile from here on (the module's comment). What was found or done is
+ /// said in one line; a failure leaves the steps to the user.
++#[cfg(not(feature = "abcent-private-playtest"))]
+ pub(crate) fn apply() {
+     let setting = format_args!("{SETTING:#010x}");
+     match ensure() {
+diff --git a/crates/larp-gpu/src/residency.rs b/crates/larp-gpu/src/residency.rs
+index e9d0a79a5271ce8bf4c10b029fbbc1da89927270..aa3d0a52412c302e54581fdb3259a9d02020eba5 100644
+--- a/crates/larp-gpu/src/residency.rs
++++ b/crates/larp-gpu/src/residency.rs
+@@ -2,9 +2,14 @@
+ //! Adapted from iPixzl/larp, a0267cf.
+ 
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+-use std::sync::{Mutex, OnceLock};
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
++use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+ use windows::core::Interface;
+ 
+ // Committed read-only textures can be created before paging completes.
+@@ -24,13 +29,39 @@ struct Pending {
+     fence: ID3D12Fence,
+     value: u64,
+     waited: Vec<usize>,
++    cpu_waits: Arc<()>,
++}
++
++struct CpuWait {
++    fence: ID3D12Fence,
++    value: u64,
++    _pin: Arc<()>,
+ }
+ 
++impl Pending {
++    fn pin_cpu_wait(&self) -> CpuWait {
++        CpuWait { fence: self.fence.clone(), value: self.value, _pin: self.cpu_waits.clone() }
++    }
++}
++
++struct WaitRegistration {
++    event: OwnedHandle,
++    _fence: ID3D12Fence,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum WaitFailed { PagingStopped, DeviceLost, EventCreation, Registration, Timeout, EventWait, IncompleteWake }
++
++type WaitFault = (WaitFailed, Option<WaitRegistration>);
++const PAGING_WAIT_MS: u32 = 10_000;
++
+ struct Paging {
+     /// Fences whose last signal came, for the next enqueue (one fence per
+     /// enqueue in flight: the paging queue need not signal them in order).
+     free: Vec<PagingFence>,
+     pending: Vec<Pending>,
++    quarantined: Vec<ID3D12Resource>,
++    quarantined_waits: Vec<WaitRegistration>,
+ }
+ 
+ // VODKA owns one device for the lifetime of the process.
+@@ -38,10 +69,12 @@ static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
+ static PAGING: Mutex<Paging> = Mutex::new(Paging {
+     free: Vec::new(),
+     pending: Vec::new(),
++    quarantined: Vec::new(),
++    quarantined_waits: Vec::new(),
+ });
+ 
+ /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
+-/// without the lock.
++/// without the lock. MAX represents process-sticky paging failure.
+ static PENDING: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Textures made resident asynchronously, enqueues refused, CPU waits in
+@@ -52,6 +85,35 @@ fn paging() -> std::sync::MutexGuard<'static, Paging> {
+     PAGING.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++struct PagingLost;
++
++fn reached(completed: u64, wanted: u64) -> Result<bool, PagingLost> {
++    if completed == u64::MAX { Err(PagingLost) } else { Ok(completed >= wanted) }
++}
++
++fn lost_error(err: &windows::core::Error) -> bool {
++    matches!(err.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET)
++}
++
++fn fatal(p: std::sync::MutexGuard<'static, Paging>, retired: &mut Vec<ID3D12Resource>) -> ! {
++    let reason = if PENDING.load(Ordering::Relaxed) == u64::MAX { WaitFailed::PagingStopped } else { WaitFailed::DeviceLost };
++    fail_wait(p, retired, (reason, None))
++}
++
++fn fail_wait(mut p: std::sync::MutexGuard<'static, Paging>, retired: &mut Vec<ID3D12Resource>, fault: WaitFault) -> ! {
++    PENDING.store(u64::MAX, Ordering::Release);
++    p.quarantined.append(retired);
++    let (reason, registration) = fault;
++    if let Some(registration) = registration {
++        // Registration has no cancellation primitive here. The driver may
++        // still signal it after the CPU deadline. Never close or recycle it.
++        p.quarantined_waits.push(registration);
++    }
++    drop(p);
++    crate::host::fail(format_args!("texture residency paging stopped: {reason:?}"))
++}
++
+ /// A resource created with CREATE_NOT_RESIDENT must be enqueued before
+ /// publication. Older drivers keep the resident creation path.
+ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
+@@ -85,25 +147,42 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool
+     };
+     // Creation and enqueue can enter the driver. Keep them out of the lock
+     // used by queue submission. The caller has yet to publish the texture.
+-    let free = paging().free.pop();
++    let free = {
++        let mut p = paging();
++        if PENDING.load(Ordering::Relaxed) == u64::MAX {
++            fatal(p, &mut Vec::new());
++        }
++        p.free.pop()
++    };
+     let mut f = match free {
+         Some(f) => f,
+         // SAFETY: a plain creation.
+         None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+             Ok(fence) => PagingFence { fence, value: 0 },
+-            Err(_) => {
++            Err(e) => {
++                if lost_error(&e) { fatal(paging(), &mut Vec::new()); }
+                 ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                 return false;
+             }
+         },
+     };
+-    let value = f.value + 1;
++    let Some(value) = f.value.checked_add(1).filter(|&v| v != u64::MAX) else {
++        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
++        return false;
++    };
+     // SAFETY: a live pageable of the device and a fence of ours, used by
+     // this enqueue alone; the paging queue signals `value` once it is resident.
+     let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
+     let mut p = paging();
++    if PENDING.load(Ordering::Relaxed) == u64::MAX || asked.as_ref().is_err_and(lost_error) {
++        // The call was made without PAGING and may have acquired the resource
++        // while another thread latched device loss.
++        p.pending.push(Pending { resource: resource.clone(), fence: f.fence, value, waited: Vec::new(), cpu_waits: Arc::new(()) });
++        fatal(p, &mut Vec::new());
++    }
+     if let Err(e) = asked {
+         p.free.push(f);
++        drop(p);
+         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+         static SAID: AtomicBool = AtomicBool::new(false);
+         if !SAID.swap(true, Ordering::Relaxed) {
+@@ -117,6 +196,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool
+         fence: f.fence,
+         value,
+         waited: Vec::new(),
++        cpu_waits: Arc::new(()),
+     });
+     PENDING.store(p.pending.len() as u64, Ordering::Release);
+     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+@@ -125,22 +205,23 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool
+ 
+ /// Takes the entries whose fence came out of the table, their fences back
+ /// for the next enqueues.
+-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+-    let mut i = 0;
+-    while i < p.pending.len() {
+-        // SAFETY: a plain query (`u64::MAX` once the device is removed).
+-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+-            let done = p.pending.swap_remove(i);
+-            retired.push(done.resource);
+-            p.free.push(PagingFence {
+-                fence: done.fence,
+-                value: done.value,
+-            });
+-        } else {
+-            i += 1;
++fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) -> Result<(), PagingLost> {
++    if PENDING.load(Ordering::Relaxed) == u64::MAX { return Err(PagingLost); }
++    let mut done = Vec::new();
++    for (i, e) in p.pending.iter().enumerate() {
++        // SAFETY: plain fence query.
++        if reached(unsafe { e.fence.GetCompletedValue() }, e.value)? && Arc::strong_count(&e.cpu_waits) == 1 {
++            done.push(i);
+         }
+     }
++    // No mutation until every sample has excluded the removal sentinel.
++    for i in done.into_iter().rev() {
++        let done = p.pending.swap_remove(i);
++        retired.push(done.resource);
++        p.free.push(PagingFence { fence: done.fence, value: done.value });
++    }
+     PENDING.store(p.pending.len() as u64, Ordering::Release);
++    Ok(())
+ }
+ 
+ /// Submit a host command list batch behind pending texture paging work.
+@@ -161,7 +242,8 @@ fn gate(queue: &ID3D12CommandQueue) {
+     let mut retired = Vec::new(); // Release COM references outside the paging lock.
+     let key = queue.as_raw() as usize;
+     let mut p = paging();
+-    prune(&mut p, &mut retired);
++    if prune(&mut p, &mut retired).is_err() { fatal(p, &mut retired); }
++    let mut warning = None;
+     let mut fallback = Vec::new();
+     for e in &mut p.pending {
+         if e.waited.contains(&key) {
+@@ -175,18 +257,25 @@ fn gate(queue: &ID3D12CommandQueue) {
+             }
+             Err(err) => {
+                 // Never submit a reference to memory that is still being paged in.
+-                fallback.push((e.fence.clone(), e.value));
+-                static SAID: AtomicBool = AtomicBool::new(false);
+-                if !SAID.swap(true, Ordering::Relaxed) {
+-                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+-                }
++                if lost_error(&err) { fatal(p, &mut retired); }
++                fallback.push(e.pin_cpu_wait());
++                if warning.is_none() { warning = Some(err); }
+             }
+         }
+     }
+     drop(p);
+-    for (fence, value) in fallback {
+-        wait_for(&fence, value);
++    if let Some(err) = warning {
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Ordering::Relaxed) {
++            tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
++        }
++    }
++    for wait in &fallback {
++        if let Err(error) = wait_for(wait) { fail_wait(paging(), &mut retired, error); }
+     }
++    // Release the CPU pin only outside PAGING. On a terminal failure the
++    // associated pending entry stays owned by the sticky quarantine.
++    if PENDING.load(Ordering::Acquire) == u64::MAX { fatal(paging(), &mut retired); }
+ }
+ 
+ /// Before a view of `resource` is written where a list already sent may
+@@ -200,31 +289,60 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
+     let key = resource.as_raw() as usize;
+     let wait = {
+         let mut p = paging();
+-        prune(&mut p, &mut retired);
++        if prune(&mut p, &mut retired).is_err() { fatal(p, &mut retired); }
+         p.pending
+             .iter()
+             .find(|e| e.resource.as_raw() as usize == key)
+-            .map(|e| (e.fence.clone(), e.value))
++            .map(Pending::pin_cpu_wait)
+     };
+-    if let Some((fence, value)) = wait {
++    if let Some(wait) = wait {
+         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+-        wait_for(&fence, value);
++        if let Err(error) = wait_for(&wait) { fail_wait(paging(), &mut retired, error); }
+     }
++    if PENDING.load(Ordering::Acquire) == u64::MAX { fatal(paging(), &mut retired); }
+ }
+ 
+-fn wait_for(fence: &ID3D12Fence, value: u64) {
+-    // SAFETY: a null event waits synchronously. On failure, poll until
+-    // completion or device removal (GetCompletedValue returns u64::MAX).
+-    unsafe {
+-        if fence
+-            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+-            .is_err()
+-        {
+-            while fence.GetCompletedValue() < value {
+-                std::thread::yield_now();
+-            }
++fn sample_wait(wait: &CpuWait) -> Result<bool, WaitFailed> {
++    if PENDING.load(Ordering::Acquire) == u64::MAX {
++        return Err(WaitFailed::PagingStopped);
++    }
++    // SAFETY: a plain query.
++    reached(unsafe { wait.fence.GetCompletedValue() }, wait.value).map_err(|_| WaitFailed::DeviceLost)
++}
++
++fn wait_for(wait: &CpuWait) -> Result<(), WaitFault> {
++    if sample_wait(wait).map_err(|e| (e, None))? { return Ok(()); }
++    // SAFETY: unnamed, initially unsignalled, private auto-reset event.
++    let raw = unsafe { CreateEventW(None, false, false, None) }.map_err(|_| (WaitFailed::EventCreation, None))?;
++    // SAFETY: CreateEventW returned a new live handle, owned uniquely here.
++    let event = unsafe { OwnedHandle::from_raw_handle(raw.0) };
++    let registration = WaitRegistration { event, _fence: wait.fence.clone() };
++    let handle = HANDLE(registration.event.as_raw_handle());
++    // SAFETY: this live private event and fence are retained on any
++    // unsuccessful path after the registration call was attempted.
++    if let Err(e) = unsafe { wait.fence.SetEventOnCompletion(wait.value, handle) } {
++        let reason = if lost_error(&e) { WaitFailed::DeviceLost } else { WaitFailed::Registration };
++        return Err((reason, Some(registration)));
++    }
++    // SAFETY: the event is live; PAGING was released by both callers.
++    let status = unsafe { WaitForSingleObject(handle, PAGING_WAIT_MS) };
++    // Timeout stays a failure even if the fence crosses the value in the
++    // next instant: the one-shot event was not authoritatively consumed.
++    let outcome = if status == WAIT_TIMEOUT {
++        Err(WaitFailed::Timeout)
++    } else if status != WAIT_OBJECT_0 {
++        Err(WaitFailed::EventWait)
++    } else {
++        match sample_wait(wait) {
++            Ok(true) => Ok(()),
++            Ok(false) => Err(WaitFailed::IncompleteWake),
++            Err(reason) => Err(reason),
+         }
++    };
++    match outcome {
++        Ok(()) => Ok(()),
++        Err(reason) => Err((reason, Some(registration))),
+     }
+ }
+ 
