@@ -223,6 +223,11 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
 }
 
 fn allowed_update_url(url: &str) -> bool {
+    if let Some(path) = url.strip_prefix("https://raw.githubusercontent.com/Stervakim/Absidian/") {
+        return path.split_once("/downloads/").is_some_and(|(commit, file)| {
+            history::valid_commit(commit) && matches!(file, ASSET_NAME | CHECKSUMS_NAME)
+        });
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };

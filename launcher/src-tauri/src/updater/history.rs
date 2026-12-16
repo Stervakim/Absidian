@@ -47,6 +47,22 @@ fn fetch<T: DeserializeOwned>(suffix: &str) -> Result<T> {
         .with_context(|| format!("Parsing {name} release metadata"))
 }
 
+pub(super) fn valid_commit(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// A release without attachments can pin the repository's downloads directory.
+// The body supplies only a commit ID, never a download host or file path.
+fn repository_files(body: &str) -> Result<(String, Option<u64>, String)> {
+    let mut pins = body.lines().filter_map(|line| {
+        line.trim().strip_prefix("<!-- absidian-package:")?.strip_suffix(" -->")
+    });
+    let commit = pins.next().context("Missing Absidian release package")?;
+    ensure!(valid_commit(commit) && pins.next().is_none(), "Invalid package commit");
+    let base = format!("https://raw.githubusercontent.com/{REPO}/{commit}/downloads");
+    Ok((format!("{base}/{ASSET_NAME}"), None, format!("{base}/{CHECKSUMS_NAME}")))
+}
+
 fn info(release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
@@ -80,12 +96,17 @@ fn info(release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
         );
         Ok(file)
     };
-    let zip = asset(ASSET_NAME)?;
-    let sums = asset(CHECKSUMS_NAME)?;
-    ensure!(
-        (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
-        "Invalid release asset size"
-    );
+    let (zip_url, size, sums_url) = if release.assets.is_empty() {
+        repository_files(release.body.as_deref().unwrap_or_default())?
+    } else {
+        let zip = asset(ASSET_NAME)?;
+        let sums = asset(CHECKSUMS_NAME)?;
+        ensure!(
+            (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
+            "Invalid release asset size"
+        );
+        (zip.browser_download_url.clone(), Some(zip.size), sums.browser_download_url.clone())
+    };
     let latest_version = tag[1..].to_owned();
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
@@ -96,10 +117,12 @@ fn info(release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| tag.to_owned()),
         release_url,
-        notes: release.body.unwrap_or_default(),
-        asset_url: Some(zip.browser_download_url.clone()),
-        asset_size: Some(zip.size),
-        checksums_url: Some(sums.browser_download_url.clone()),
+        notes: release.body.unwrap_or_default().lines()
+            .filter(|line| !line.trim().starts_with("<!-- absidian-package:"))
+            .collect::<Vec<_>>().join("\n"),
+        asset_url: Some(zip_url),
+        asset_size: size,
+        checksums_url: Some(sums_url),
         source: "GitHub".to_owned(),
     })
 }
@@ -267,6 +290,28 @@ mod tests {
         let mut incomplete = fixture(tag);
         incomplete.assets.pop();
         assert!(select(vec![incomplete]).is_err());
+    }
+
+    #[test]
+    fn repository_fallback_is_pinned_and_never_replaces_invalid_assets() {
+        let mut r = fixture("v0.0.9-beta");
+        let commit = "abc123456789abcd123456789abcd123456789ab";
+        let pin = format!("<!-- absidian-package:{commit} -->");
+        r.body = Some(format!("Beta notes\n{pin}"));
+        r.assets.clear();
+        let entry = info(r, None).unwrap();
+        assert_eq!(entry.notes, "Beta notes");
+        let url = entry.asset_url.unwrap();
+        assert_eq!(url, format!("https://raw.githubusercontent.com/Stervakim/Absidian/{commit}/downloads/absidian-win64.zip"));
+        assert!(allowed_update_url(&url));
+        assert!(!allowed_update_url(&url.replace("Stervakim", "unknown")));
+        assert!(!allowed_update_url(&url.replace(commit, "main")));
+        assert!(repository_files(&format!("{pin}\n{pin}")).is_err());
+        assert!(repository_files("<!-- absidian-package:main -->").is_err());
+        let mut incomplete = fixture("v0.0.9-beta");
+        incomplete.body = Some(pin);
+        incomplete.assets.pop();
+        assert!(info(incomplete, None).is_err());
     }
 
     #[test]
