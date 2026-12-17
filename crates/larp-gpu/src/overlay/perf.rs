@@ -649,23 +649,23 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, harmonized with the VODKA launcher theme palette.
+    /// Distinct category colours for the VRAM detail chart, not status colours.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [0xf9, 0x73, 0x16],   // Ember orange
-            Pool::Textures => [0xfb, 0xbf, 0x24],   // Warm amber
+            Pool::Streamed => [0xbe, 0xa7, 0xf2],   // Muted violet
+            Pool::Textures => [0x87, 0xd2, 0xf0],   // Ice blue
             Pool::Copies => [0x4a, 0xde, 0x80],     // Ready green
             Pool::FedHeap => [0x38, 0xbd, 0xf8],    // Crisp sky
-            Pool::Geometry => [0xc0, 0x84, 0xfc],   // Soft violet
+            Pool::Geometry => [0x98, 0x7f, 0xc9],   // Deep lavender
             Pool::RayTracing => [0xf8, 0x71, 0x71], // Coral red
             Pool::Bind => [0x2d, 0xd4, 0xbf],       // Teal
             Pool::FrameGen => [0xf4, 0x72, 0xb6],   // Rose
             Pool::Sharpen => [0x86, 0xef, 0xac],    // Mint
             Pool::RayReconstruction => [0x81, 0x8c, 0xf8], // Periwinkle
             Pool::Upload => [0xa3, 0xe6, 0x35],     // Lime
-            Pool::ReadBack => [0xd6, 0xb2, 0x8a],   // Sand
-            Pool::Diagnostics => [0xa8, 0x9f, 0x96],// Warm stone
-            Pool::AliasPool => [0xfd, 0xe0, 0x47],  // Bright gold
+            Pool::ReadBack => [0xc0, 0xc8, 0xd9],   // Cool silver
+            Pool::Diagnostics => [0x9d, 0x98, 0xae],   // Graphite grey
+            Pool::AliasPool => [0xe9, 0xe7, 0xaa],   // Pale lemon
         }
     }
 
@@ -859,10 +859,24 @@ mod sampler {
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
+                rows.push(pipeline_progress(making, waiting));
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    fn pipeline_progress(making: u64, waiting: u64) -> Row {
+        let queued = waiting.saturating_sub(making);
+        let label = "in progress";
+        let room = usize::from(COLUMNS) - label.len() - 1;
+        let mut value = format!("{making} now, {queued} queued");
+        if value.len() > room {
+            value = format!("{making} + {queued} queued");
+        }
+        if value.len() > room {
+            value = if waiting > 999_999_999 { "999M+ left".into() } else { format!("{waiting} left") };
+        }
+        line(label, value, Tone::Fixed)
     }
 
     /// What limits the frame rate (`super::super::advisor`): the figure,
@@ -981,6 +995,22 @@ mod sampler {
                     for span in &row.spans {
                         assert!(span.column as usize + span.text.chars().count() <= COLUMNS as usize, "{d:?}");
                     }
+                }
+            }
+        }
+
+        #[test]
+        fn pipeline_queue_fits_the_expanded_panel() {
+            for waiting in [42, 123_456, u64::MAX] {
+                let row = pipeline_progress(2, waiting);
+                let [label, value] = row.spans.as_slice() else { panic!("expected label and value") };
+                assert_eq!(label.text, "in progress");
+                assert!(label.text.len() < usize::from(value.column));
+                assert_eq!(usize::from(value.column) + value.text.len(), usize::from(COLUMNS));
+                if waiting == 42 {
+                    assert_eq!(value.text, "2 now, 40 queued");
+                } else if waiting == 123_456 {
+                    assert_eq!(value.text, "2 + 123454 queued");
                 }
             }
         }

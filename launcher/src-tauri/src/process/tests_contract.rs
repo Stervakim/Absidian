@@ -63,6 +63,8 @@ fn play() -> Env {
     let mut env = shared();
     env.extend([
         ("ABSIDIAN_NTC", "off"),
+        ("ABSIDIAN_PERF_PROFILE", "balanced"),
+        ("ABSIDIAN_DS_EFFECTS", "0"),
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_LAZY_PIPELINES", "0"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
@@ -148,6 +150,26 @@ fn ntc_hud_is_only_passed_for_collection_or_ntc_play() {
 }
 
 #[test]
+fn r11_modes_round_trip_and_reject_invalid_profile_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    for name in ["balanced", "smooth", "adaptive", "stock"] {
+        config.launch.performance_profile = name.into();
+        config.launch.ds_effects = name != "stock";
+        let saved = serde_json::to_value(&config).unwrap();
+        let loaded: Config = serde_json::from_value(saved).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.launch, config.launch);
+        let child = action(&loaded, temp.path(), Kind::Play, false);
+        assert!(child.get_envs().any(|(key, value)| {
+            key == "ABSIDIAN_PERF_PROFILE" && value == Some(std::ffi::OsStr::new(name))
+        }));
+    }
+    config.launch.performance_profile = "unknown".into();
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn original_texture_cache_is_only_requested_for_opted_in_play() {
     const REQUEST: &str = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
     let temp = tempfile::tempdir().unwrap();
@@ -208,6 +230,8 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ds_trigger_strength: "weak".into(),
         ds_lightbar: "amber".into(),
         ds_haptics: false,
+        performance_profile: "smooth".into(),
+        ds_effects: true,
         dstorage_cache_gb: Some(0),
         ..Default::default()
     };
@@ -264,6 +288,8 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("ABSIDIAN_NTC", "collect"),
+        ("ABSIDIAN_PERF_PROFILE", "smooth"),
+        ("ABSIDIAN_DS_EFFECTS", "1"),
         ("ABSIDIAN_NTC_HUD", "1"),
         ("LARP_ASYNC_COMPUTE", "0"),
         ("LARP_DLSS_PRESET", "K"),
@@ -528,9 +554,12 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 child.env(key, "stale");
             }
             child.env("larp_hdr", "mixed case");
+            child.env("ABSIDIAN_PERF_PROFILE", "stock");
+            child.env("ABSIDIAN_DS_EFFECTS", "1");
             child.env("ABSIDIAN_NTC", "collect");
             child.env("ABSIDIAN_NTC_HUD", "1");
             child.env("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1", "1");
+            child.env("absidian_texture_cache_v2_dir", "stale override");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
@@ -566,9 +595,12 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                expected.insert("ABSIDIAN_PERF_PROFILE".into(), None);
+                expected.insert("ABSIDIAN_DS_EFFECTS".into(), None);
                 expected.insert("ABSIDIAN_NTC".into(), None);
                 expected.insert("ABSIDIAN_NTC_HUD".into(), None);
                 expected.insert("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1".into(), None);
+                expected.insert("ABSIDIAN_TEXTURE_CACHE_V2_DIR".into(), None);
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),
@@ -659,4 +691,40 @@ fn process_status_and_batched_log_payloads() {
             {"source": "stderr", "text": "warning"}
         ])
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn texture_cache_v2_directory_is_an_existing_local_parent_and_play_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut config = fixture(root);
+    let setting = "ABSIDIAN_TEXTURE_CACHE_V2_DIR";
+    let request = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
+    assert!(environment::is_managed_larp_env(setting));
+    assert!(environment::is_managed_larp_env(request));
+    assert!(config::validate_path("textureCacheV2Dir", Path::new("")).is_ok());
+    assert!(config::validate_path("textureCacheV2Dir", Path::new("relative")).is_err());
+    assert!(config::validate_path("textureCacheV2Dir", Path::new(r"\\server\share")).is_err());
+    assert!(config::validate_path("textureCacheV2Dir", &root.join("missing")).is_err());
+
+    let selected = root.join("cache v2 parent");
+    fs::create_dir(&selected).unwrap();
+    config.paths.texture_cache_v2_dir = selected.clone();
+    let setting_value = |cmd: &Command, name: &str| {
+        cmd.get_envs()
+            .find_map(|(key, value)| (key == name).then(|| value.map(std::ffi::OsStr::to_owned)).flatten())
+    };
+    let disabled = prepare_command(&config, root, Kind::Play).unwrap();
+    assert!(setting_value(&disabled, setting).is_none());
+    config.launch.texture_cache_v2 = true;
+    let enabled = prepare_command(&config, root, Kind::Play).unwrap();
+    assert_eq!(setting_value(&enabled, request).as_deref(), Some(std::ffi::OsStr::new("1")));
+    assert_eq!(setting_value(&enabled, setting).as_deref(), Some(selected.as_os_str()));
+    let shaders = prepare_command(&config, root, Kind::Shaders).unwrap();
+    assert!(setting_value(&shaders, setting).is_none());
+    config.paths.texture_cache_v2_dir.clear();
+    let default = prepare_command(&config, root, Kind::Play).unwrap();
+    assert_eq!(setting_value(&default, request).as_deref(), Some(std::ffi::OsStr::new("1")));
+    assert!(setting_value(&default, setting).is_none());
 }

@@ -474,6 +474,63 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
+/// The title's producer publishes a short-lived driving flag. Audio and HID
+/// threads must not walk the live seat/vehicle pointers on every callback.
+pub(crate) fn feedback_in_vehicle() -> bool {
+    use larp_loader::vehicle_notch;
+    vehicle_notch::in_player_vehicle(vehicle_notch::now_ms())
+}
+
+pub(crate) fn on_foot_gameplay() -> bool {
+    in_world() && !feedback_in_vehicle()
+}
+
+/// Animation gait phase for on-foot footsteps: the local player's ECS ped
+/// component `0x14` (leg-swing channels) as two antiphase floats at
+/// `+0x0c4` (one foot) and `+0x0d4` (the other). Positive peaks ~0.25-0.50
+/// alternate between the channels at real footfall
+/// cadence (walk ~2.04 steps/s, sprint ~3.39 steps/s) and the channels remain
+/// near 0 at idle. Returns `None` outside on-foot gameplay or if the component
+/// is unavailable.
+pub(crate) fn gait_foot_phase() -> Option<(f32, f32)> {
+    use larp_loader::vehicle_notch::effect_snapshot as read;
+    const ID: usize = 0x14;
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !on_foot_gameplay() {
+        return None;
+    }
+    let player = usize::from_le_bytes(read(base.checked_add(LOCAL_PLAYER)?)?);
+    if !ptr_ok(player as u64) || read::<1>(player.checked_add(0x30)?)?[0] != ENTITY_TYPE_PED {
+        return None;
+    }
+    let handle = u32::from_le_bytes(read(player.checked_add(0x9c)?)?);
+    let entity = (handle & INVALID_HANDLE_IDX) as usize;
+    if (handle & 0x003e_0000) != 0x0006_0000 || entity >= 0x1_0000 {
+        return None;
+    }
+    let stride = u32::from_le_bytes(read(base.checked_add(PED_COMP_STRIDE)?)?) as usize;
+    let map = usize::from_le_bytes(read(base.checked_add(PED_COMP_MAP)?)?);
+    let pools = usize::from_le_bytes(read(base.checked_add(PED_COMP_POOLS)?)?);
+    if !(ID + 1..=0x400).contains(&stride) || !ptr_ok_u16(map as u64) || !ptr_ok(pools as u64) {
+        return None;
+    }
+    let slot = u16::from_le_bytes(read(map.checked_add((entity * stride + ID) * 2)?)?);
+    if slot == 0xffff {
+        return None;
+    }
+    let pool = read::<16>(pools.checked_add(ID * 16)?)?;
+    let data = usize::from_le_bytes(pool[..8].try_into().ok()?);
+    let size = usize::from_le_bytes(pool[8..].try_into().ok()?);
+    if !ptr_ok(data as u64) || !(0xd8..=0x4_0000).contains(&size) {
+        return None;
+    }
+    let component = data.checked_add(usize::from(slot).checked_mul(size)?)?;
+    let phase = read::<20>(component.checked_add(0xc4)?)?;
+    let x = f32::from_le_bytes(phase[..4].try_into().ok()?);
+    let y = f32::from_le_bytes(phase[16..].try_into().ok()?);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 /// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {

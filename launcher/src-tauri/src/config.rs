@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -33,6 +34,8 @@ pub struct Paths {
     pub larp_exe: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    /// Selected parent of the private Windows Texture Cache v2 namespace.
+    pub texture_cache_v2_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
     /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
@@ -100,6 +103,10 @@ pub struct LaunchOptions {
     pub ntc_hud: bool,
     #[cfg(windows)]
     pub texture_cache_v2: bool,
+    #[cfg(windows)]
+    pub performance_profile: String,
+    #[cfg(windows)]
+    pub ds_effects: bool,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
@@ -122,6 +129,41 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+}
+
+impl LaunchOptions {
+    /// Strips machine- and user-local fields (DLL path, DLC entitlements,
+    /// language, mod/debug/window preferences) so shared profiles carry only
+    /// portable graphics and input tuning.
+    pub(crate) fn portable(&self) -> Self {
+        let defaults = Self::default();
+        Self {
+            mfg_unlocker: defaults.mfg_unlocker,
+            ultimate_edition: defaults.ultimate_edition,
+            vice_city_pack: defaults.vice_city_pack,
+            game_language: defaults.game_language,
+            disable_native_mods: defaults.disable_native_mods,
+            auto_minimize: defaults.auto_minimize,
+            gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
+            ..self.clone()
+        }
+    }
+
+    /// Re-applies this machine's local and DLC fields onto a selected or
+    /// imported profile so switching/deleting never drops entitlements or
+    /// overwrites local paths.
+    pub(crate) fn with_local_from(&self, local: &Self) -> Self {
+        Self {
+            mfg_unlocker: local.mfg_unlocker.clone(),
+            ultimate_edition: local.ultimate_edition,
+            vice_city_pack: local.vice_city_pack,
+            game_language: local.game_language.clone(),
+            disable_native_mods: local.disable_native_mods,
+            auto_minimize: local.auto_minimize,
+            gpu_crash_diagnostics: local.gpu_crash_diagnostics,
+            ..self.clone()
+        }
+    }
 }
 
 impl Default for LaunchOptions {
@@ -148,6 +190,10 @@ impl Default for LaunchOptions {
             ntc_hud: true,
             #[cfg(windows)]
             texture_cache_v2: false,
+            #[cfg(windows)]
+            performance_profile: "balanced".into(),
+            #[cfg(windows)]
+            ds_effects: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -202,6 +248,12 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SettingsProfile {
+    pub launch: LaunchOptions,
+    pub settings: settings::Values,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -209,6 +261,10 @@ pub struct Config {
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
     pub launch: LaunchOptions,
+    // The active profile lives in launch + settings.ini. Only inactive copies go in profiles.
+    #[serde(rename = "activeProfile", alias = "active_profile")]
+    pub active_profile: String,
+    pub profiles: BTreeMap<String, SettingsProfile>,
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
@@ -223,6 +279,8 @@ impl Default for Config {
             linux: Default::default(),
             paths: Paths::default(),
             launch: LaunchOptions::default(),
+            active_profile: "Default".into(),
+            profiles: BTreeMap::new(),
             theme: Theme::default(),
             language: default_language(),
             remember_window_state: true,
@@ -232,7 +290,27 @@ impl Default for Config {
 
 impl Config {
     pub fn initial(base: &Path) -> Self {
-        crate::platform::initial(base)
+        let mut config = crate::platform::initial(base);
+        config.migrate_profiles();
+        config
+    }
+
+    pub(crate) fn migrate_profiles(&mut self) -> bool {
+        if self.active_profile != "Default" {
+            return false;
+        }
+        // Do not rewrite an untouched legacy config just to add profile metadata.
+        let data = &self.paths.data_dir;
+        let customized = self.launch.portable() != LaunchOptions::default()
+            || (!data.as_os_str().is_empty()
+                && settings::load(data).map_or(true, |values| !values.is_empty()));
+        if customized {
+            self.active_profile = (1..)
+                .map(|index| format!("Profile {index}"))
+                .find(|name| !self.profiles.keys().any(|key| key.eq_ignore_ascii_case(name)))
+                .expect("a free profile name");
+        }
+        customized
     }
 
     /// Read saved settings without migrating anything. Updates use this while they
@@ -278,7 +356,7 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
-                if dirty {
+                if config.migrate_profiles() || dirty {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -361,6 +439,14 @@ impl Config {
             matches!(options.ntc_mode.as_str(), "off" | "collect" | "on"),
             "Choose a supported NTC mode"
         );
+        #[cfg(windows)]
+        ensure!(
+            matches!(
+                options.performance_profile.as_str(),
+                "balanced" | "smooth" | "adaptive" | "stock"
+            ),
+            "Choose a supported performance profile"
+        );
         ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
             "Choose a supported shader preparation mode"
@@ -411,7 +497,14 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
 }
 
 fn is_in_source_tree(path: &Path) -> bool {
-    path.ancestors().any(|dir| dir.join(".larp-root").is_file())
+    // Test fixtures can live under the checkout when TMP is on the build drive.
+    // Still check markers inside each fixture, including the path picker contract.
+    #[cfg(test)]
+    let temp = env::temp_dir().canonicalize().ok();
+    let mut ancestors = path.ancestors();
+    #[cfg(test)]
+    let mut ancestors = ancestors.by_ref().take_while(|dir| Some(*dir) != temp.as_deref());
+    ancestors.any(|dir| dir.join(".larp-root").is_file())
 }
 
 pub fn writable_dir(path: &Path) -> Result<PathBuf> {
@@ -427,6 +520,42 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
         "Choose a folder outside the LARP source tree"
     );
     Ok(path)
+}
+
+#[cfg(windows)]
+fn texture_cache_v2_parent(path: &Path) -> Result<()> {
+    use std::{os::windows::fs::MetadataExt, path::{Component, Prefix}};
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+    let path = absolute(path)?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        anyhow::bail!("Choose a local folder for Texture Cache v2");
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        anyhow::bail!("Choose a local folder for Texture Cache v2");
+    };
+    ensure!(
+        components.next() == Some(Component::RootDir)
+            && components.all(|part| matches!(part, Component::Normal(_))),
+        "Choose a local folder for Texture Cache v2"
+    );
+    let root = [u16::from(letter), 58, 92, 0];
+    // SAFETY: root is a NUL-terminated drive root, live for the call.
+    ensure!(
+        unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 3, // DRIVE_FIXED
+        "Choose a local folder for Texture Cache v2"
+    );
+    for dir in path.ancestors().take_while(|dir| dir.has_root()) {
+        let metadata = dir.symlink_metadata()
+            .context("Choose an existing parent folder for Texture Cache v2")?;
+        ensure!(metadata.is_dir(), "Choose an existing parent folder for Texture Cache v2");
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Choose a local folder for Texture Cache v2"
+        );
+    }
+    writable_dir(&path)?;
+    Ok(())
 }
 
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
@@ -456,7 +585,8 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
                 "Check the VODKA core in Settings → Folders."
             );
             ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                !name.eq_ignore_ascii_case("AbsidianLauncher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -494,6 +624,12 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "cacheDir" => {
             writable_dir(path)?;
         }
+        "textureCacheV2Dir" => {
+            #[cfg(windows)]
+            if !path.as_os_str().is_empty() {
+                texture_cache_v2_parent(path)?;
+            }
+        }
         "modsDir" => {
             ensure!(
                 path.as_os_str().is_empty() || absolute(path)?.is_dir(),
@@ -522,8 +658,57 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const BRANDED_CORE_EXE: &str = "Absidian.exe";
+pub(crate) const LEGACY_CORE_EXE: &str = "vodka.exe";
+pub(crate) const OLDEST_CORE_EXE: &str = "larp.exe";
+
+pub(crate) fn release_core_name(name: &std::ffi::OsStr) -> Option<&'static str> {
+    [BRANDED_CORE_EXE, LEGACY_CORE_EXE, OLDEST_CORE_EXE]
+        .into_iter()
+        .find(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+#[cfg(any(windows, test))]
+fn identical_core(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let compare = || -> std::io::Result<bool> {
+        let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+        let mut remaining = a.metadata()?.len();
+        if remaining == 0 || remaining != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut left, mut right) = ([0; 16384], [0; 16384]);
+        while remaining != 0 {
+            let count = remaining.min(left.len() as u64) as usize;
+            a.read_exact(&mut left[..count])?;
+            b.read_exact(&mut right[..count])?;
+            if left[..count] != right[..count] {
+                return Ok(false);
+            }
+            remaining -= count as u64;
+        }
+        Ok(a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0)
+    };
+    compare().unwrap_or(false)
+}
+
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
+    let selected = &paths.larp_exe;
+    if selected.is_absolute()
+        && matches!(selected.file_name().and_then(release_core_name), Some(LEGACY_CORE_EXE | OLDEST_CORE_EXE))
+        && let Some(parent) = selected.parent()
+    {
+        let branded = parent.join(BRANDED_CORE_EXE);
+        // Prefer only the migration copy of a still-existing configured runner.
+        if branded.is_file()
+            && validate_path("larpExe", &branded).is_ok()
+            && (!selected.exists() || identical_core(selected, &branded))
+        {
+            paths.larp_exe = branded;
+            return true;
+        }
+    }
     let is_legacy_name = paths
         .larp_exe
         .file_name()
@@ -541,9 +726,10 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
+        if let Some(core) = [BRANDED_CORE_EXE, LEGACY_CORE_EXE]
+            .into_iter().map(|name| dir.join(name)).find(|path| path.is_file() && validate_path("larpExe", path).is_ok())
+        {
+            paths.larp_exe = core;
             return true;
         }
     }
@@ -646,6 +832,43 @@ mod tests {
     }
 
     #[test]
+    fn seeds_default_for_new_users_and_preserves_legacy_settings_in_profile_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().active_profile, "Default");
+        let data = dir.path().join("data");
+        let path = settings::path(&data);
+        settings::atomic_write(&path, b"[picture]\nupscaler = dlss\n").unwrap();
+        let legacy = serde_json::json!({ "paths": { "dataDir": data }, "launch": { "vsync": true } });
+        fs::write(dir.path().join("launcher-config.json"), legacy.to_string()).unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.active_profile, "Profile 1");
+        assert!(loaded.launch.vsync);
+        assert!(!loaded.profiles.contains_key("Default"));
+        assert_eq!(settings::load(&data).unwrap()["upscaler"], "dlss");
+        assert_eq!(Config::load(dir.path()).unwrap(), loaded);
+    }
+
+    #[test]
+    fn migrates_launch_or_ini_customizations_independently_and_skips_local_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let file = base.join("launcher-config.json");
+        let data = base.join("data");
+        for (launch, ini, expected) in [
+            (serde_json::json!({"mfgUnlocker":"local.dll"}), "", "Default"),
+            (serde_json::json!({"mipBias":-0.5}), "", "Profile 1"),
+            (serde_json::json!({}), "frame_warp = on\n", "Profile 1"),
+        ] {
+            settings::atomic_write(&settings::path(&data), ini.as_bytes()).unwrap();
+            fs::write(&file, serde_json::json!({"paths":{"dataDir":data},"launch":launch}).to_string()).unwrap();
+            let loaded = Config::load(base).unwrap();
+            assert_eq!(loaded.active_profile, expected);
+            assert_eq!(Config::load(base).unwrap(), loaded);
+        }
+    }
+
+    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -733,6 +956,7 @@ mod tests {
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
+        config.active_profile = "Profile 1".into();
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
         config.theme.preset = "paper".into();

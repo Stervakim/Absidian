@@ -78,6 +78,19 @@ class PackageTests(unittest.TestCase):
             self.assertEqual([n for n in archive.getnames() if "launcher" in n], [item.name])
             self.assertNotIn("vodka/vodka-launcher.exe", archive.getnames())
 
+    def test_branded_windows_core_keeps_existing_linux_entry_contract(self):
+        old = self.portable / "vodka.exe"
+        new = self.portable / "Absidian.exe"
+        old.rename(new)
+        self.package()
+        with tarfile.open(self.output) as archive:
+            self.assertEqual(archive.extractfile("vodka/vodka.exe").read(), new.read_bytes())
+            self.assertNotIn("vodka/Absidian.exe", archive.getnames())
+        original = self.output.read_bytes()
+        old.write_bytes(new.read_bytes())
+        self.package(success=False)
+        self.assertEqual(self.output.read_bytes(), original)
+
     def test_missing_launcher_arguments_preserve_previous_archive(self):
         self.output.write_bytes(b"previous")
         for args in ([], self.args[:2], self.args[2:]):

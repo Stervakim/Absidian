@@ -4,6 +4,7 @@ import { icons, segmentedTitleControls } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
 import { graphicsPresets, matchesPreset, presetOverrides } from '../graphics-presets'
 import { getLanguage, t } from '../i18n'
+import { compressTexturesButton, compressTexturesNotice } from '../ntc-compression'
 import {
   compactGpuName,
   displayChoice,
@@ -24,6 +25,7 @@ import {
 } from '../render'
 import { ntcPhase, playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
+import { renderProfileSelect } from '../profiles'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
@@ -90,7 +92,7 @@ function updateShaderDrawer(): void {
   if (msgEl) {
     if (hasDeterminate) {
       msgEl.textContent = state.shaderStats.compatibility ? t('Translating shaders in compatibility mode')
-        : done >= total ? t('Finishing…') : t('Translating shaders')
+        : done >= total ? t('Finishing…') : t('Preparing shaders')
     } else if (!state.process.message || /^preparing shaders$/i.test(state.process.message.trim()) || /^starting/i.test(state.process.message.trim())) {
       msgEl.textContent = state.firstRunPending ? t('Scanning game shader archives…') : t('Scanning game shader archives (~1–2 min on first pass)…')
     } else {
@@ -266,6 +268,8 @@ interface NtcCoverage {
   total: number
   complete: number
   archives: number
+  uncompressed_captures?: number
+  packed_captures?: number
 }
 
 function renderNtcCoverage(data: NtcCoverage | null): string {
@@ -280,6 +284,12 @@ function renderNtcCoverage(data: NtcCoverage | null): string {
   const fmt = new Intl.NumberFormat(language)
   const pct = Math.floor(10000 * covered / total) / 100
   const share = pct.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const { uncompressed_captures: uncompressed, packed_captures: packed } = data
+  const packStats = uncompressed == null || packed == null ? '' : `
+    <div class="ntc-summary">
+      <span>${ru ? 'Образцы без NTC' : 'Uncompressed captures'} <strong>${fmt.format(uncompressed)}</strong></span>
+      <span>${ru ? 'Готовые NTC-блоки' : 'Packed NTC blocks'} <strong>${fmt.format(packed)}</strong></span>
+    </div>`
   const note = ru
     ? 'Учитывается хотя бы один блок текстуры. Сжатие в NTC считается отдельно.'
     : 'A texture counts once at least one block is collected. Compression is tracked separately.'
@@ -292,10 +302,10 @@ function renderNtcCoverage(data: NtcCoverage | null): string {
       <div style="width:${pct}%"></div>
     </div>
     <div class="ntc-summary">
-      <span>${ru ? 'Осталось' : 'Remaining'} <strong>${fmt.format(total - covered)}</strong></span>
-      <span>${ru ? 'Собраны все блоки' : 'All blocks collected'} <strong>${fmt.format(complete)}</strong></span>
+      <span>${ru ? 'Ещё не встречались' : 'Textures not yet seen'} <strong>${fmt.format(total - covered)}</strong></span>
+      <span>${ru ? 'Текстуры со всеми блоками' : 'Textures with all blocks collected'} <strong>${fmt.format(complete)}</strong></span>
     </div>
-    <span class="ntc-note">${note}</span>`
+    ${packStats}<span class="ntc-note">${note}</span>`
 }
 
 async function refreshNtcCoverage(): Promise<void> {
@@ -306,7 +316,7 @@ async function refreshNtcCoverage(): Promise<void> {
   try {
     const data = await invoke<NtcCoverage | null>('ntc_coverage', { larpExe }).catch(() => null)
     if (card !== el('ntc-coverage') || larpExe !== state.config.paths.larpExe) return
-    const id = [getLanguage(), data?.covered, data?.total, data?.complete].join('/')
+    const id = [getLanguage(), data?.covered, data?.total, data?.complete, data?.uncompressed_captures, data?.packed_captures].join('/')
     if (id !== card.dataset.snapshot) {
       card.innerHTML = renderNtcCoverage(data)
       card.dataset.snapshot = id
@@ -345,7 +355,29 @@ function renderPlay(): string {
         </dl>
       </div>
 
-      ${coverage ? `<section id="ntc-coverage" class="ntc-coverage">${renderNtcCoverage(null)}</section>` : ''}
+      ${coverage ? `<section class="ntc-coverage">
+        <div id="ntc-coverage">${renderNtcCoverage(null)}</div>
+        <div class="ntc-actions">
+          <button type="button" class="ntc-reference" data-action="reveal-ntc-reference">
+            ${icons.folder}${getLanguage() === 'ru' ? 'Показать' : 'Show'} reference-v1.ntci
+          </button>
+          ${compressTexturesButton()}
+        </div>
+        <span class="ntc-note" id="ntc-reference-status" role="status"></span>
+        ${compressTexturesNotice()}
+      </section>` : ''}
+
+      <section class="quick-card" aria-label="${tx('Settings profile')}">
+        <div class="section-head">
+          <label class="section-title" for="play-profile">${tx('Settings profile')}</label>
+          <button type="button" class="link-btn" data-action="manage-profiles">${tx('Manage profiles')}${icons.arrowRight}</button>
+        </div>
+        <div class="quick-item">
+          <small class="quick-copy quick-hint">${tx('Choose the settings to use next time you play.')}</small>
+          <div class="quick-pair">${renderProfileSelect('play-profile')}</div>
+        </div>
+      </section>
+
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
           <h2 class="section-title">${tx('Graphics')}</h2>

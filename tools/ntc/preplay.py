@@ -182,11 +182,12 @@ def gpu_supported(cuda, vk):
     return bool(device and adapter and device[1] == adapter[1] and int(device[2]) >= 7)
 
 
-def probe(root):
-    pack.verify_sdk(root)
+def probe(root, sdk=None):
+    sdk = root / "sdk" if sdk is None else sdk
+    pack.verify_sdk_dir(sdk)
 
     def run(*args):
-        return subprocess.check_output([str(root / "sdk/ntc-cli.exe"), *args], cwd=root,
+        return subprocess.check_output([str(sdk / "ntc-cli.exe"), *args], cwd=root,
                                        stderr=subprocess.STDOUT, timeout=25,
                                        creationflags=subprocess.CREATE_NO_WINDOW).decode("utf8", "replace")
     cuda, vk = run("--listCudaDevices"), run("--listAdapters", "--vk")

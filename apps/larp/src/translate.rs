@@ -244,7 +244,7 @@ pub fn run(
     let device = open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = worker_threads(
-        jobs, logical, pipelines, emit::host_is_amd(), larp_gpu::pipeline::compile_slots,
+        jobs, logical, larp_core::cpu::tuning().offline, pipelines, emit::host_is_amd(), larp_gpu::pipeline::compile_slots,
     );
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
@@ -904,13 +904,14 @@ fn spawn_workers<'scope, 'env: 'scope>(
 /// How many threads translate (`jobs`, else every one of `logical`
 /// processors). With `pipelines` each also has the host driver compile,
 /// which commits memory of its own: at most as many as a run's workers
-/// (three quarters of the processors, 2 to 24, at most 8 on an AMD card
+/// (CPU profile, 2 to 24, at most 8 on an AMD card
 /// (`amd`), `larp_gpu::pipeline`; an explicit `jobs` 1 to 24, as
 /// `LARP_PIPELINE_WORKERS` is), and of those what the commit headroom
 /// allows (`slots`, `larp_gpu::pipeline::compile_slots`). At least one.
 fn worker_threads(
     jobs: Option<usize>,
     logical: usize,
+    offline: usize,
     pipelines: bool,
     amd: bool,
     slots: impl Fn(usize) -> usize,
@@ -921,7 +922,7 @@ fn worker_threads(
     let wanted = jobs.map_or_else(
         || {
             // AMD's compiler (`amdxc64`) crashed with more at once (larp #208).
-            let n = (logical * 3 / 4).clamp(2, 24);
+            let n = offline.clamp(1, 24);
             if amd { n.min(8) } else { n }
         },
         |j| j.clamp(1, 24),
@@ -930,7 +931,10 @@ fn worker_threads(
 }
 
 mod discovery;
+mod journal;
+pub(crate) mod digests;
 mod prepare;
+pub(crate) use journal::{activate_startup_journal, install_startup_journal};
 pub use prepare::{PrepareMode, prepare_shaders};
 
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 3a862ed (GPL-3.0-or-later).
@@ -982,15 +986,79 @@ impl Skipped {
     }
 }
 
-fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
+// Adapted from @fantastic-candy (#3028). Resolve only the explicit roots.
+// WalkDir still owns link traversal and reports entries in the original spelling.
+fn input_files<'a>(paths: &'a [PathBuf], cache: Option<&Path>) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
+    let cache = cache.and_then(|dir| dir.canonicalize().ok());
+    paths.iter().flat_map(move |root| {
+        let skip = cache.as_ref().and_then(|cache| nested_output(root, cache));
+        walkdir::WalkDir::new(root).into_iter().filter_entry(move |entry| {
+            entry.depth() == 0 || !entry.file_type().is_dir() || skip.as_ref().is_none_or(|skip| {
+                let mut parts = skip.components();
+                !entry.path().components().all(|part| parts.next().is_some_and(|p| same_component(part, p)))
+                    || parts.next().is_some()
+            })
+        })
+    }).filter_map(Result::ok).filter(|entry| {
         entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
     })
+}
+
+fn nested_output(root: &Path, resolved_cache: &Path) -> Option<PathBuf> {
+    let canonical = root.canonicalize().ok()?;
+    let mut tail = resolved_cache.components();
+    for part in canonical.components() {
+        if !same_component(part, tail.next()?) {
+            return None;
+        }
+    }
+    let tail = tail.as_path();
+    (!tail.as_os_str().is_empty()).then(|| root.join(tail))
+}
+
+fn same_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(not(windows))]
+    { a == b }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let (a, b) = (a.as_os_str(), b.as_os_str());
+        if a == b || (a.is_ascii() && b.is_ascii()) {
+            return a.eq_ignore_ascii_case(b);
+        }
+        unsafe extern "system" {
+            fn CompareStringOrdinal(a: *const u16, na: i32, b: *const u16, nb: i32, ignore_case: i32) -> i32;
+        }
+        let a: Vec<_> = a.encode_wide().collect();
+        let b: Vec<_> = b.encode_wide().collect();
+        // SAFETY: both buffers cover the indicated counts of UTF-16 units.
+        unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_output_maps_back_to_the_walks_junction_spelling() {
+        use std::os::windows::fs::MetadataExt;
+        // Use existing junctions read-only. Creating reparse points may be
+        // unavailable on Wine or forbidden by the volume hosting TEMP.
+        for (base, link, child) in [
+            ("USERPROFILE", ".cargo", "bin"),
+            ("SystemDrive", r"\Users\All Users", "Microsoft"),
+        ] {
+            let Some(parent) = std::env::var_os(base) else { continue };
+            let alias = PathBuf::from(parent).join(link);
+            if !std::fs::symlink_metadata(&alias).is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
+                continue;
+            }
+            let Ok(target) = alias.join(child).canonicalize() else { continue };
+            assert_eq!(nested_output(&alias, &target), Some(alias.join(child)));
+        }
+    }
 
     #[test]
     fn skipped_groups_offsets_and_sorts_by_count_then_reason() {
@@ -1171,25 +1239,31 @@ mod tests {
 
     #[test]
     fn workers_making_pipelines_are_bounded_by_commit_headroom() {
+        // CPU tuning changes the default only. Driver, memory and --jobs still win.
+        assert_eq!(worker_threads(None, 16, 16, true, false, |n| n), 16);
+        assert_eq!(worker_threads(None, 16, 16, true, true, |n| n), 8);
+        assert_eq!(worker_threads(None, 16, 16, true, false, |n| n.min(5)), 5);
+        assert_eq!(worker_threads(Some(4), 16, 16, true, false, |n| n), 4);
+        let generic = |n| larp_core::cpu::Tuning::generic(n).offline;
         // Translation alone: every logical processor, or as asked.
-        assert_eq!(worker_threads(None, 32, false, false, |_| 1), 32);
-        assert_eq!(worker_threads(Some(5), 32, false, false, |_| 1), 5);
+        assert_eq!(worker_threads(None, 32, generic(32), false, false, |_| 1), 32);
+        assert_eq!(worker_threads(Some(5), 32, generic(32), false, false, |_| 1), 5);
         // With pipelines: the runtime's worker count at most, then the
         // commit headroom's slots.
-        assert_eq!(worker_threads(None, 32, true, false, |n| n), 24);
-        assert_eq!(worker_threads(None, 8, true, false, |n| n), 6);
-        assert_eq!(worker_threads(None, 32, true, false, |n| n.min(3)), 3);
-        assert_eq!(worker_threads(Some(64), 32, true, false, |n| n.min(4)), 4);
+        assert_eq!(worker_threads(None, 32, generic(32), true, false, |n| n), 24);
+        assert_eq!(worker_threads(None, 8, generic(8), true, false, |n| n), 6);
+        assert_eq!(worker_threads(None, 32, generic(32), true, false, |n| n.min(3)), 3);
+        assert_eq!(worker_threads(Some(64), 32, generic(32), true, false, |n| n.min(4)), 4);
         // An explicit --jobs is held to the runtime's 24 workers at most too.
-        assert_eq!(worker_threads(Some(64), 32, true, false, |n| n), 24);
-        assert_eq!(worker_threads(Some(3), 32, true, false, |n| n), 3);
-        assert_eq!(worker_threads(Some(0), 32, true, false, |_| 0), 1);
-        assert_eq!(worker_threads(None, 1, false, false, |n| n), 1);
+        assert_eq!(worker_threads(Some(64), 32, generic(32), true, false, |n| n), 24);
+        assert_eq!(worker_threads(Some(3), 32, generic(32), true, false, |n| n), 3);
+        assert_eq!(worker_threads(Some(0), 32, generic(32), true, false, |_| 0), 1);
+        assert_eq!(worker_threads(None, 1, generic(1), false, false, |n| n), 1);
         // On an AMD card, 8 at most unless --jobs asks, as a run's workers.
-        assert_eq!(worker_threads(None, 16, true, true, |n| n), 8);
-        assert_eq!(worker_threads(None, 32, true, true, |n| n), 8);
-        assert_eq!(worker_threads(None, 8, true, true, |n| n), 6);
-        assert_eq!(worker_threads(Some(12), 32, true, true, |n| n), 12);
-        assert_eq!(worker_threads(None, 32, false, true, |n| n), 32);
+        assert_eq!(worker_threads(None, 16, generic(16), true, true, |n| n), 8);
+        assert_eq!(worker_threads(None, 32, generic(32), true, true, |n| n), 8);
+        assert_eq!(worker_threads(None, 8, generic(8), true, true, |n| n), 6);
+        assert_eq!(worker_threads(Some(12), 32, generic(32), true, true, |n| n), 12);
+        assert_eq!(worker_threads(None, 32, generic(32), false, true, |n| n), 32);
     }
 }

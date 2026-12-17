@@ -10,9 +10,11 @@ mod hardware;
 mod instance;
 mod mods;
 mod ntc_coverage;
+mod ntc_compress;
 mod pcsetup;
 mod platform;
 mod process;
+mod profiles;
 mod quick_play;
 mod runtimes;
 mod save_import;
@@ -112,7 +114,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
-        display_name: "Absidian 0.7.6 NTC",
+        display_name: "Absidian R11 0.7.7",
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
@@ -294,6 +296,26 @@ fn save_config(
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     Ok(())
+}
+
+#[tauri::command]
+fn edit_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: profiles::Action,
+) -> Reply<(Config, Values)> {
+    let (_operation, _settings) = begin_operation(&state, "profile-busy")?;
+    if state.runner.busy() {
+        return Err("profile-busy".into());
+    }
+    reply(platform::ready(&state.base))?;
+    profiles::edit(&state.base, config, action).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> Reply<()> {
+    let _settings = settings_write(&state.settings_io)?;
+    reply(profiles::export(config, &path))
 }
 
 #[tauri::command]
@@ -502,7 +524,10 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://github.com/skuza-oss/vodka/releases"),
+    ("releases", "https://github.com/Stervakim/Absidian/releases"),
+    ("absidian-readme", "https://github.com/Stervakim/Absidian/blob/main/README.md"),
+    ("absidian-readme-ru", "https://github.com/Stervakim/Absidian/blob/main/README.ru.md"),
+    ("absidian-license", "https://github.com/Stervakim/Absidian/blob/main/LICENSE"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
@@ -665,6 +690,14 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some("--playtest-plan".as_ref()) {
+        if let Err(error) = process::export_playtest_plan() {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+        return;
+    }
     #[cfg(all(target_os = "linux", not(test)))]
     if platform::lease::monitor_requested() {
         platform::lease::monitor().expect("Monitoring the runner lease");
@@ -703,12 +736,18 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            ntc_compress::ntc_compress_status,
+            ntc_compress::ntc_choose_compressor,
+            ntc_compress::ntc_start_compression,
             ntc_coverage::ntc_coverage,
+            ntc_coverage::reveal_ntc_reference,
             check_path,
             first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,
             shortcut::remove_desktop_shortcut,
+            edit_profile,
+            export_profile,
             load_settings,
             save_settings,
             load_bindings,

@@ -335,3 +335,53 @@ test('Later survives reload only for that release and manual checks always give 
   await offline
   assert.equal(result.textContent, 'offline')
 })
+
+test('Absidian checks on request and pins installation to the reviewed beta', async () => {
+  const s = fixture()
+  s.boot.platform = { updateMode: 'on-demand' }
+  await s.checkForUpdates(false)
+  await s.installUpdate('v0.0.8-alpha')
+  assert.equal(s.requests.length, 0)
+  const pending = s.checkForUpdates(true)
+  assert.equal(s.requests[0].command, 'check_update')
+  s.requests[0].resolve({ latestVersion: '0.0.9-beta', updateAvailable: true, notes: 'Release notes' })
+  await pending
+  assert.ok(s.dialog.open)
+  await s.installUpdate('v1.0.0')
+  assert.equal(s.requests.length, 1)
+  s.dialog.next.onclick({ detail: 1 })
+  await tick()
+  assert.equal(s.requests[1].command, 'install_update')
+  assert.equal(s.requests[1].args.version, 'v0.0.9-beta')
+  s.requests[1].resolve({})
+})
+
+test('Texture Cache v2 uses its own native folder picker and persists only the selected parent', async () => {
+  const s = fixture()
+  s.config.paths.cacheDir = 'C:/existing-shader-cache'
+  s.pathFields.push({ key: 'textureCacheV2Dir', label: 'Texture Cache v2 Location', optional: true })
+  s.open = async options => {
+    assert.equal(options.directory, true)
+    assert.equal(options.multiple, false)
+    assert.equal(options.defaultPath, undefined)
+    return 'D:/Games'
+  }
+  s.refreshReady = async () => {}
+  s.flashSaved = () => {}
+  const saving = s.pickPath('textureCacheV2Dir')
+  await tick()
+  const check = s.requests.shift()
+  assert.equal(check.command, 'check_path')
+  assert.equal(check.args.key, 'textureCacheV2Dir')
+  assert.equal(check.args.path, 'D:/Games')
+  check.resolve()
+  await tick()
+  const write = s.requests.shift()
+  assert.equal(write.command, 'save_config')
+  assert.equal(write.args.config.paths.textureCacheV2Dir, 'D:/Games')
+  assert.equal(write.args.config.paths.cacheDir, 'C:/existing-shader-cache')
+  assert.equal(s.config.paths.textureCacheV2Dir, undefined)
+  write.resolve()
+  assert.equal(await saving, true)
+  assert.equal(s.config.paths.textureCacheV2Dir, 'D:/Games')
+})

@@ -1,18 +1,39 @@
 //! Validate the whole package before moving any installed files. Keep backups
 //! until the new launcher starts successfully, including a separate running exe.
 use super::*;
+use crate::config::{BRANDED_CORE_EXE, LEGACY_CORE_EXE, OLDEST_CORE_EXE, release_core_name};
+
+pub(super) const LEGACY_LAUNCHER: &str = "vodka-launcher.exe";
+pub(super) const BRANDED_LAUNCHER: &str = "AbsidianLauncher.exe";
 
 pub(super) struct Package {
     entries: Vec<(PathBuf, Vec<u8>)>,
-    launcher: Option<Vec<u8>>,
+    launcher: Option<(&'static str, Vec<u8>)>,
     vodka: bool,
 }
 
-pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
+pub(super) fn unpack(archive_file: File, expected_tag: Option<&str>) -> Result<Package> {
+    let mut directory = std::io::BufReader::new(archive_file.try_clone()?);
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
+    // zip 4.6 keeps only the last central-directory record with a given name.
+    // Count physical records before extracting so an exact duplicate cannot hide.
+    directory.seek(SeekFrom::Start(archive.central_directory_start()))?;
+    for _ in 0..archive.len() {
+        let mut header = [0; 46];
+        directory.read_exact(&mut header)?;
+        ensure!(&header[..4] == b"PK\x01\x02", "Invalid release ZIP directory");
+        let trailing: u64 = header[28..34]
+            .chunks_exact(2)
+            .map(|pair| u64::from(u16::from_le_bytes([pair[0], pair[1]])))
+            .sum();
+        directory.seek(SeekFrom::Current(trailing as i64))?;
+    }
+    let mut signature = [0; 4];
+    directory.read_exact(&mut signature)?;
+    ensure!(&signature != b"PK\x01\x02", "Duplicate release ZIP entry");
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_vodka_exe = false;
+    let mut launcher_payload = None;
+    let mut core = None;
 
     let mut paths = std::collections::HashSet::new();
     let mut remaining = MAX_RELEASE_ZIP;
@@ -46,9 +67,13 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             rel.display()
         );
         remaining -= bytes.len() as u64;
-        if rel == Path::new("vodka.exe")
-            || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
+        let launcher_name = match rel.to_str() {
+            Some(LEGACY_LAUNCHER) => Some(LEGACY_LAUNCHER),
+            Some(BRANDED_LAUNCHER) => Some(BRANDED_LAUNCHER),
+            _ => None,
+        };
+        let core_name = rel.file_name().and_then(release_core_name);
+        if core_name.is_some() || launcher_name.is_some()
         {
             ensure!(
                 !bytes.is_empty(),
@@ -56,50 +81,41 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
-            launcher_bytes = Some(bytes);
+        if let Some(name) = launcher_name {
+            ensure!(launcher_payload.is_none(), "Multiple launcher entries in release ZIP");
+            launcher_payload = Some((name, bytes));
         } else {
-            if rel == Path::new("vodka.exe") {
-                installed_vodka_exe = true;
+            if let Some(name) = core_name {
+                ensure!(core.is_none(), "Multiple core entries in release ZIP");
+                core = Some(name);
             }
             entries.push((rel, bytes));
         }
     }
 
+    let core = core.context("Downloaded release archive is missing the core executable")?;
+    let installed_vodka_exe = core != OLDEST_CORE_EXE;
     ensure!(
-        installed_vodka_exe
-            || entries
-                .iter()
-                .any(|(path, _)| path == Path::new("larp.exe")),
-        "Downloaded release archive is missing the core executable"
-    );
-    ensure!(
-        !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
+        !installed_vodka_exe || launcher_payload.is_some(),
+        "Downloaded Absidian release is missing AbsidianLauncher.exe or vodka-launcher.exe"
     );
 
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
-    // before touching shader-replace/ or the launcher executable.
-    let core = if installed_vodka_exe {
-        "vodka.exe"
-    } else {
-        "larp.exe"
-    };
+    // Replace the core before touching shaders or the launcher.
     entries.sort_by_key(|(rel, _)| rel != Path::new(core));
 
-    if let Some(tag) = rollback {
+    if let Some(tag) = expected_tag {
         ensure!(
             installed_vodka_exe && !paths.contains("larp.exe"),
             "This release predates paired VODKA builds"
         );
-        let launcher = launcher_bytes
-            .as_deref()
-            .context("Rollback requires a launcher")?;
+        let (_, launcher) = launcher_payload
+            .as_ref()
+            .context("The release must include a launcher")?;
         history::verify_pair(tag, &entries[0].1, launcher)?;
     }
     Ok(Package {
         entries,
-        launcher: launcher_bytes,
+        launcher: launcher_payload,
         vodka: installed_vodka_exe,
     })
 }
@@ -409,16 +425,24 @@ impl<'a> Journal<'a> {
 // Older packages always install vodka.exe. With a custom runner name they
 // would leave the configured runtime unchanged and downgrade only the launcher.
 // Read the saved path without Config::load, which may migrate and rewrite it.
+fn adjacent_core(current: &Path) -> PathBuf {
+    let branded = current.with_file_name(BRANDED_CORE_EXE);
+    if branded.is_file() {
+        branded
+    } else {
+        current.with_file_name(LEGACY_CORE_EXE)
+    }
+}
+
 pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Result<PathBuf> {
     let core = if selected.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        adjacent_core(current)
     } else {
         selected.to_owned()
     };
     ensure!(
-        core.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")),
-        "Select the VODKA executable (vodka.exe)"
+        matches!(core.file_name().and_then(release_core_name), Some(BRANDED_CORE_EXE | LEGACY_CORE_EXE)),
+        "Select the Absidian core executable (Absidian.exe or vodka.exe)"
     );
     crate::config::validate_path("larpExe", &core)?;
     let file = base.join("launcher-config.json");
@@ -439,7 +463,7 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     // With no saved path only the adjacent runner is implied. In particular,
     // losing a previously verified external selection must cancel the install.
     let expected = if saved.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        adjacent_core(current)
     } else {
         saved
     };
@@ -450,10 +474,21 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     Ok(core.parent().context("Missing VODKA directory")?.to_owned())
 }
 
+#[cfg(test)]
 pub(super) fn apply(
     package: Package,
     root: &Path,
     current: Option<&Path>,
+    launch: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(Option<Vec<u8>>, bool)> {
+    apply_for_active_core(package, root, current, None, launch)
+}
+
+pub(super) fn apply_for_active_core(
+    package: Package,
+    root: &Path,
+    current: Option<&Path>,
+    active: Option<&str>,
     launch: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<(Option<Vec<u8>>, bool)> {
     let mut journal = Journal {
@@ -467,15 +502,37 @@ pub(super) fn apply(
         // Finish every fallible write (including a separate launcher volume)
         // before moving any original. Only the renames need rolling back.
         let mut staged = Vec::with_capacity(package.entries.len());
+        if let Some((incoming, bytes)) = package.entries.first()
+            && incoming.file_name().and_then(release_core_name).is_some()
+        {
+            let incoming_name = incoming.file_name().and_then(release_core_name).unwrap();
+            let active = active.or_else(|| current
+                .map(|_| root.join(BRANDED_CORE_EXE))
+                .filter(|file| file.is_file())
+                .map(|_| BRANDED_CORE_EXE))
+                .or_else(|| current
+                    .map(|_| root.join(LEGACY_CORE_EXE))
+                    .filter(|file| file.is_file())
+                    .map(|_| LEGACY_CORE_EXE));
+            if let Some(name) = active
+                && name != incoming_name
+                && (name == BRANDED_CORE_EXE || incoming_name == BRANDED_CORE_EXE)
+            {
+                let alias = root.join(name);
+                // Replace the active file first: a Windows image lock must
+                // abort the whole operation before installing the new name.
+                staged.push((stage(&alias, bytes)?, alias, bytes));
+            }
+        }
         for (rel, bytes) in &package.entries {
             journal.ensure_parent(root, rel)?;
             let dest = root.join(rel);
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join(package.launcher.as_ref().map_or(LEGACY_LAUNCHER, |(name, _)| *name));
         let mut launchers = Vec::new();
         let mut target = current;
-        if let (Some(current), Some(bytes)) = (current, &package.launcher) {
+        if let (Some(current), Some((_, bytes))) = (current, &package.launcher) {
             if canonical != current
                 && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
             {
@@ -500,7 +557,7 @@ pub(super) fn apply(
     if let Err(error) = result {
         return Err(journal.restore(error));
     }
-    Ok((package.launcher, package.vodka))
+    Ok((package.launcher.map(|(_, bytes)| bytes), package.vodka))
 }
 
 #[cfg(test)]
@@ -517,9 +574,117 @@ mod tests {
                     b"new shader".to_vec(),
                 ),
             ],
-            launcher: Some(b"new launcher".to_vec()),
+            launcher: Some((LEGACY_LAUNCHER, b"new launcher".to_vec())),
             vodka: true,
         }
+    }
+
+    #[test]
+    fn launcher_archive_names_are_unambiguous_and_new_name_restarts() {
+        for (names, expected) in [
+            (vec!["AbsidianLauncher.exe"], Some("AbsidianLauncher.exe")),
+            (vec!["vodka-launcher.exe"], Some("vodka-launcher.exe")),
+            (vec!["vodka-launcher.exe", "AbsidianLauncher.exe"], None),
+            (vec!["AbsidianLauncher.exe", "vodka-launcher.exe"], None),
+            (vec!["AbsidianLauncher.exe", "./AbsidianLauncher.exe"], None),
+        ] {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("vodka.exe", opts).unwrap();
+            writer.write_all(b"new core").unwrap();
+            for name in names {
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(b"new launcher").unwrap();
+            }
+            let package = unpack(writer.finish().unwrap(), None);
+            if let Some(expected) = expected {
+                let root = tempfile::tempdir().unwrap();
+                let current = root.path().join("portable.exe");
+                fs::write(&current, b"old launcher").unwrap();
+                apply(package.unwrap(), root.path(), Some(&current), |target| {
+                    assert_eq!(target, root.path().join(expected));
+                    assert_eq!(fs::read(target).unwrap(), b"new launcher");
+                    Ok(())
+                }).unwrap();
+                assert_eq!(fs::read(&current).unwrap(), b"new launcher");
+            } else {
+                assert!(package.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn branded_core_update_and_rollback_keep_selected_alias_transactional() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let legacy = root.join(LEGACY_CORE_EXE);
+        let branded = root.join(BRANDED_CORE_EXE);
+        let launcher = root.join(BRANDED_LAUNCHER);
+        fs::write(&legacy, b"old core").unwrap();
+        fs::write(&launcher, b"old launcher").unwrap();
+        let pack = |names: &[&str], bytes: &[u8]| {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in names {
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.start_file(BRANDED_LAUNCHER, opts).unwrap();
+            writer.write_all(b"new launcher").unwrap();
+            unpack(writer.finish().unwrap(), None)
+        };
+        assert!(pack(&[BRANDED_CORE_EXE, LEGACY_CORE_EXE], b"mixed").is_err());
+        assert!(pack(&[BRANDED_CORE_EXE, OLDEST_CORE_EXE], b"mixed").is_err());
+        let brand = || pack(&[BRANDED_CORE_EXE], b"brand core").unwrap();
+        assert!(apply_for_active_core(brand(), root, Some(&launcher), Some(LEGACY_CORE_EXE), |_| {
+            bail!("restart failed")
+        }).is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), b"old core");
+        assert!(!branded.exists());
+        apply_for_active_core(brand(), root, Some(&launcher), Some(LEGACY_CORE_EXE), |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"brand core");
+        assert_eq!(fs::read(&branded).unwrap(), b"brand core");
+        let mut paths = crate::config::Paths { larp_exe: legacy.clone(), ..Default::default() };
+        assert!(crate::config::migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, branded);
+        // The synthetic launcher does not bootstrap and clean its own backup.
+        fs::remove_file(append_suffix(&launcher, ".old")).unwrap();
+        apply_for_active_core(pack(&[LEGACY_CORE_EXE], b"rollback core").unwrap(), root, Some(&launcher), Some(BRANDED_CORE_EXE), |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&legacy).unwrap(), b"rollback core");
+        assert_eq!(fs::read(&branded).unwrap(), b"rollback core");
+    }
+
+    #[test]
+    fn exact_duplicate_launcher_central_record_is_rejected() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for name in ["vodka.exe", BRANDED_LAUNCHER, "_bsidianLauncher.exe"] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"fixture").unwrap();
+        }
+        let mut data = writer.finish().unwrap().into_inner();
+        for index in 0..data.len() {
+            if data[index..].starts_with(b"_bsidianLauncher.exe") {
+                data[index] = b'A';
+            }
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&data).unwrap();
+        assert_eq!(
+            unpack(file, None).err().unwrap().to_string(),
+            "Duplicate release ZIP entry"
+        );
+    }
+
+    #[test]
+    #[ignore = "Pass ABSIDIAN_TEST_RELEASE_ZIP and ABSIDIAN_TEST_LAUNCHER"]
+    fn verify_packaged_absidian_release() {
+        let path = std::env::var_os("ABSIDIAN_TEST_RELEASE_ZIP").unwrap();
+        let expected = std::env::var("ABSIDIAN_TEST_LAUNCHER").unwrap();
+        let tag = format!("v{}", CURRENT_VERSION);
+        let package = unpack(File::open(path).unwrap(), Some(&tag)).unwrap();
+        assert!(package.vodka);
+        assert_eq!(package.launcher.unwrap().0, expected);
     }
 
     #[test]

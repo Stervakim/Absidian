@@ -30,6 +30,7 @@ export interface Paths {
   larpExe: string
   dataDir: string
   cacheDir: string
+  textureCacheV2Dir?: string
   bindings: string
   shaderReplace: string
   modsDir: string
@@ -54,6 +55,8 @@ export interface LaunchOptions {
   ntcMode?: 'off' | 'collect' | 'on'
   ntcHud?: boolean
   textureCacheV2?: boolean
+  performanceProfile?: 'balanced' | 'smooth' | 'adaptive' | 'stock'
+  dsEffects?: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
@@ -94,7 +97,7 @@ export interface LinuxOptions {
 }
 
 export interface PlatformFacts {
-  updateMode: 'automatic' | 'manual' | 'disabled'
+  updateMode: 'on-demand' | 'automatic' | 'manual' | 'disabled'
   archive: string
   profile: boolean
   agility: boolean
@@ -121,6 +124,8 @@ export interface Config {
   rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
+  activeProfile: string
+  profiles: Record<string, { launch: LaunchOptions; settings: Values }>
   theme: Theme
   language: Language
 }
@@ -175,6 +180,8 @@ export interface Hardware {
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  driverVersion?: string
+  additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
   os: string
 }

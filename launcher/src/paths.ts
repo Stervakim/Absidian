@@ -16,7 +16,8 @@ import { open } from '@tauri-apps/plugin-dialog'
 
 async function refreshReady(): Promise<void> {
   const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
-  const snapshot = allKeys.map(k => state.config.paths[k])
+  if (!state.config.linux) allKeys.push('textureCacheV2Dir')
+  const snapshot = allKeys.map(k => state.config.paths[k] ?? '')
 
   const game = state.config.linux?.gameFile || state.config.paths.gameDir
   const results = await Promise.allSettled(
@@ -26,7 +27,7 @@ async function refreshReady(): Promise<void> {
   )
 
   if (game !== (state.config.linux?.gameFile || state.config.paths.gameDir)) return
-  if (allKeys.some((k, i) => state.config.paths[k] !== snapshot[i])) return
+  if (allKeys.some((k, i) => (state.config.paths[k] ?? '') !== snapshot[i])) return
 
   const wasReady = state.ready
   allKeys.forEach((key, i) => {
@@ -35,7 +36,7 @@ async function refreshReady(): Promise<void> {
     const res = results[i]
     if (res.status === 'fulfilled') {
       if (field.optional && !raw) {
-        state.pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Auto' : 'Optional' }
+        state.pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' || key === 'textureCacheV2Dir' ? 'Auto' : 'Optional' }
       } else {
         state.pathStates[key] = { state: 'ok', detail: field.optional ? 'Active' : 'Ready' }
         if (key === 'gameDir' && res.value) state.pathStates[key].version = res.value
@@ -78,19 +79,21 @@ async function refreshReady(): Promise<void> {
 }
 
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
-  if (state.updateInstalling) return Promise.resolve(false)
-  if (key !== 'cacheDir') return savePath(key, value)
-  // The input's change event runs on blur, before Open receives its click.
-  // Keep that edit's result even if validation finishes before the click.
-  const edit: CacheEdit = { value }
-  state.cacheEdit = edit
-  edit.saved = savePath(key, value, edit)
-  return edit.saved
+  if (state.updateInstalling || state.editingProfile) return Promise.resolve(false)
+  // Blur starts validation before Open or the profile selector gets the click.
+  // A profile swap must wait even for paths that have not reached saveConfig.
+  const edit: CacheEdit | undefined = key === 'cacheDir' ? { value } : undefined
+  if (edit) state.cacheEdit = edit
+  const saved = savePath(key, value, edit)
+  if (edit) edit.saved = saved
+  const pending = state.pendingPaths ??= new Set()
+  pending.add(saved)
+  return saved.finally(() => pending.delete(saved))
 }
 
 async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit): Promise<boolean> {
   const revision = state.updateRevision
-  const previous = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
+  const previous = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key] ?? ''
   const original = el<HTMLInputElement>('path-' + key)
   const syncInput = (next: string) => {
     const input = edit ? el<HTMLInputElement>('path-cacheDir') : original
@@ -130,7 +133,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (edit && edit !== state.cacheEdit) return false
     if (revision !== state.updateRevision) {
-      syncInput(key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key])
+      syncInput(key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key] ?? '')
       return false
     }
     // Without a chosen file, the bindings file follows the game and data folders.
@@ -145,7 +148,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (reloadBindings && key !== 'gameDir') invalidateBindings()
     if (key === 'mfgUnlocker') state.config.launch.mfgUnlocker = value
-    else if (!edit && key !== 'larpExe' && key !== 'gameDir') state.config.paths[key] = value
+    else if (!edit && key !== 'larpExe' && key !== 'gameDir' && key !== 'textureCacheV2Dir') state.config.paths[key] = value
     if (key === 'dataDir') {
       state.saveSourcesRequest++
       state.saveSources = null
@@ -170,7 +173,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         state.cacheWrite = undefined
         if (!state.cacheEdit) syncInput(state.config.paths.cacheDir)
       }
-    } else if (key === 'larpExe' || key === 'gameDir') {
+    } else if (key === 'larpExe' || key === 'gameDir' || key === 'textureCacheV2Dir') {
       await saveConfig(label, { key, value, gameFile })
       if (key === 'gameDir') invalidateBindings()
     } else await saveConfig(label)
@@ -199,14 +202,14 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
   } catch (error) {
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
     if (edit && !saved) syncInput(edit.value = state.config.paths.cacheDir)
-    else if (!edit && (key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]) === previous) syncInput(previous)
+    else if (!edit && (key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key] ?? '') === previous) syncInput(previous)
     setNotice(error, true)
     return false
   }
 }
 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | undefined> {
-  if (state.updateInstalling || (key === 'larpExe' && state.boot?.platform && !state.boot.platform.pickers.some(([id]) => id === key))) return
+  if (state.updateInstalling || (key === 'textureCacheV2Dir' && state.config.linux) || (key === 'larpExe' && state.boot?.platform && !state.boot.platform.pickers.some(([id]) => id === key))) return
   const revision = state.updateRevision
   const before = key === 'cacheDir' ? state.cacheEdit : undefined
   const field = pathFields.find(f => f.key === key)

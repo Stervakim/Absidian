@@ -82,7 +82,7 @@ function updateActionbar(): void {
   const phase = ntcPhase(state.process)
   const playing = active && state.process?.kind === 'play' && !phase
   const preparing = active && state.process?.kind === 'shaders'
-  const blocked = state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || !!state.setupBusy
+  const blocked = state.editingProfile || state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || !!state.setupBusy
   const label = active
     ? state.stopping ? (playing ? t('Stopping…') : t('Canceling…')) : playing ? t('Stop game') : t('Cancel')
     : state.starting ? t('Starting…') : t('Play')

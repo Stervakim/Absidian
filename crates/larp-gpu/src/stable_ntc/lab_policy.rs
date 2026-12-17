@@ -34,7 +34,7 @@ impl Pins {
     }
 }
 pub(crate) fn matches_adapter(expected:u64,luid:u64,vendor:u32,software_or_remote:bool)->bool {
-    expected!=0 && luid==expected && vendor==0x10de && !software_or_remote
+    expected!=0 && luid==expected && crate::vendor::private_lab_adapter(vendor) && !software_or_remote
 }
 
 #[derive(Clone,Copy,Default)]

@@ -2,6 +2,7 @@ import { backendText } from './backend-text'
 import {
   allowsNative,
   automaticSwitchOptions,
+  decorationResolution,
   defaultUpscalerMode,
   fovSlider,
   hdrSliderFields,
@@ -431,6 +432,8 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 }
 
 function renderTitleSettingRow(def: Definition): string {
+  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution : undefined
+  const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? state.config.launch.resolution : displayChoice(def.key)
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
@@ -439,7 +442,7 @@ function renderTitleSettingRow(def: Definition): string {
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
-      : friendlyDescriptions[def.key] ?? def.description
+      : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
@@ -450,14 +453,14 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="slider-control">
         <input type="range" id="${id}" class="slider-input ${sl.isDefault ? 'is-default' : ''}"
           data-slider="${esc(def.key)}" min="${sl.min}" max="${sl.max}" step="1" value="${sl.index}"
-          style="--fill:${sl.pct}%" aria-label="${tx(def.label)}" aria-valuetext="${esc(sl.text)}"${dim.disabled ? ' disabled' : ''}>
+          style="--fill:${sl.pct}%" aria-label="${tx(label)}" aria-valuetext="${esc(sl.text)}"${dim.disabled ? ' disabled' : ''}>
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (def.key === 'upscaler_mode') {
     cellClass += ' wide'
     controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
   } else if (!isRes && titleSwitchOff[def.key]) {
-    controlHtml = renderSwitch('title-switch', def.key, def.label, current === 'on', dim.disabled)
+    controlHtml = renderSwitch('title-switch', def.key, label, current === 'on', dim.disabled)
   } else if (!isRes && segmentedTitleControls[def.key]) {
     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
@@ -472,7 +475,7 @@ function renderTitleSettingRow(def: Definition): string {
         : t('Auto')
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...def.choices.map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
+      ...def.choices.map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
     ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -489,16 +492,16 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="setting-info">
         <div class="setting-label-row">
           ${!isRes && !titleSwitchOff[def.key] && (segmentedTitleControls[def.key] || isBinarySwitchDef(def))
-            ? `<span class="setting-label">${tx(def.label)}</span>`
-            : `<label class="setting-label" for="${id}">${tx(def.label)}</label>`}
+            ? `<span class="setting-label">${tx(label)}</span>`
+            : `<label class="setting-label" for="${id}">${tx(label)}</label>`}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
-        ${def.advanced || !desc ? '' : '<p class="setting-desc">' + tx(desc) + '</p>'}
+        ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="${isRes ? 'option' : 'setting'}" data-revert-key="${esc(def.key)}"
-          title="${tx('Reset {0}', t(def.label))}" aria-label="${tx('Reset {0}', t(def.label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
+          title="${tx('Reset {0}', t(label))}" aria-label="${tx('Reset {0}', t(label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
       ${def.key === 'frame_generator' ? runtimeNote('dlss') : ''}
@@ -512,7 +515,7 @@ function launchChoiceLabel(label: string): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
-  if ((field.key === 'ntcMode' || field.key === 'ntcHud' || field.key === 'textureCacheV2') && !(field.key in state.boot.defaultLaunch)) return ''
+  if (['ntcMode', 'ntcHud', 'textureCacheV2', 'performanceProfile', 'dsEffects'].includes(field.key) && !(field.key in state.boot.defaultLaunch)) return ''
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)
@@ -529,6 +532,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   }
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
+  }
+  if ((field.key === 'dsInput' && val === 'native' && 'dsEffects' in state.boot.defaultLaunch) ||
+      (field.key === 'dsEffects' && (state.config.launch.dsInput ?? 'auto') === 'auto')) {
+    desc = t(desc) + ' ' + t('HID disables USB radio audio and the previous engine vibration module.')
   }
   if (field.key === 'dsInput' && val === 'sdl') {
     desc = t('SDL requires SDL3.dll. Trigger and light bar settings are saved for Auto or Native. USB haptics remain available.')
@@ -588,7 +595,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   } else if (field.control === 'toggle') {
     controlHtml = renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
   } else {
-    cellClass += ' num-cell'
+    cellClass += field.key === 'mipBias' ? ' wide' : ' num-cell'
     controlHtml = `
       <div class="num-wrap ${field.unit ? 'has-unit' : ''}">
         <input id="${id}" class="input" type="number" data-option="${esc(field.key)}"
@@ -632,12 +639,13 @@ function pathIndicator(key: keyof Paths) {
 }
 
 function renderPathSettingRow(key: keyof Paths): string {
+  if (key === 'textureCacheV2Dir' && state.config.linux) return ''
   const field = pathFields.find(f => f.key === key)!
   const facts = state.boot?.platform
   const fixed = key === 'larpExe' && facts && !facts.pickers.some(([id]) => id === key)
   const file = key === 'gameDir' && facts?.pickers.some(([id, type]) => id === key && type === 'fileOrDirectory')
   const help = fixed ? t('The core is bundled with the launcher.') : file ? t('Choose the game executable or its folder') : t(field.help)
-  const val = key === 'cacheDir' && state.cacheEdit ? state.cacheEdit.value : state.config.paths[key]
+  const val = key === 'cacheDir' && state.cacheEdit ? state.cacheEdit.value : state.config.paths[key] ?? ''
   const status = pathIndicator(key)
   const clearBtn =
     field.optional && val
@@ -722,6 +730,7 @@ export {
   isFieldModified,
   isIntelGpu,
   isNvidiaGpu,
+  isLaunchModified,
   isTitleModified,
   larpRootDir,
   launchChoiceLabel,

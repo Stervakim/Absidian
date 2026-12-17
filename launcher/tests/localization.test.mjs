@@ -6,9 +6,9 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
-  upscalingTabFields, titleSwitchOff,
+  upscalingTabFields, titleSwitchOff, decorationResolution,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
-  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
+  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathFields, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
@@ -146,6 +146,63 @@ test('localized Auto selection follows profile changes without overwriting the s
   await setLanguage('en', null)
 })
 
+test('texture controls explain defaults and retain numeric values in every language', async () => {
+  const names = ['renderLaunchFieldRow', 'renderTitleSettingRow', 'handleLaunchInput', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const launch = { mipBias: null, streamBudget: null }
+  const bias = launchFields.find(field => field.key === 'mipBias')
+  const stream = launchFields.find(field => field.key === 'streamBudget')
+  const def = {
+    key: 'decoration_resolution_shift', label: 'Decoration texture shift', advanced: true,
+    choices: ['0', '1', '2', '3'],
+  }
+  const state = {
+    config: { launch }, launchFields, HTMLInputElement: class {}, icons: {}, TITLE_CASE: {},
+    setLaunchOptionValue(key, value) { launch[key] = value },
+    getFieldDimState: () => ({ disabled: false }), isLaunchModified: () => false,
+    isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, decorationResolution, hdrSliderFields,
+    t, esc, tx: (...args) => esc(t(...args)),
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const enter = (field, value) => state.handleLaunchInput(Object.assign(new state.HTMLInputElement(), {
+    type: 'number', value, valueAsNumber: value === '' ? NaN : Number(value), reportValidity: () => true,
+  }), field.key)
+  assert.equal(bias.placeholder, 'Default (off)')
+  assert.match(bias.description, /default bias.*-0\.5 or -1\.0/)
+  assert.match(stream.description, /only lower.*per category.*12 to 24 GB.*leave blank/)
+  assert.deepEqual(Object.values(decorationResolution.choices), [
+    '0 (Full resolution)', '1 (Half)', '2 (Quarter)', '3 (One eighth)',
+  ])
+  assert.match(friendlyDescriptions[def.key], /1\/8 at 3.*Restart/)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const keys = [bias.placeholder, bias.description, stream.description, decorationResolution.label,
+      friendlyDescriptions[def.key], ...Object.values(decorationResolution.choices)]
+    if (code !== 'en') for (const key of keys) assert.notEqual(t(key), key, code + ' ' + key)
+    const empty = state.renderLaunchFieldRow(bias)
+    assert.ok(empty.includes(`placeholder="${esc(t(bias.placeholder))}"`) && empty.includes(esc(t(bias.description))), code)
+    assert.match(empty, /value=""\s+step="any"/)
+    assert.ok(state.renderLaunchFieldRow(stream).includes(esc(t(stream.description))), code)
+    for (const [field, value] of [[bias, -0.5], [bias, -1], [bias, 0], [stream, 6000]]) {
+      enter(field, String(value))
+      assert.equal(launch[field.key], value)
+      assert.ok(state.renderLaunchFieldRow(field).includes(`value="${value}"`))
+      enter(field, '')
+      assert.equal(launch[field.key], null)
+    }
+    for (const choice of ['default', ...def.choices]) {
+      state.displayChoice = () => choice
+      const row = state.renderTitleSettingRow(def)
+      assert.ok(row.includes(esc(t(decorationResolution.label))), code)
+      assert.ok(row.includes(esc(t(friendlyDescriptions[def.key]))), code)
+      const label = t(decorationResolution.choices[choice] ?? 'Auto')
+      assert.ok(row.includes(`<option value="${choice}" selected>${esc(label)}</option>`), code)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('rendering thread choices save numeric overrides and return to Auto', async () => {
   const key = 'subrenderWorkers'
   const field = launchFields.find(f => f.key === key)
@@ -176,14 +233,14 @@ test('rendering thread choices save numeric overrides and return to Auto', async
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
   const [input, ...effects] = dualsenseFields
   assert.equal(input, 'dsInput')
-  assert.deepEqual(effects, ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics'])
+  assert.deepEqual(effects, ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsEffects', 'dsHaptics'])
   const field = key => launchFields.find(f => f.key === key)
   assert.equal(field(input).control, 'select')
   assert.deepEqual(field(input).choices.map(([id]) => id), ['auto', 'native', 'sdl'])
   const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
     'handleLaunchInput', 'setLaunchOptionValue']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
-  const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsLightbar: 'amber', dsHaptics: false }
+  const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsLightbar: 'amber', dsEffects: true, dsHaptics: false }
   const config = { launch: { dsInput: 'auto', ...prefs } }
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
@@ -206,11 +263,13 @@ test('PlayStation input uses one localized select and preserves effects while SD
       assert.deepEqual(config.launch, { dsInput: value, ...prefs })
       const html = render(input)
       assert.match(html, /<select [^>]*data-option="dsInput">/)
+      assert.equal(html.includes(t('HID disables USB radio audio and the previous engine vibration module.')), value === 'native')
+      assert.equal(render('dsEffects').includes(t('HID disables USB radio audio and the previous engine vibration module.')), value === 'auto')
       assert.ok(html.includes('<option value="' + value + '" selected>' + esc(label) + '</option>'), code)
       for (const key of effects) {
         const row = render(key)
-        assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
-        assert.equal(/<button\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
+        assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), value === 'sdl' && !['dsHaptics', 'dsEffects'].includes(key), code + ' ' + key)
+        assert.equal(/<button\b[^>]* disabled>/.test(row), value === 'sdl' && !['dsHaptics', 'dsEffects'].includes(key), code + ' ' + key)
       }
       if (value !== 'sdl') continue
       assert.ok(html.includes('SDL3.dll') && html.includes('USB'), code)
@@ -309,11 +368,13 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
 test('the Play page keeps preparation results and cancellation available while the data folder needs setup', () => {
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
   const state = {
-    tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
+    tx: esc, getLanguage, icons: { folder: '' }, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     config: { launch: { ntcMode: 'off' } }, boot: { defaultLaunch: { ntcHud: true } },
     renderNtcCoverage: () => 'COVERAGE',
+    compressTexturesButton: () => 'compress-ntc-textures',
+    compressTexturesNotice: () => '',
     showFirstRun: () => !state.ready || state.firstRunPending,
-    renderQuickGraphicsInner: () => 'QUICK',
+    renderQuickGraphicsInner: () => 'QUICK', renderProfileSelect: id => '<select id="' + id + '"></select>',
   }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
   runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
@@ -323,12 +384,18 @@ test('the Play page keeps preparation results and cancellation available while t
     assert.equal(pathsReady('shaders', paths), true)
     state.ready = pathsReady('play', paths)
     const html = state.renderPlay()
+    assert.match(html, /id="play-profile"/)
+    assert.match(html, /data-action="manage-profiles"/)
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
     assert.equal(html.includes('COVERAGE'), false)
+    assert.equal(html.includes('reveal-ntc-reference'), false)
     for (const mode of ['on', 'collect']) {
       state.config.launch.ntcMode = mode
       assert.equal(state.renderPlay().includes('COVERAGE'), state.ready)
+      assert.equal(state.renderPlay().includes('reveal-ntc-reference'), state.ready)
+      assert.equal(state.renderPlay().includes('compress-ntc-textures'), state.ready)
+      assert.equal(state.renderPlay().includes('reference-v1.ntci'), state.ready)
     }
     state.config.launch.ntcMode = 'off'
     const footer = state.actionbar()
@@ -343,6 +410,25 @@ test('the Play page keeps preparation results and cancellation available while t
   state.firstRunPending = true
   assert.match(state.renderPlay(), /SETUP/)
   assert.doesNotMatch(state.renderPlay(), /QUICK|play-facts/)
+})
+
+test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
+  const field = launchFields.find(field => field.key === 'hidePipelineBanner')
+  assert.equal(field.control, 'toggle')
+  assert.equal(field.label, 'Hide shader progress')
+  assert.equal(field.description, 'Hide the progress bar while shaders and pipelines are prepared.')
+  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW'])
+  const keys = [field.label, field.description, 'Preparing shaders', 'Translating shaders in compatibility mode', 'Finishing…']
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    await setLanguage(code, null)
+    for (const key of keys) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+      assert.equal(t(key), catalog[key], code + ' ' + key)
+    }
+  }
+  await setLanguage('en', null)
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {
@@ -362,7 +448,7 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
     assert.equal(notice.textContent, t('Windows is near its commit limit. Worker limit reduced to {0}.', 2), code)
     log('COMPILE_LIMIT ram 1')
     assert.equal(notice.textContent, t('Available RAM is low. Worker limit reduced to {0}.', 1), code)
-    assert.equal(progress.textContent, t('Translating shaders'), code)
+    assert.equal(progress.textContent, t('Preparing shaders'), code)
     assert.equal(elements['shader-c-translated'].textContent, t('{0} / {1}', (2).toLocaleString(code), (5).toLocaleString(code)), code)
     assert.equal(percent.textContent, '40%')
     log('COMPILE_LIMIT none 0')
@@ -394,6 +480,35 @@ function textureControls(launch) {
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   return state
 }
+
+test('R11 performance and DualSense options are independent, localized and gated by backend support', async () => {
+  const performance = launchFields.find(f => f.key === 'performanceProfile')
+  const effects = launchFields.find(f => f.key === 'dsEffects')
+  assert.ok(advancedEngineFields.includes(performance.key))
+  assert.ok(dualsenseFields.includes(effects.key))
+  assert.deepEqual(performance.choices.map(([value]) => value), ['balanced', 'smooth', 'adaptive', 'stock'])
+  const s = textureControls({ ntcMode: 'on', textureCacheV2: true, dsEffects: false, performanceProfile: 'balanced' })
+  for (const field of [performance, effects]) assert.equal(s.renderLaunchFieldRow(field), '')
+  s.boot.defaultLaunch = { ...s.config.launch }
+  for (const code of ['ru', 'de', 'en']) {
+    await setLanguage(code, null)
+    for (const [value, label] of performance.choices) {
+      s.handleLaunchInput({ value, reportValidity: () => true }, performance.key)
+      const row = s.renderLaunchFieldRow(performance)
+      assert.ok(row.includes(code === 'ru' ? 'Профиль производительности' : 'Performance profile'))
+      assert.ok(row.includes('value="' + value + '" selected>' + esc(t(label)) + '</option>'))
+      assert.equal(s.isLaunchModified(performance.key), value !== 'balanced')
+      for (const checked of [false, true]) {
+        const input = Object.assign(new s.HTMLInputElement(), { type: 'checkbox', checked, reportValidity: () => true })
+        s.handleLaunchInput(input, effects.key)
+        assert.deepEqual(s.config.launch, { ntcMode: 'on', textureCacheV2: true, dsEffects: checked, performanceProfile: value })
+        assert.equal(s.isLaunchModified(effects.key), checked)
+        assert.ok(s.renderLaunchFieldRow(effects).includes(code === 'ru' ? 'звук рации по USB' : 'USB radio audio'))
+        assert.ok(s.renderLaunchFieldRow(effects).includes(code === 'ru' ? 'Расширенные эффекты DualSense' : 'Enhanced DualSense effects'))
+      }
+    }
+  }
+})
 
 test('NTC HUD is supported only with a launcher toggle and does not change collection mode', async () => {
   const key = 'ntcHud'
@@ -442,13 +557,20 @@ test('NTC coverage polls one card, distinguishes partial data and ignores stale 
   assert.equal(calls, 2)
   assert.match(card.innerHTML, /28 \/ 70/)
   assert.match(card.innerHTML, /40,00%/)
-  assert.match(card.innerHTML, /Осталось <strong>42/)
-  assert.match(card.innerHTML, /Собраны все блоки <strong>3/)
+  assert.match(card.innerHTML, /Ещё не встречались <strong>42/)
+  assert.match(card.innerHTML, /Текстуры со всеми блоками <strong>3/)
   await setLanguage('en', null)
   snapshot.covered = 70
+  snapshot.uncompressed_captures = 19
+  snapshot.packed_captures = 3
   await s.refreshNtcCoverage()
   assert.match(card.innerHTML, /100\.00%/)
-  assert.match(card.innerHTML, /Remaining <strong>0/)
+  assert.match(card.innerHTML, /Textures not yet seen <strong>0/)
+  assert.match(card.innerHTML, /Uncompressed captures <strong>19/)
+  assert.match(card.innerHTML, /Packed NTC blocks <strong>3/)
+  snapshot.packed_captures = 4
+  await s.refreshNtcCoverage()
+  assert.match(card.innerHTML, /Packed NTC blocks <strong>4/)
   const late = s.refreshNtcCoverage()
   card = { dataset: {} }
   await late
@@ -620,6 +742,10 @@ function requiredMessages() {
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
+    "The graphics card shown here does not support hardware scheduling.",
+    "Enabled in Windows settings but still inactive on this card. You may need to restart Windows.",
+    "Enabled in Windows settings. The current state could not be checked.",
+    "Disabled in Windows settings. The current state could not be checked.",
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
     "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",
@@ -1011,10 +1137,17 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
 
 test('catalogs cover launcher controls, messages and runtime descriptions', async () => {
   const required = requiredMessages()
+  // Windows-specific Absidian controls ship in English and Russian.
+  const cacheV2 = pathFields.find(field => field.key === 'textureCacheV2Dir')
+  const absidianCopy = new Set([cacheV2.label, cacheV2.shortLabel, cacheV2.help, 'Smooth', 'Adaptive', 'Stock (R10)', 'HID disables USB radio audio and the previous engine vibration module.'])
+  for (const field of launchFields.filter(f => ['dsEffects', 'performanceProfile'].includes(f.key))) {
+    absidianCopy.add(field.label)
+    absidianCopy.add(field.description)
+  }
   const tokens = text => (text.match(/\{\d+\}|<\/?[a-z]+>/gi) ?? []).sort()
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
-    assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
+    assert.deepEqual(required.filter(key => (code === 'ru' || !absidianCopy.has(key)) && (!Object.hasOwn(catalog, key) || !catalog[key].trim())), [], code)
     for (const [source, text] of Object.entries(catalog)) {
       assert.deepEqual(tokens(text), tokens(source), code + ' ' + source)
     }
@@ -1098,7 +1231,7 @@ test('Play: the first shader scan line is not shown as raw tool output', async (
 test('Updater: a failed download is not shown as a download in progress', async () => {
   // main.rs formats the context chain as "outer: cause" in its IPC reply.
   const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
-  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading vodka-win64.zip'))
+  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading absidian-win64.zip'))
   const cause = 'error sending request for url (https://example.invalid/file)'
   for (const code of languages) {
     await setLanguage(code, null)
@@ -1158,6 +1291,69 @@ test('updater lines without a version are translated whole, never as a file name
       assert.ok(catalog[message]?.trim(), code + ' has no translation for: ' + message)
       assert.equal(backendText(message), catalog[message], code)
     }
+  }
+  await setLanguage('en', null)
+})
+
+test('Absidian branding survives a language change without rewriting paths or the original catalogs', async () => {
+  const root = document.documentElement
+  const previous = root.dataset
+  try {
+    root.dataset = { brand: 'absidian' }
+    await setLanguage('ru', null)
+    assert.equal(t('Set up VODKA'), 'Настроить Absidian')
+    assert.equal(backendText('vodka.exe now runs on the High performance GPU.'), 'Ядро Absidian теперь использует высокопроизводительную видеокарту.')
+    assert.equal(t('GPU used by vodka.exe'), 'Видеокарта ядра Absidian')
+    assert.equal(t('VODKA core'), 'Ядро Absidian')
+    assert.equal(t('{0}', 'D:\\VODKA'), 'D:\\VODKA')
+    await setLanguage('en', null)
+    assert.equal(t('Set up VODKA'), 'Set up Absidian')
+    assert.equal(backendText('vodka.exe now runs on the High performance GPU.'), 'The Absidian engine now uses the high-performance GPU.')
+    assert.equal(t('GPU used by vodka.exe'), 'GPU used by the Absidian engine')
+    assert.equal(t('VODKA core'), 'Absidian engine')
+    assert.equal(backendText('Starting vodka.exe'), 'Starting the Absidian engine')
+    assert.equal(backendText('Use D:\Games\VODKA\vodka.exe'), 'Use D:\Games\VODKA\vodka.exe')
+    delete root.dataset.brand
+    await setLanguage('ru', null)
+    assert.equal(t('Set up VODKA'), 'Настроить VODKA')
+  } finally {
+    root.dataset = previous
+    await setLanguage('en', null)
+  }
+})
+
+test('profile labels, dialogs and errors use all 13 catalogs and keep stable option values', async () => {
+  const names = ['renderProfileSelect', 'renderProfileControls', 'profileLabel', 'profileError']
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
+  const state = {
+    config: { activeProfile: 'Default', profiles: { 'Profile 1': {}, 'A <B> & "C"': {} } },
+    esc, t, tx: (...args) => esc(t(...args)), icons: {},
+  }
+  runInNewContext(launcherScript(handlers.map(node => node.getText()).join('\n')), state)
+  const source = read('../src/profiles.ts')
+  const keys = [...source.matchAll(/\btx?\('([^']+)'/g)].map(match => match[1])
+  keys.push('Manage profiles', 'Choose the settings to use next time you play.')
+  assert.equal(languages.length, 13)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      for (const key of keys) assert.notEqual(t(key), key, code + ' ' + key)
+    }
+    const play = state.renderProfileSelect('play-profile')
+    const settings = state.renderProfileControls()
+    for (const html of [play, settings]) {
+      assert.ok(html.includes('value="Default" selected>' + esc(t('Default')) + '</option>'))
+      assert.ok(html.includes('value="Profile 1">' + esc(t('Profile {0}', 1)) + '</option>'))
+      assert.ok(html.includes('value="">' + esc(t('New profile')) + '</option>'))
+      assert.ok(html.includes(esc('A <B> & "C"')))
+      assert.doesNotMatch(html, /<B>/)
+    }
+    for (const action of ['Import', 'Export', 'Rename', 'Delete', 'Save']) {
+      assert.ok(settings.includes('aria-label="' + esc(t(action + ' profile')) + '"'))
+    }
+    assert.match(settings, /data-action="profile-delete"[^>]* disabled>/)
+    assert.match(settings, /data-action="profile-rename"[^>]* disabled>/)
+    assert.equal(state.profileError('invalid-profile'), t('Choose a valid profile JSON file up to 256 KiB.'))
   }
   await setLanguage('en', null)
 })

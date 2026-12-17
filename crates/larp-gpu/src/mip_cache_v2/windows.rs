@@ -438,15 +438,56 @@ impl Drop for Disk {
     }
 }
 
-pub(crate) fn open(parent: &Path) -> Check<Disk> {
-    open_scoped(parent, NAMESPACE)
+const ROOT_OVERRIDE: &str = "ABSIDIAN_TEXTURE_CACHE_V2_DIR";
+
+fn checked_override(root: &Path) -> Check<&Path> {
+    let source = root.to_str().ok_or(Stop::Unsafe)?;
+    if source.len() > 260 || source.contains('/') {
+        return Err(Stop::Unsafe);
+    }
+    let mut parts = root.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(Stop::Unsafe);
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return Err(Stop::Unsafe);
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(Stop::Unsafe);
+    }
+    // Path::components normalizes some spellings; only accept the exact
+    // canonical DOS spelling that our handle-based walk will verify.
+    let mut exact_path = format!("{}:", char::from(letter));
+    let mut count = 0;
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(Stop::Unsafe);
+        };
+        let name = name.to_str().ok_or(Stop::Unsafe)?;
+        if name.ends_with(['.', ' ']) || name.contains(':') || name.chars().any(char::is_control) {
+            return Err(Stop::Unsafe);
+        }
+        exact_path.push('\\');
+        exact_path.push_str(name);
+        count += 1;
+    }
+    if count < 1 || exact_path != source {
+        return Err(Stop::Unsafe);
+    }
+    Ok(root)
+}
+
+pub(crate) fn open_configured() -> Check<Disk> {
+    match std::env::var_os(ROOT_OVERRIDE) {
+        None => open_scoped(&local_base().ok_or(Stop::Unsafe)?, NAMESPACE),
+        Some(value) => {
+            let path = PathBuf::from(value);
+            open_scoped(checked_override(&path)?, NAMESPACE)
+        }
+    }
 }
 
 fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
-    // Callers cannot redirect state by supplying an arbitrary path or environment value.
-    if local_base().as_deref() != Some(parent) {
-        return Err(Stop::Unsafe);
-    }
     let (_token, user) = token()?;
     let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
@@ -737,4 +778,33 @@ impl Disk {
 pub(super) fn scratch(name: &str) -> Check<Disk> {
     assert!(name.starts_with("Absidian-CAV2-test-"));
     open_scoped(&local_base().ok_or(Stop::Unsafe)?, name)
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn override_accepts_an_exact_absolute_dos_parent_only() {
+        let good = Path::new(r"D:\Games\Absidian Data");
+        assert_eq!(checked_override(good).unwrap(), good);
+        for bad in [
+            "",
+            "Games",
+            r"D:",
+            r"D:Games",
+            r"D:\",
+            r"D:\Games\",
+            r"D:\Games\.\Absidian",
+            r"D:\Games\..\Absidian",
+            r"D:\Games\\Absidian",
+            r"D:/Games/Absidian",
+            r"D:\Games\Absidian:stream",
+            r"D:\Games\Absidian.",
+            r"\\server\share\Absidian",
+            r"\\?\D:\Games\Absidian",
+        ] {
+            assert!(matches!(checked_override(Path::new(bad)), Err(Stop::Unsafe)), "{bad}");
+        }
+    }
 }

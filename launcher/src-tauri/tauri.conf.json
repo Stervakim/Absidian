@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Absidian 0.7.6 NTC",
-  "version": "0.7.6",
-  "identifier": "app.absidian.local076.ntc",
+  "productName": "Absidian R11 0.7.7",
+  "version": "0.0.9-beta",
+  "identifier": "app.absidian.local077.r11",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Absidian 0.7.6 NTC",
+      "title": "Absidian R11 0.7.7",
       "decorations": false,
       "width": 1040,
       "height": 700,

@@ -1,4 +1,4 @@
-use crate::config::{Config, GAME_EXE, Paths};
+use crate::config::{BRANDED_CORE_EXE, Config, GAME_EXE, Paths};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -43,6 +43,8 @@ pub fn initial(base: &Path) -> Config {
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| {
             [
+                dir.join(BRANDED_CORE_EXE),
+                dir.join("bin").join(BRANDED_CORE_EXE),
                 dir.join("vodka.exe"),
                 dir.join("bin").join("vodka.exe"),
                 dir.join("larp.exe"),
@@ -83,6 +85,7 @@ pub fn initial(base: &Path) -> Config {
             data_dir,
             bindings,
             cache_dir,
+            texture_cache_v2_dir: PathBuf::new(),
             shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             mods_dir: PathBuf::new(),
         },

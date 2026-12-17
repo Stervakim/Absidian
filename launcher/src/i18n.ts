@@ -21,6 +21,74 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
 type Locale = Exclude<Language, 'auto'>
 type Messages = Readonly<Record<string, string>>
 
+// Only launcher copy is branded. Keep technical names, paths, logs and user data intact.
+const absidianLabels = [
+  "Check the VODKA core in Settings → Folders.",
+  "That is the launcher itself. Check the VODKA core in Settings → Folders.",
+  "Balanced requires a newer VODKA core. Update or choose Fast or Full.",
+  "Check the VODKA core in Settings → Folders first.",
+  "Check the game folder and VODKA core in Settings → Folders.",
+  "Choose the VODKA core in Settings → Folders first.",
+  "Download the compiler from Microsoft, verify both checksums and install it beside the VODKA core?",
+  "Path to the VODKA core",
+  "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.",
+  "VODKA will verify the download against the SHA-256 checksum from {0}.",
+  "Check for a VODKA update and try again.",
+  "VODKA could not read the executable image.",
+  "VODKA could not recognize this game build.",
+  "VODKA stopped on an internal error.",
+  "VODKA backs up your saves before every import or update.",
+  "VODKA finds most things on its own.",
+  "VODKA core found",
+  "VODKA core",
+  "Choose the VODKA core from your installation.",
+  "Choose a save folder separate from the current VODKA saves.",
+  " Your previous VODKA saves were kept in {0}.",
+  "Applies to the VODKA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.",
+  "Bring your story saves over. Your current VODKA saves are backed up first, never deleted.",
+  "Changes the language of the VODKA launcher interface.",
+  "Clean ({0} VODKA shader files, no foreign shader packs).",
+  "Could not determine VODKA install directory",
+  "VODKA could not initialize Direct3D 12 ({0}). See launcher.log for details.",
+  "VODKA could not resolve the import {0} (0xC0000409). See launcher.log for details.",
+  "VODKA requires Direct3D 12 enhanced barriers, which are unavailable on the selected GPU (0x887A0004).",
+  "Downloading VODKA v{0}…",
+  "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain.",
+  "Installing VODKA v{0}…",
+  "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+  "Set up <b>VODKA</b>",
+  "Set up VODKA",
+  "VODKA version",
+  "Install VODKA v{0}?",
+  "This replaces VODKA and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.",
+  "Stop VODKA before installing an update",
+  "Stop VODKA before installing an update.",
+  "Updated to v{0} — restarting VODKA…",
+  "VODKA update",
+  'This VODKA installation is already in use. Close the other game or wait for the update to finish.',
+  'Cannot lock the VODKA installation. Network shares may require write access to the lock file.',
+  'Another VODKA installation is already open. Close it before using this shortcut.',
+  "VODKA v{0} is available",
+  "VODKA v{0} is available — click to install",
+  "VODKA v{0} is up to date.",
+  "VODKA v{0} · Quick settings save automatically and apply when the game starts.",
+  "{0} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+  "VODKA {0} is available",
+] as const
+
+const absidianEngineCopy = {
+  'GPU used by vodka.exe': ['GPU used by the Absidian engine', 'Видеокарта ядра Absidian'],
+  'vodka.exe now runs on the High performance GPU.': ['The Absidian engine now uses the high-performance GPU.', 'Ядро Absidian теперь использует высокопроизводительную видеокарту.'],
+  "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": ['The driver allocates more shader memory for the Absidian engine (fewer 0x887A0005 device resets).', 'Драйвер выделяет больше памяти для шейдеров ядра Absidian (меньше сбоев с кодом 0x887A0005).'],
+  'Starting vodka.exe': ['Starting the Absidian engine', 'Запуск ядра Absidian'],
+  'Stopping vodka.exe': ['Stopping the Absidian engine', 'Остановка ядра Absidian'],
+  'Select the VODKA executable (vodka.exe)': ['Select the Absidian engine executable', 'Выберите исполняемый файл ядра Absidian'],
+  'Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.': ['Select the game location and the Absidian engine. The launcher handles the rest.', 'Укажите расположение игры и ядра Absidian. Остальное настроит лаунчер.'],
+  'Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).': ['Applies NVIDIA driver profile tweaks (may ask for admin rights).', 'Настраивает профиль драйвера NVIDIA (могут потребоваться права администратора).'],
+  'Shortcut "VODKA" created on the desktop': ['Launcher shortcut created on the desktop', 'Ярлык лаунчера создан на рабочем столе'],
+  'Shortcut "VODKA" updated on the desktop': ['Launcher shortcut updated on the desktop', 'Ярлык лаунчера обновлён на рабочем столе'],
+} as const
+
 // Load only the language the player needs.
 const catalogs: Record<Locale, () => Promise<Messages>> = {
   en: async () => ({}),
@@ -65,7 +133,14 @@ export async function setLanguage(value: string, system: string | null): Promise
   const next = preference === 'auto' ? systemLocale(system ? [system] : navigator.languages) : preference
   const table = await catalogs[next]()
   if (serial !== request) return null
-  messages = table
+  if (document.documentElement.dataset?.brand === 'absidian') {
+    const branded = { ...table }
+    for (const key of absidianLabels) branded[key] = (table[key] ?? key).replaceAll('VODKA core', 'Absidian engine').replaceAll('VODKA', 'Absidian')
+    for (const [key, [en, ru]] of Object.entries(absidianEngineCopy)) branded[key] = next === 'ru' ? ru : en
+    messages = branded
+  } else {
+    messages = table
+  }
   language = next
   document.documentElement.lang = next
   document.documentElement.dir = next === 'ar' ? 'rtl' : 'ltr'

@@ -21,7 +21,7 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "Stervakim/Absidian";
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -39,38 +39,9 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-    Mirror,
-}
-
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
-    }
-
-    fn api(self) -> &'static str {
-        match self {
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
-        }
-    }
-
-    fn page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
-        }
-    }
-}
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+// Do not fall back to upstream binaries on network or verification errors.
+const RELEASES: &str = "https://github.com/Stervakim/Absidian/releases";
+pub const ASSET_NAME: &str = "absidian-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -89,7 +60,6 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
     pub source: String,
 }
 
@@ -253,6 +223,11 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
 }
 
 fn allowed_update_url(url: &str) -> bool {
+    if let Some(path) = url.strip_prefix("https://raw.githubusercontent.com/Stervakim/Absidian/") {
+        return path.split_once("/downloads/").is_some_and(|(commit, file)| {
+            history::valid_commit(commit) && matches!(file, ASSET_NAME | CHECKSUMS_NAME)
+        });
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -264,7 +239,6 @@ fn allowed_update_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
-            | "git.gtahub.st"
     )
 }
 
@@ -272,7 +246,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("Absidian-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -302,18 +276,8 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
-    }
-}
-
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
+    history::latest()
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -328,6 +292,38 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
     );
 }
 
+// Only for idempotent GETs before a response body or file transaction exists.
+fn retry_interrupted_get<T, E: std::error::Error + 'static>(
+    send: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    retry_interrupted_get_with(send, std::thread::sleep)
+}
+
+fn retry_interrupted_get_with<T, E: std::error::Error + 'static>(
+    mut send: impl FnMut() -> Result<T, E>,
+    wait: impl FnOnce(Duration),
+) -> Result<T, E> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    let error = match send() {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    let mut cause: &(dyn std::error::Error + 'static) = &error;
+    loop {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+        {
+            // Back off once, then leave any further failure to the source fallback.
+            wait(Duration::from_millis(250));
+            return send();
+        }
+        let Some(next) = cause.source() else {
+            return Err(error);
+        };
+        cause = next;
+    }
+}
+
 fn download_verified_zip(
     app: &AppHandle,
     client: &Client,
@@ -337,7 +333,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .context("Release is missing absidian-win64.zip")?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -359,9 +355,7 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let sums_resp = client
-        .get(checksums_url)
-        .send()
+    let sums_resp = retry_interrupted_get(|| client.get(checksums_url).send())
         .context("Downloading SHA256SUMS.txt")?;
     ensure!(
         sums_resp.status().is_success(),
@@ -379,10 +373,8 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let mut response = client
-        .get(asset_url)
-        .send()
-        .context("Downloading vodka-win64.zip")?;
+    let mut response = retry_interrupted_get(|| client.get(asset_url).send())
+        .context("Downloading absidian-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -499,9 +491,19 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let mut iter = clean.components();
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
+    if second.is_none() {
+        if let Some(name) = crate::config::release_core_name(std::ffi::OsStr::new(first)) {
+            return Some(PathBuf::from(name));
+        }
+        for name in [install::LEGACY_LAUNCHER, install::BRANDED_LAUNCHER] {
+            if first.eq_ignore_ascii_case(name) {
+                return Some(PathBuf::from(name));
+            }
+        }
+    }
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
+            "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -705,9 +707,11 @@ impl UpdateTarget<'_> {
             } else {
                 ensure!(
                     self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
+                        name.eq_ignore_ascii_case("Absidian.exe")
+                            || name.eq_ignore_ascii_case("vodka.exe")
+                            || name.eq_ignore_ascii_case("larp.exe")
                     }),
-                    "Select the VODKA executable (vodka.exe)"
+                    "Select the Absidian core executable (Absidian.exe, vodka.exe, or larp.exe)"
                 );
                 crate::config::validate_path("larpExe", self.selected)?;
                 self.selected
@@ -735,7 +739,8 @@ impl UpdateTarget<'_> {
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
         let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
-        install::apply(package, original_root, Some(self.current), |_| {
+        let active = self.selected.file_name().and_then(crate::config::release_core_name);
+        install::apply_for_active_core(package, original_root, Some(self.current), active, |_| {
             // The journal replaces this exact executable too. Relaunch it so
             // portable paths and renamed launchers retain their .old cleanup.
             // Only its bootstrap may migrate legacy settings.
@@ -745,52 +750,25 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Resolve the selected tag again. Only the official release hosts determine what to install.
+/// Revalidate the exact release the user confirmed, without following a moving latest tag.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let mut info = match version {
-        Some(tag) => history::rollback(tag)?,
-        None => check()?,
-    };
-    if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
-    }
+    let tag = version.context("Confirm an Absidian release before installing")?;
+    let info = history::confirmed(tag)?;
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let target = UpdateTarget {
         base,
         current: &current_exe,
         selected: core_exe,
-        rollback: version.is_some(),
+        rollback: false,
     };
     let install_dir = target.root()?;
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let shaders = shader_inventory(temp.reopen()?)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
-    };
-    let (package, shaders) = match download(&info) {
-        Ok(package) => package,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            info = mirror;
-            package
-        }
-        Err(error) => return Err(error),
-    };
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let shaders = shader_inventory(temp.reopen()?)?;
+    let archive = temp.reopen().context("Reopening downloaded update archive")?;
+    let package = install::unpack(archive, Some(tag))?;
 
     let transaction = begin_file_transaction()?;
     emit_progress(
@@ -806,7 +784,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         emit_progress(
             app,
             "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
+            format!("Installed v{} - restarting Absidian...", info.latest_version),
             0,
             None,
         );
@@ -819,6 +797,85 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_only_broken_download_connections_once() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [
+            (ErrorKind::ConnectionReset, 2),
+            (ErrorKind::ConnectionAborted, 2),
+            (ErrorKind::BrokenPipe, 2),
+            (ErrorKind::TimedOut, 1),
+            (ErrorKind::PermissionDenied, 1),
+            (ErrorKind::ConnectionRefused, 1),
+            (ErrorKind::UnexpectedEof, 1),
+            (ErrorKind::InvalidData, 1),
+        ] {
+            let mut calls = 0;
+            let mut waits = Vec::new();
+            let result = retry_interrupted_get_with(
+                || {
+                    calls += 1;
+                    Err::<(), _>(Error::from(kind))
+                },
+                |delay| waits.push(delay),
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, expected);
+            assert_eq!(waits, vec![Duration::from_millis(250); expected - 1]);
+        }
+    }
+
+    #[test]
+    fn interrupted_get_returns_the_second_result_without_retrying_again() {
+        use std::io::{Error, ErrorKind};
+        for second in [Ok(42), Err(ErrorKind::BrokenPipe)] {
+            let mut attempts = [Err(ErrorKind::ConnectionReset), second].into_iter();
+            let result = retry_interrupted_get_with(
+                || attempts.next().unwrap().map_err(Error::from),
+                |_| {},
+            );
+            assert_eq!(result.map_err(|e| e.kind()), second);
+            assert_eq!(attempts.len(), 0);
+        }
+        // HTTP errors arrive as responses. Status and body handling stay outside the retry.
+        for status in [200, 403, 503] {
+            let response = retry_interrupted_get_with(
+                || Ok::<_, Error>(status),
+                |_| panic!("unexpected backoff"),
+            );
+            assert_eq!(response.unwrap(), status);
+        }
+    }
+
+    #[test]
+    fn retry_finds_a_broken_connection_below_wrapping_errors() {
+        // reqwest reports a reset as its own error with the io::Error further down the
+        // source chain (reqwest -> hyper -> io), so only walking the chain finds it.
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn std::error::Error + 'static>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        use std::io::{Error, ErrorKind};
+        let nested = |kind| Wrapped(Box::new(Wrapped(Box::new(Error::from(kind)))));
+        for (kind, expected) in [(ErrorKind::ConnectionReset, 2), (ErrorKind::TimedOut, 1)] {
+            let mut calls = 0;
+            let result = retry_interrupted_get(|| {
+                calls += 1;
+                Err::<(), _>(nested(kind))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected, "{kind:?}");
+        }
+    }
+
     #[test]
     fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
         let folder = tempfile::tempdir().unwrap();
@@ -897,6 +954,20 @@ mod tests {
             zip.write_all(b"replacement").unwrap();
         }
         install::unpack(zip.finish().unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn forward_update_accepts_the_installed_absidian_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("AbsidianLauncher.exe");
+        fs::write(&current, b"launcher").unwrap();
+        for name in ["Absidian.exe", "vodka.exe", "larp.exe"] {
+            let runner = base.join(name);
+            fs::write(&runner, b"runner").unwrap();
+            let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
+            assert_eq!(target.root().unwrap(), base.canonicalize().unwrap(), "{name}");
+        }
     }
 
     #[test]
@@ -1115,11 +1186,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  absidian-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/absidian-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  absidian-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
@@ -1432,27 +1503,24 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/Stervakim/Absidian/releases/download/v0.2.0/absidian-win64.zip"
         ));
         assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
+            "https://objects.githubusercontent.com/abc/absidian-win64.zip"
         ));
         assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
+        assert!(!allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+        assert!(!allowed_update_url("https://evil.example.com/absidian-win64.zip"));
     }
 
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
     #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+    #[ignore = "Live read-only request to Absidian GitHub releases"]
+    fn check_public_channel() {
+        let info = check().expect("GitHub answers");
+        assert_eq!(info.source, "GitHub");
+        assert!(info.release_url.starts_with(RELEASES));
     }
 }

@@ -16,7 +16,7 @@ import tempfile
 # Keep this list in sync with scripts/build-release.ps1. Never archive an
 # entire installation, which can contain saves, prefixes and downloaded DLLs.
 REQUIRED = (
-    "vodka.exe", "LICENSE", "README.md", "CHANGELOG.md",
+    "LICENSE", "README.md", "CHANGELOG.md",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
     "licenses/VI-Ultrawide-CREDITS.txt",
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
@@ -76,7 +76,14 @@ def payload(root: Path) -> dict[str, Path]:
     if SHADOW in names:
         checked(shaders / "nvidia-od", directory=True)
         names.append(f"nvidia-od/{SHADOW}")
-    files = {name: checked(root / name) for name in REQUIRED}
+    # Keep the existing Wine invocation name in Linux tarballs. Windows
+    # portable releases may ship the same paired executable as Absidian.exe.
+    windows_cores = [p for p in (root / "Absidian.exe", root / "vodka.exe")
+                     if p.exists() or p.is_symlink()]
+    if len(windows_cores) != 1:
+        raise ValueError("Expected exactly one Windows core executable")
+    files = {"vodka.exe": checked(windows_cores[0])}
+    files.update((name, checked(root / name)) for name in REQUIRED)
     for name in sorted(names):
         files[f"shader-replace/{name}"] = checked(shaders / name)
     return files

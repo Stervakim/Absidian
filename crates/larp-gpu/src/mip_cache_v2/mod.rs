@@ -3,7 +3,6 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 use larp_formats::texture::{Dimension, Layout};
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
 };
@@ -159,13 +158,12 @@ pub(super) fn prepare_rows(
     ))
 }
 
-pub(super) fn start(opt_in: bool, parent: impl FnOnce() -> Option<PathBuf>) -> Result<Store, Stop> {
+pub(super) fn start(opt_in: bool, open: impl FnOnce() -> Result<os::Disk, Stop>) -> Result<Store, Stop> {
     if !opt_in {
         return Err(Stop::Off);
     }
-    let supplied = parent().ok_or(Stop::Unsafe)?;
     Ok(Store {
-        disk: os::open(&supplied)?,
+        disk: open()?,
         serial: Mutex::new(()),
         ram: Default::default(),
     })
@@ -287,5 +285,5 @@ pub(super) fn spawn_writer(
 
 #[cfg(windows)]
 pub(super) fn local_cache() -> Result<Store, Stop> {
-    start(true, os::local_base)
+    start(true, os::open_configured)
 }

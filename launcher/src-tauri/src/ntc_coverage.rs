@@ -1,5 +1,7 @@
 //! The engine atomically publishes a tiny summary next to the selected core.
 //! Never traverse the archive tree or the cache from the launcher's UI.
+#[path = "ntc_pack_counts.rs"]
+mod pack_counts;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,10 @@ pub(crate) struct Coverage {
     covered: u32,
     complete: u32,
     archives: u32,
+    #[serde(default, skip_deserializing)]
+    uncompressed_captures: Option<usize>,
+    #[serde(default, skip_deserializing)]
+    packed_captures: Option<usize>,
 }
 
 fn regular(path: &Path, directory: bool) -> bool {
@@ -59,15 +65,82 @@ fn read_snapshot(larp_exe: &Path) -> Option<Coverage> {
 
 #[tauri::command]
 pub(crate) async fn ntc_coverage(larp_exe: PathBuf) -> Option<Coverage> {
-    tauri::async_runtime::spawn_blocking(move || read_snapshot(&larp_exe))
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type LastScan = (PathBuf, Instant, Option<pack_counts::Counts>);
+    static LAST_SCAN: Mutex<Option<LastScan>> = Mutex::new(None);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut data = read_snapshot(&larp_exe)?;
+        let dir = larp_exe.parent()?.join("ntc");
+        if let Ok(mut last) = LAST_SCAN.lock() {
+            if !last.as_ref().is_some_and(|(path, at, _)| {
+                path == &dir && at.elapsed() < Duration::from_secs(12)
+            }) {
+                let counts = pack_counts::scan(&dir);
+                *last = Some((dir, Instant::now(), counts));
+            }
+            if let Some((_, _, Some(counts))) = *last {
+                data.uncompressed_captures = Some(counts.uncompressed);
+                data.packed_captures = Some(counts.packed);
+            }
+        }
+        Some(data)
+    })
         .await
         .ok()
         .flatten()
 }
 
+const REFERENCE: &str = "reference-v1.ntci";
+
+fn reference_path(exe: &Path) -> Option<PathBuf> {
+    crate::config::validate_path("larpExe", exe).ok()?;
+    let dir = exe.parent()?.join("ntc");
+    let file = dir.join(REFERENCE);
+    (regular(&dir, true) && regular(&file, false)).then_some(file)
+}
+
+/// Reveal only the portable index beside the selected engine. Never launch the file.
+#[tauri::command]
+pub(crate) fn reveal_ntc_reference(larp_exe: PathBuf) -> crate::Reply<bool> {
+    let Some(file) = reference_path(&larp_exe) else {
+        return Ok(false);
+    };
+    #[cfg(windows)]
+    {
+        let windows = std::env::var_os("WINDIR").ok_or("Windows directory unavailable")?;
+        crate::platform::command(PathBuf::from(windows).join("explorer.exe"))
+            .arg("/select,")
+            .arg(file)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    crate::platform::open(file.parent().unwrap().as_os_str()).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_regular_reference_file_can_be_revealed() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("vodka.exe");
+        std::fs::write(&exe, []).unwrap();
+        assert_eq!(reveal_ntc_reference(exe.clone()), Ok(false));
+        let dir = temp.path().join("ntc");
+        let file = dir.join(REFERENCE);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("coverage-v1.json"), []).unwrap();
+        assert!(reference_path(&exe).is_none());
+        std::fs::create_dir(&file).unwrap();
+        assert!(reference_path(&exe).is_none());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, b"index").unwrap();
+        assert_eq!(reference_path(&exe), Some(file));
+    }
 
     #[test]
     fn coverage_requires_a_complete_snapshot_from_the_selected_installation() {

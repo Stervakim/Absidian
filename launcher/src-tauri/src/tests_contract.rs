@@ -70,12 +70,13 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 fn empty_config_has_the_windows_wire_defaults() {
     let defaults: serde_json::Value = serde_json::from_str(
         r#"{
+        "activeProfile": "Default", "profiles": {},
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
-            "bindings": "", "shaderReplace": "", "modsDir": ""
+            "bindings": "", "shaderReplace": "", "modsDir": "", "textureCacheV2Dir": ""
         },
         "launch": {
             "console": "series-s", "resolution": "default", "skipIntro": true,
@@ -83,6 +84,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full", "ntcMode": "off", "ntcHud": true, "textureCacheV2": false,
+            "performanceProfile": "balanced", "dsEffects": false,
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true,
             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
@@ -394,7 +396,7 @@ fn update_progress_payload() {
 
 #[cfg(windows)]
 #[test]
-fn portable_bootstrap_advertises_the_local_engine_and_no_binary_updater() {
+fn portable_bootstrap_advertises_the_local_engine_and_on_demand_updates() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
     fs::write(base.join("vodka-portable.txt"), "").unwrap();
@@ -406,7 +408,7 @@ fn portable_bootstrap_advertises_the_local_engine_and_no_binary_updater() {
     assert!(boot.notice.is_none());
     assert!(!boot.first_run);
     let response = serde_json::to_value(boot).unwrap();
-    assert_eq!(response["displayName"], "Absidian 0.7.6 NTC");
+    assert_eq!(response["displayName"], "Absidian R11 0.7.7");
     let platform = &response["platform"];
     assert_eq!(platform["updateMode"], "disabled");
     let actions = platform["actions"].as_array().unwrap();

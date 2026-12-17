@@ -38,6 +38,7 @@ pub mod mnk;
 pub mod playstation;
 mod dualsense;
 mod ps5_trigger;
+pub(crate) mod sticks;
 mod taps;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
@@ -150,6 +151,26 @@ pub enum LastInput {
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Left-stick magnitude (0..1) of the merged pad state the title reads
+/// (host pad, HID PlayStation pad and keyboard-to-pad keys): the footstep
+/// pulse generator uses it to know when the player is walking or running.
+static WALK_INPUT: AtomicU32 = AtomicU32::new(0);
+
+/// The title's latest raw motor request max(low, high), 0..=1 (f32 bits):
+/// the haptics player's coil bridge turns it into a low-frequency sine on the
+/// voice coils (game-wide, independent of the motor path).
+static COIL_MOTOR_DRIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Latest raw motor request max, 0..=1.
+pub(crate) fn coil_motor_drive() -> f32 {
+    f32::from_bits(COIL_MOTOR_DRIVE.load(Ordering::Relaxed))
+}
+
+/// The latest merged left-stick magnitude, 0..1.
+pub(crate) fn walk_magnitude() -> f32 {
+    f32::from_bits(WALK_INPUT.load(Ordering::Relaxed))
+}
+
 impl LastInput {
     const fn code(self) -> u8 {
         match self {
@@ -191,13 +212,98 @@ pub fn xinput_connected() -> bool {
     }
 }
 
-/// Whether DualSenses get the PS5 build's behaviour through SDL (`dualsense`,
-/// ported from DualSense PS5 Parity): with PlayStation input on Auto or SDL
-/// (`dualsense::reports`), whenever there is an `SDL3.dll` to carry it.
-/// Decided once, before the title runs.
+/// R11 supplies defaults only. Keep explicit per-effect settings, even zero,
+/// and leave the launcher, F10 and title feedback switches in control.
+fn ds_profile_on(raw: Option<&str>) -> bool {
+    raw.map(str::trim) == Some("1")
+}
+
+fn ds_effects() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        ds_profile_on(std::env::var("ABSIDIAN_DS_EFFECTS").ok().as_deref())
+    });
+    *ENABLED
+}
+
+fn ds_setting(
+    name: &str,
+    explicit: Result<String, std::env::VarError>,
+    enabled: bool,
+) -> Result<String, std::env::VarError> {
+    if !enabled || !matches!(explicit, Err(std::env::VarError::NotPresent)) {
+        return explicit;
+    }
+    // No motor mute: Bluetooth and machines with no USB audio endpoint
+    // must keep receiving driving feedback. Avoid a blanket +20 dB gain.
+    let default = match name {
+        "LARP_DS_RUMBLE_GAIN" => "1.5",
+        "LARP_DS_MIRROR_MOTORS" | "LARP_DS_GEAR_CLICK" | "LARP_DS_GAIT_STEP" => "1",
+        "LARP_DS_GEAR_CLICK_STRENGTH" => "5",
+        "LARP_DS_TRIGGER_RESISTANCE" | "LARP_DS_COIL_MOTOR_AMP" => "0.5",
+        "LARP_DS_VEHICLE_SCALE" => "0.8",
+        "LARP_DS_COIL_BASS" => "1.5",
+        "LARP_DS_COIL_FREQ" => "18",
+        "LARP_DS_STEP_PULSE" => "0.01",
+        "LARP_DS_SPRINT_PULSE" => "0.02",
+        "LARP_DS_SPRINT_THRESH" => "0.75",
+        "LARP_DS_STEP_FREQ" => "65",
+        "LARP_DS_STEP_THRESH" => "0.2",
+        "LARP_DS_STEP_SETTLE_MS" => "150",
+        "LARP_DS_STEP_SETTLE_GAIN" => "0.65",
+        "LARP_DS_CRASH_FLOOR" => "0.72",
+        "LARP_DS_CRASH_COIL_AMP" => "0.45",
+        "LARP_DS_CRASH_CLASSIC_GAIN" => "1.65",
+        "LARP_DS_CRASH_FREQ_START" => "70",
+        "LARP_DS_CRASH_FREQ_END" => "14",
+        _ => return explicit,
+    };
+    Ok(default.to_owned())
+}
+
+fn ds_env(name: &str) -> Result<String, std::env::VarError> {
+    ds_setting(name, std::env::var(name), ds_effects())
+}
+
+fn ds_prefers_hid(profile_on: bool, explicit_route: bool) -> bool {
+    profile_on && !explicit_route
+}
+
+/// Auto prefers the HID effects path for R11. Explicit SDL keeps the
+/// PS5 parity module, including its speaker and speed limiter.
 pub(crate) fn dualsense_through_sdl() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| dualsense::reports() && sdl::dll_present());
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let prefer_effects = ds_prefers_hid(ds_effects(), std::env::var_os("LARP_DS_SDL").is_some());
+        !prefer_effects && dualsense::reports() && sdl::dll_present()
+    });
     *ON
+}
+
+#[cfg(test)]
+mod ds_profile_tests {
+    use super::{ds_prefers_hid, ds_profile_on, ds_setting};
+    use std::env::VarError::NotPresent;
+
+    #[test]
+    fn auto_only_switches_to_hid_on_explicit_opt_in() {
+        for raw in [None, Some("0"), Some(""), Some("invalid")] {
+            assert!(!ds_prefers_hid(ds_profile_on(raw), false));
+        }
+        assert!(ds_prefers_hid(ds_profile_on(Some(" 1 ")), false));
+        assert!(!ds_prefers_hid(true, true));
+    }
+
+    #[test]
+    fn only_missing_effect_values_get_r11_defaults() {
+        let key = "LARP_DS_GEAR_CLICK";
+        assert_eq!(ds_setting(key, Err(NotPresent), true).unwrap(), "1");
+        assert_eq!(ds_setting(key, Ok("0".into()), true).unwrap(), "0");
+        assert_eq!(ds_setting(key, Ok("1".into()), false).unwrap(), "1");
+        assert_eq!(ds_setting(key, Err(NotPresent), false), Err(NotPresent));
+        for key in ["LARP_DS_TRIGGERS", "LARP_DS_HAPTICS", "LARP_DS_VEHICLE_MOTOR_MUTE",
+                    "LARP_DS_SFX_STEP", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SDL"] {
+            assert_eq!(ds_setting(key, Err(NotPresent), true), Err(NotPresent));
+        }
+    }
 }
 
 /// Installs the DualSense hooks in the title image at `base` (the build whose
@@ -431,7 +537,7 @@ fn hotkeys_and_menu(
     keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
-) -> (PadState, Vec<KeyState>) {
+) -> (Option<PadState>, Vec<KeyState>) {
     let (pad, keys) = menu_input(pad, perf_key(keys), back, chord);
     (pad, alert_key(keys))
 }
@@ -504,7 +610,8 @@ fn alert_key_waits_for_the_settings_menu() {
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3].into_iter().chain([0x28; 10]).chain([0x0d]) {
+    let downs = std::iter::repeat_n(0x28, crate::settings::first_binding_row());
+    for vk in [0x09; 3].into_iter().chain(downs).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
@@ -708,13 +815,14 @@ fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, cl
     }
 }
 
-/// While the settings menu takes the input the title gets a pad at rest and no keys.
+/// None blocks gameplay input for the entire poll. During startup the
+/// advisor can still receive hotkeys that the settings menu left over.
 fn menu_input(
     mut pad: PadState,
     mut keys: Vec<KeyState>,
     back: crate::settings::BackPads,
     chord: bool,
-) -> (PadState, Vec<KeyState>) {
+) -> (Option<PadState>, Vec<KeyState>) {
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
@@ -729,15 +837,9 @@ fn menu_input(
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
-        (PadState::default(), Vec::new())
+        (None, Vec::new())
     } else {
-        if !holding {
-            if larp_gpu::framewarp::active() {
-                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
-            }
-            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
-        }
-        (pad, keys)
+        ((!holding).then_some(pad), keys)
     }
 }
 
@@ -1859,6 +1961,15 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
+        self.poll_with_gameplay(auto, reports, crate::mouselook::pad_gameplay);
+    }
+
+    fn poll_with_gameplay(
+        &self,
+        auto: &mut AutoHid,
+        reports: &mut Vec<(u64, PadState)>,
+        gameplay: impl FnOnce() -> bool,
+    ) {
         stats::poll_begins();
         let mode = playstation::mode();
         let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
@@ -1913,7 +2024,18 @@ impl Hub {
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
-        let events = self.state().poll(&self.devices, pad, keys);
+        // A full push at 25% no longer clears pressed()'s threshold. Use
+        // the original reading for prompt arbitration even with keys held.
+        let pad_pressed = pad.is_some_and(|p| p.pressed());
+        let pad = pad.map(|raw| {
+            let pad = sticks::shaped(raw, physical_zero, pads[0], gameplay);
+            if larp_gpu::framewarp::active() {
+                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+            }
+            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+            pad
+        });
+        let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -1956,14 +2078,22 @@ impl Hub {
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    fn poll(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pad: Option<PadState>,
+        pad_pressed: bool,
+        keys: Vec<KeyState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // One hold decision covers the whole poll. Keep sampling the mouse to
         // track releases, but a menu click must not start the world while
         // the layer compiles pipelines, even on the last poll of the hold.
-        let holding = larp_gpu::pipeline::holding_input();
-        let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
+        let (pad, keys, holding) = match pad {
+            Some(pad) if !larp_gpu::pipeline::holding_input() => (pad, keys, false),
+            _ => (PadState::default(), Vec::new(), true),
+        };
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
@@ -1974,11 +2104,17 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad_pressed && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let merged_pad = with_keys(pad, &typed);
+        let mag = (merged_pad.left_x * merged_pad.left_x
+            + merged_pad.left_y * merged_pad.left_y)
+            .sqrt()
+            .clamp(0.0, 1.0);
+        WALK_INPUT.store(mag.to_bits(), Ordering::Relaxed);
+        self.update(devices, PAD, Some(Value::Pad(merged_pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -2032,9 +2168,28 @@ impl State {
     }
 }
 
+/// Whether `LARP_SDL` (its value, if set) lets pads come from `SDL3.dll`:
+/// `0`, `off`, `false` or `no` (any case) keep SDL unloaded, so a pad fault
+/// can be ruled in or out of SDL without deleting files. Unset, empty or any
+/// other value keeps SDL.
+fn sdl_allowed(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
+    let asked = std::env::var_os("LARP_SDL");
+    let asked = asked.as_deref().map(|value| value.to_string_lossy());
+    if !sdl_allowed(asked.as_deref()) {
+        tracing::info!(
+            "host pads: from XInput; LARP_SDL={} skips SDL3.dll (unset LARP_SDL to use SDL again)",
+            asked.as_deref().unwrap_or_default().trim()
+        );
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
@@ -2487,6 +2642,12 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped. XInput has none; SDL drives them
 // (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
 // The title sends trigger levels in slot 0x50.
+fn rumble_log_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| playstation::env_flag("LARP_DS_RUMBLE_LOG"));
+    *ENABLED
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2503,8 +2664,22 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    COIL_MOTOR_DRIVE.store(low.max(high).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    haptics::note_rumble_level(low, high);
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
+    }
+    if rumble_log_enabled()
+        && (low != 0.0 || high != 0.0 || left_trigger != 0.0 || right_trigger != 0.0)
+    {
+        tracing::info!(
+            low_pct = low.clamp(0.0, 1.0) * 100.0,
+            high_pct = high.clamp(0.0, 1.0) * 100.0,
+            lt_pct = left_trigger.clamp(0.0, 1.0) * 100.0,
+            rt_pct = right_trigger.clamp(0.0, 1.0) * 100.0,
+            in_vehicle = crate::vehicle::feedback_in_vehicle(),
+            "rumble raw levels"
+        );
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
@@ -2913,6 +3088,21 @@ mod extended_scan_tests {
             (0xA4, 0x38),
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sdl_switch_tests {
+    use super::sdl_allowed;
+
+    #[test]
+    fn larp_sdl_off_values_skip_sdl_and_anything_else_keeps_it() {
+        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " 0 ", "off\n"] {
+            assert!(!sdl_allowed(Some(off)), "{off:?} keeps SDL");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("auto"), Some("00"), Some("nope")] {
+            assert!(sdl_allowed(on), "{on:?} skips SDL");
         }
     }
 }

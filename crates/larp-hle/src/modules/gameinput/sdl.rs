@@ -296,6 +296,23 @@ fn is_playstation_name(name: &str) -> bool {
         || lower.contains("sony")
 }
 
+fn is_dualsense_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("dualsense") || lower.contains("ps5") || lower.contains("playstation 5")
+}
+
+fn rumble_speeds_for_pad(
+    is_dualsense: bool,
+    raw: (u16, u16),
+    tuning: impl FnOnce() -> super::feedback::DualSenseRumbleTuning,
+) -> (u16, u16) {
+    if is_dualsense {
+        tuning().apply(raw.0, raw.1)
+    } else {
+        raw
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -435,6 +452,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_dualsense: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
@@ -716,13 +734,15 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
-            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
+            let is_dualsense = is_dualsense_name(&name);
+            tracing::info!(slot, is_playstation, is_dualsense, "host pads: connected: {name}");
             let dualsense = self.dualsense(gamepad);
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                is_dualsense,
                 raw,
                 rumble: None,
                 dualsense,
@@ -811,7 +831,10 @@ impl Thread<'_> {
                 if let Some(motors) = asked[slot] {
                     ds.motors = motors;
                 }
-                let Some(report) = ds.output.next(ds.motors.speeds()) else {
+                let speeds = rumble_speeds_for_pad(
+                    true, ds.motors.speeds(), super::feedback::DualSenseRumbleTuning::current,
+                );
+                let Some(report) = ds.output.next(speeds) else {
                     continue;
                 };
                 // SAFETY: an open gamepad and our report.
@@ -835,8 +858,13 @@ impl Thread<'_> {
             let Some(request) = asked[slot].or(held) else {
                 continue;
             };
-            let speeds @ (low, high) = request.speeds();
-            let stop = speeds == (0, 0);
+            let raw_speeds = request.speeds();
+            let (low, high) = rumble_speeds_for_pad(
+                pad.is_dualsense,
+                raw_speeds,
+                super::feedback::DualSenseRumbleTuning::current,
+            );
+            let stop = (low, high) == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -979,5 +1007,32 @@ mod tests {
         let mut touch = Touch::default();
         let now = Instant::now();
         assert_eq!(touch.step(TouchpadMode::Full, [Some((0.8, 0.5)), None], true, false, false, VIEW, now), VIEW);
+    }
+
+    #[test]
+    fn dualsense_name_detection_matches_only_ps5_controllers() {
+        assert!(is_dualsense_name("DualSense Wireless Controller"));
+        assert!(is_dualsense_name("DualSense Edge Wireless Controller"));
+        assert!(is_dualsense_name("PS5 Controller"));
+        assert!(is_dualsense_name("PlayStation 5 Controller"));
+        assert!(!is_dualsense_name("DualShock 4 Wireless Controller"));
+        assert!(!is_dualsense_name("PS4 Controller"));
+        assert!(!is_dualsense_name("Xbox Wireless Controller"));
+    }
+
+    #[test]
+    fn sdl_rumble_dispatch_tunes_only_dualsense_pads() {
+        let tuning = super::super::feedback::DualSenseRumbleTuning {
+            gain: 5.0,
+            mirror_motors: true,
+            shaped: false,
+        };
+        assert_eq!(rumble_speeds_for_pad(true, (0, 2559), || tuning), (12795, 12795));
+        assert_eq!(rumble_speeds_for_pad(true, (0, 0), || tuning), (0, 0));
+        // Non-DualSense pads must not even evaluate the DualSense tuning loader.
+        assert_eq!(
+            rumble_speeds_for_pad(false, (0, 2559), || panic!("tuning should not be loaded for non-DualSense pads")),
+            (0, 2559)
+        );
     }
 }
