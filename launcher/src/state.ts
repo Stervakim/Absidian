@@ -71,6 +71,7 @@ class LauncherState {
     larpExe: { state: 'missing', detail: 'Checking…' },
     dataDir: { state: 'missing', detail: 'Checking…' },
     cacheDir: { state: 'missing', detail: 'Checking…' },
+    textureCacheV2Dir: { state: 'optional', detail: 'Auto' },
     bindings: { state: 'optional', detail: 'Optional' },
     shaderReplace: { state: 'optional', detail: 'Auto' },
     modsDir: { state: 'optional', detail: 'Optional' },

@@ -3,6 +3,7 @@
 ## 0.0.9-beta - Texture cache and GPU preparation
 
 - Keeps the Absidian names, launcher design, and graphite/violet game overlays from 0.0.8 Beta.
+- Texture Cache v2 now has its own Windows folder picker, independent of the shader and NTC caches. The game window caption uses Absidian.
 - The NTC collection panel separates archive coverage from uncompressed captures and completed NTC packs.
 - Use **Compress textures** to select a compatible NVIDIA NTC executable if one is not configured. Selecting the executable does not start compression. Press the button again to process saved samples and refresh the portable reference index from packs that pass validation. The index contains metadata, not textures.
 - R9 adds bounded RAM reuse for validated BCn Texture Cache v2 entries. The feature remains opt-in.

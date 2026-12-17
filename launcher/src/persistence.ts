@@ -22,7 +22,7 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
   if (!hasStatus || !retry) setNotice(error, true)
 }
 
-type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
+type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir' | 'textureCacheV2Dir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
 function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
@@ -34,6 +34,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     // Resolve staged fields when the queued write starts. A failed edit must
     // never redirect an update or leak into a later, unrelated save.
     snapshot.paths.cacheDir = state.config.paths.cacheDir
+    snapshot.paths.textureCacheV2Dir = state.config.paths.textureCacheV2Dir
     snapshot.paths.larpExe = state.config.paths.larpExe
     snapshot.paths.gameDir = state.config.paths.gameDir
     if (state.config.linux) snapshot.linux = structuredClone(state.config.linux)

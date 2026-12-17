@@ -531,6 +531,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
             child.env("ABSIDIAN_NTC", "collect");
             child.env("ABSIDIAN_NTC_HUD", "1");
             child.env("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1", "1");
+            child.env("absidian_texture_cache_v2_dir", "stale override");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
@@ -569,6 +570,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 expected.insert("ABSIDIAN_NTC".into(), None);
                 expected.insert("ABSIDIAN_NTC_HUD".into(), None);
                 expected.insert("ABCENT_TEXTURE_CACHE_V2_REQUEST_V1".into(), None);
+                expected.insert("ABSIDIAN_TEXTURE_CACHE_V2_DIR".into(), None);
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),
@@ -659,4 +661,40 @@ fn process_status_and_batched_log_payloads() {
             {"source": "stderr", "text": "warning"}
         ])
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn texture_cache_v2_directory_is_an_existing_local_parent_and_play_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut config = fixture(root);
+    let setting = "ABSIDIAN_TEXTURE_CACHE_V2_DIR";
+    let request = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
+    assert!(environment::is_managed_larp_env(setting));
+    assert!(environment::is_managed_larp_env(request));
+    assert!(config::validate_path("textureCacheV2Dir", Path::new("")).is_ok());
+    assert!(config::validate_path("textureCacheV2Dir", Path::new("relative")).is_err());
+    assert!(config::validate_path("textureCacheV2Dir", Path::new(r"\\server\share")).is_err());
+    assert!(config::validate_path("textureCacheV2Dir", &root.join("missing")).is_err());
+
+    let selected = root.join("cache v2 parent");
+    fs::create_dir(&selected).unwrap();
+    config.paths.texture_cache_v2_dir = selected.clone();
+    let setting_value = |cmd: &Command, name: &str| {
+        cmd.get_envs()
+            .find_map(|(key, value)| (key == name).then(|| value.map(std::ffi::OsStr::to_owned)).flatten())
+    };
+    let disabled = prepare_command(&config, root, Kind::Play).unwrap();
+    assert!(setting_value(&disabled, setting).is_none());
+    config.launch.texture_cache_v2 = true;
+    let enabled = prepare_command(&config, root, Kind::Play).unwrap();
+    assert_eq!(setting_value(&enabled, request).as_deref(), Some(std::ffi::OsStr::new("1")));
+    assert_eq!(setting_value(&enabled, setting).as_deref(), Some(selected.as_os_str()));
+    let shaders = prepare_command(&config, root, Kind::Shaders).unwrap();
+    assert!(setting_value(&shaders, setting).is_none());
+    config.paths.texture_cache_v2_dir.clear();
+    let default = prepare_command(&config, root, Kind::Play).unwrap();
+    assert_eq!(setting_value(&default, request).as_deref(), Some(std::ffi::OsStr::new("1")));
+    assert!(setting_value(&default, setting).is_none());
 }

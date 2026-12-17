@@ -632,12 +632,13 @@ function pathIndicator(key: keyof Paths) {
 }
 
 function renderPathSettingRow(key: keyof Paths): string {
+  if (key === 'textureCacheV2Dir' && state.config.linux) return ''
   const field = pathFields.find(f => f.key === key)!
   const facts = state.boot?.platform
   const fixed = key === 'larpExe' && facts && !facts.pickers.some(([id]) => id === key)
   const file = key === 'gameDir' && facts?.pickers.some(([id, type]) => id === key && type === 'fileOrDirectory')
   const help = fixed ? t('The core is bundled with the launcher.') : file ? t('Choose the game executable or its folder') : t(field.help)
-  const val = key === 'cacheDir' && state.cacheEdit ? state.cacheEdit.value : state.config.paths[key]
+  const val = key === 'cacheDir' && state.cacheEdit ? state.cacheEdit.value : state.config.paths[key] ?? ''
   const status = pathIndicator(key)
   const clearBtn =
     field.optional && val

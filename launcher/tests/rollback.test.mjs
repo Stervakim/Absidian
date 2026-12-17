@@ -355,3 +355,33 @@ test('Absidian checks on request and pins installation to the reviewed beta', as
   assert.equal(s.requests[1].args.version, 'v0.0.9-beta')
   s.requests[1].resolve({})
 })
+
+test('Texture Cache v2 uses its own native folder picker and persists only the selected parent', async () => {
+  const s = fixture()
+  s.config.paths.cacheDir = 'C:/existing-shader-cache'
+  s.pathFields.push({ key: 'textureCacheV2Dir', label: 'Texture Cache v2 Location', optional: true })
+  s.open = async options => {
+    assert.equal(options.directory, true)
+    assert.equal(options.multiple, false)
+    assert.equal(options.defaultPath, undefined)
+    return 'D:/Games'
+  }
+  s.refreshReady = async () => {}
+  s.flashSaved = () => {}
+  const saving = s.pickPath('textureCacheV2Dir')
+  await tick()
+  const check = s.requests.shift()
+  assert.equal(check.command, 'check_path')
+  assert.equal(check.args.key, 'textureCacheV2Dir')
+  assert.equal(check.args.path, 'D:/Games')
+  check.resolve()
+  await tick()
+  const write = s.requests.shift()
+  assert.equal(write.command, 'save_config')
+  assert.equal(write.args.config.paths.textureCacheV2Dir, 'D:/Games')
+  assert.equal(write.args.config.paths.cacheDir, 'C:/existing-shader-cache')
+  assert.equal(s.config.paths.textureCacheV2Dir, undefined)
+  write.resolve()
+  assert.equal(await saving, true)
+  assert.equal(s.config.paths.textureCacheV2Dir, 'D:/Games')
+})

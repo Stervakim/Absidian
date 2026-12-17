@@ -8,7 +8,7 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
-  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
+  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathFields, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
@@ -1024,10 +1024,13 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
 
 test('catalogs cover launcher controls, messages and runtime descriptions', async () => {
   const required = requiredMessages()
+  // The Absidian Windows Cache v2 control ships in English and Russian.
+  const cacheV2 = pathFields.find(field => field.key === 'textureCacheV2Dir')
+  const absidianCopy = new Set([cacheV2.label, cacheV2.shortLabel, cacheV2.help])
   const tokens = text => (text.match(/\{\d+\}|<\/?[a-z]+>/gi) ?? []).sort()
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
-    assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
+    assert.deepEqual(required.filter(key => (code === 'ru' || !absidianCopy.has(key)) && (!Object.hasOwn(catalog, key) || !catalog[key].trim())), [], code)
     for (const [source, text] of Object.entries(catalog)) {
       assert.deepEqual(tokens(text), tokens(source), code + ' ' + source)
     }

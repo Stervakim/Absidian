@@ -33,6 +33,8 @@ pub struct Paths {
     pub larp_exe: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    /// Selected parent of the private Windows Texture Cache v2 namespace.
+    pub texture_cache_v2_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
     /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
@@ -429,6 +431,42 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(windows)]
+fn texture_cache_v2_parent(path: &Path) -> Result<()> {
+    use std::{os::windows::fs::MetadataExt, path::{Component, Prefix}};
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+    let path = absolute(path)?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        anyhow::bail!("Choose a local folder for Texture Cache v2");
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        anyhow::bail!("Choose a local folder for Texture Cache v2");
+    };
+    ensure!(
+        components.next() == Some(Component::RootDir)
+            && components.all(|part| matches!(part, Component::Normal(_))),
+        "Choose a local folder for Texture Cache v2"
+    );
+    let root = [u16::from(letter), 58, 92, 0];
+    // SAFETY: root is a NUL-terminated drive root, live for the call.
+    ensure!(
+        unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 3, // DRIVE_FIXED
+        "Choose a local folder for Texture Cache v2"
+    );
+    for dir in path.ancestors().take_while(|dir| dir.has_root()) {
+        let metadata = dir.symlink_metadata()
+            .context("Choose an existing parent folder for Texture Cache v2")?;
+        ensure!(metadata.is_dir(), "Choose an existing parent folder for Texture Cache v2");
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Choose a local folder for Texture Cache v2"
+        );
+    }
+    writable_dir(&path)?;
+    Ok(())
+}
+
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
     ensure!(
         !path.as_os_str().is_empty(),
@@ -494,6 +532,12 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         }
         "cacheDir" => {
             writable_dir(path)?;
+        }
+        "textureCacheV2Dir" => {
+            #[cfg(windows)]
+            if !path.as_os_str().is_empty() {
+                texture_cache_v2_parent(path)?;
+            }
         }
         "modsDir" => {
             ensure!(

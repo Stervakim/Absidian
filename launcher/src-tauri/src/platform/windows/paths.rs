@@ -85,6 +85,7 @@ pub fn initial(base: &Path) -> Config {
             data_dir,
             bindings,
             cache_dir,
+            texture_cache_v2_dir: PathBuf::new(),
             shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             mods_dir: PathBuf::new(),
         },

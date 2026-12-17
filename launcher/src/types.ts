@@ -30,6 +30,7 @@ export interface Paths {
   larpExe: string
   dataDir: string
   cacheDir: string
+  textureCacheV2Dir?: string
   bindings: string
   shaderReplace: string
   modsDir: string

@@ -47,6 +47,13 @@ export const pathFields: PathFieldMeta[] = [
     help: 'Compiled shaders and pipeline cache',
   },
   {
+    key: 'textureCacheV2Dir',
+    label: 'Texture Cache v2 Location',
+    shortLabel: 'Texture Cache v2',
+    optional: true,
+    help: 'Choose a local parent folder. A separate Absidian-TextureCache-v2 folder will be used inside it. Leave blank for %LOCALAPPDATA%\\Absidian-TextureCache-v2.',
+  },
+  {
     key: 'bindings',
     label: 'Mouse & Keyboard Bindings',
     shortLabel: 'Bindings',
@@ -545,7 +552,7 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
-export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'textureCacheV2Dir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [

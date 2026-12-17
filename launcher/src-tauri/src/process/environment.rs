@@ -65,6 +65,8 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
+    "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1",
+    "ABSIDIAN_TEXTURE_CACHE_V2_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
@@ -169,8 +171,14 @@ pub(super) fn build(
             child.env_remove("ABSIDIAN_NTC_HUD");
         }
         const CACHE_REQUEST: &str = "ABCENT_TEXTURE_CACHE_V2_REQUEST_V1";
+        const CACHE_DIR: &str = "ABSIDIAN_TEXTURE_CACHE_V2_DIR";
+        child.env_remove(CACHE_DIR);
         if kind == Kind::Play && config.launch.texture_cache_v2 {
             child.env(CACHE_REQUEST, "1");
+            if !paths.texture_cache_v2_dir.as_os_str().is_empty() {
+                config::validate_path("textureCacheV2Dir", &paths.texture_cache_v2_dir)?;
+                child.env(CACHE_DIR, &paths.texture_cache_v2_dir);
+            }
         } else {
             child.env_remove(CACHE_REQUEST);
         }
