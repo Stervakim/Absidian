@@ -1,0 +1,43 @@
+name: "Playtest report / Отчёт о запуске"
+description: "Report how Absidian ran, even if everything worked. / Расскажите, как прошёл запуск, даже если всё работает."
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe one actual run in your own words. Both successful runs and crashes are useful.
+        Опишите один реальный запуск своими словами. Полезны и успешные прогоны, и вылеты.
+        Issues are public: remove personal paths and never attach game files, keys, or saves.
+        Issues публичны: удалите личные пути, не прикладывайте файлы игры, ключи или сохранения.
+  - type: input
+    id: build
+    attributes:
+      label: "Absidian version / Версия Absidian"
+      description: "Release tag or build ID / Тег релиза или ID сборки"
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: "PC and driver / ПК и драйвер"
+      description: "GPU + VRAM, driver, CPU, RAM, Windows version / Видеокарта + видеопамять, драйвер, процессор, ОЗУ, версия Windows"
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: "Game settings / Настройки игры"
+      description: "Series X/S, resolution, upscaling, ray tracing, Frame Generation, and NTC/V2 if known. / Series X/S, разрешение, апскейл, трассировка, генерация кадров и NTC/V2, если известны."
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: "How the run went / Как прошёл запуск"
+      description: "How far did you get, for how long, and did it crash? Mention what worked or looked wrong. If you measured FPS while playing, say whether Frame Generation was off and whether this was the first launch. Don't use menu FPS. / До чего дошли, сколько играли и был ли вылет? Что работало, что выглядело неправильно? Если замеряли FPS в игре, укажите, была ли выключена генерация кадров и был ли запуск первым. FPS в меню не нужен."
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: "Optional evidence / Дополнительные материалы"
+      description: "Sanitized log excerpt, error code, screenshot or video. / Обезличенный фрагмент лога, код ошибки, скриншот или видео."
