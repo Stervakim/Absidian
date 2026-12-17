@@ -888,33 +888,28 @@ pub fn effective_frame_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
-/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
-/// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
-/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+/// Extend the MiniXS #501 cap through 8C/16T for R10, following the
+/// VIctory Bogdy title priority experiment. Use the actual bound pool.
+fn title_priority_limit(raw: Option<&str>, logical: usize) -> Option<i32> {
+    let value = raw.unwrap_or_default().trim();
+    if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Ok(v) = value.parse::<i32>() {
+        return Some(v.clamp(-2, 15));
+    }
+    (logical <= 16).then_some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL)
+}
+
 fn title_priority_max() -> Option<i32> {
     static MAX: OnceLock<Option<i32>> = OnceLock::new();
     *MAX.get_or_init(|| {
-        if let Ok(raw) = std::env::var("LARP_TITLE_PRIORITY_MAX") {
-            let s = raw.trim();
-            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
-                return None;
-            }
-            if let Ok(v) = s.parse::<i32>() {
-                tracing::info!(max_priority = v, "title thread priority cap set via LARP_TITLE_PRIORITY_MAX");
-                return Some(v.clamp(-2, 15));
-            }
-        }
         let logical = effective_frame_threads();
-        if logical <= 12 {
-            tracing::info!(
-                max_priority = 1,
-                logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
-            );
-            Some(1)
-        } else {
-            None
+        let limit = title_priority_limit(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(), logical);
+        if let Some(max_priority) = limit {
+            tracing::info!(max_priority, logical, "title thread priority cap (LARP_TITLE_PRIORITY_MAX=off disables)");
         }
+        limit
     })
 }
 
@@ -979,7 +974,7 @@ fn record_at_priority<T>(
 }
 
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
-/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
+/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on pools up to 16 logical processors,
 /// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
 /// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
@@ -1257,6 +1252,21 @@ pub(crate) mod tests {
             assert_eq!(attempted, u32::from(expected == "1" && priority == super::THREAD_PRIORITY_TIME_CRITICAL));
             assert!(!super::TITLE_ATTEMPTED.get());
         }
+    }
+
+    #[test]
+    fn title_priority_cap_uses_bound_pool_and_preserves_overrides() {
+        use super::title_priority_limit;
+        for logical in [8, 12, 14, 16] {
+            assert_eq!(title_priority_limit(None, logical), Some(1));
+            assert_eq!(title_priority_limit(Some("bad"), logical), Some(1));
+            assert_eq!(title_priority_limit(Some(" OFF "), logical), None);
+            assert_eq!(title_priority_limit(Some("none"), logical), None);
+        }
+        assert_eq!(title_priority_limit(None, 17), None);
+        assert_eq!(title_priority_limit(Some(" 0 "), 24), Some(0));
+        assert_eq!(title_priority_limit(Some("-99"), 16), Some(-2));
+        assert_eq!(title_priority_limit(Some("99"), 16), Some(15));
     }
 
     #[test]

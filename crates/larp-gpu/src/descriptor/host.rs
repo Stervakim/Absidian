@@ -5458,6 +5458,49 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and enabled heap pass helpers"]
+    fn parallel_heap_pass_publishes_all_slots_without_duplicate_uploads() {
+        use crate::descriptor::{test_view_heap, write_record};
+        use crate::shadow::{first_upload_tests::with_object, owned_sends, owned_sends_waiting};
+        use std::sync::atomic::Ordering;
+
+        crate::host::host().expect("D3D12 device");
+        with_object(|bytes| {
+            const COUNT: u32 = 257;
+            let mut records = vec![[0u64; 4]; COUNT as usize];
+            let mut heap = test_view_heap();
+            heap.desc.count = COUNT;
+            heap.start = records.as_mut_ptr() as u64;
+            let host = heap.host().unwrap();
+            let slots: Vec<_> = (0..COUNT).collect();
+            for &slot in &slots {
+                let handle = heap.handle(slot).unwrap();
+                assert_eq!(handle, records[slot as usize].as_ptr() as u64);
+                let view = View::Constant(bytes.as_ptr() as u64, 256);
+                assert!(write_record(handle, view));
+            }
+            let original = records.clone();
+            crate::heappass::premake(&heap, &slots[..63]);
+            assert!(!owned_sends_waiting());
+            crate::heappass::premake(&heap, &slots);
+            let sends = owned_sends(0);
+            assert_eq!(sends.len(), 1);
+            for &slot in &slots {
+                let key = host.made.lock(slot).get();
+                assert_ne!(key, 0, "unpublished slot {slot}");
+                assert_eq!(host.made_ready[slot as usize].load(Ordering::Acquire), key);
+                let shown = host.kept[slot as usize].lock().unwrap().clone().unwrap();
+                assert_eq!(shown, sends[0].copy.buffer);
+                host.mirror_for_heap_pass(slot, heap.handle(slot).unwrap());
+            }
+            crate::heappass::premake(&heap, &slots);
+            assert!(!owned_sends_waiting());
+            assert_eq!(records, original);
+        });
+    }
+
     #[test]
     fn held_view_distinguishes_empty_descriptors_from_failed_creation() {
         for view in [View::Shader(0, None), View::Unordered(0, 0, None), View::Constant(0, 256), View::Constant(1, 0)] {

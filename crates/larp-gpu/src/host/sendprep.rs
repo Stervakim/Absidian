@@ -12,6 +12,8 @@
 //! splitting, or `report` to time proposed cuts in a single submission.
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
+//! `LARP_SUBMIT_MERGE=0` keeps those cuts even between small graphics groups.
+//! By default we combine adjacent small groups before issuing any work.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -43,6 +45,19 @@ fn min_weight() -> u64 {
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 
+fn merge_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn submit_merge_enabled() -> bool {
+    static MERGE: OnceLock<bool> = OnceLock::new();
+    *MERGE.get_or_init(|| merge_value(std::env::var("LARP_SUBMIT_MERGE").ok().as_deref()))
+}
+
+fn merge_for(mode: u8, queue: usize, enabled: bool) -> bool {
+    enabled && mode == LIVE && queue == crate::queues::GRAPHICS
+}
+
 /// The switch's value, read once.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
@@ -58,6 +73,7 @@ fn mode() -> u8 {
                 mode = name(m),
                 parts = parts(),
                 min_weight = min_weight(),
+                submit_merge = m == LIVE && submit_merge_enabled(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -123,7 +139,9 @@ const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
 /// Otherwise splittable calls kept whole for a texture readback.
 const CUT_READBACK: usize = 21;
-const N: usize = 22;
+/// Proposed cuts removed before dispatch; no issued fence is ever removed.
+const MERGED: usize = 22;
+const N: usize = 23;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -164,6 +182,8 @@ const K_COPY: u8 = 3;
 #[derive(Default)]
 struct Summary {
     weight: u64,
+    /// Keep a group with a value signal or readback on its own flight.
+    sync: bool,
     /// A step that may write title memory anywhere.
     run: bool,
     /// What its steps read: (copy for a refresh, else 0; from; to; kind).
@@ -195,6 +215,7 @@ fn summary(
         let d = h.deferred();
         // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
+        s.sync |= d.ends_at_write || !d.writes.is_empty() || !d.backs.is_empty();
         s.weight += 1;
         for step in &d.copies {
             s.weight += 1;
@@ -307,7 +328,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
 enum Cuts {
     /// No usable cut. Leave the original submission path alone.
     Fallback,
-    /// A readback vetoed a usable cut. Submit once under the planning lock.
+    /// A readback or merge removed all cuts. Submit once under the planning lock.
     Whole,
     /// Title-list boundaries [0, .., n].
     Split(Vec<usize>),
@@ -368,21 +389,21 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
-    plan_with(lists, min_weight())
+    plan_with(lists, min_weight(), false)
 }
 
-fn plan_with(lists: &[This], threshold: u64) -> Plan {
+fn plan_with(lists: &[This], threshold: u64, merge: bool) -> Plan {
     thread_local! {
         static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
     }
     let mut scratch = SCRATCH.take();
-    let plan = plan_in(lists, threshold, &mut scratch);
+    let plan = plan_in(lists, threshold, merge, &mut scratch);
     scratch.clear();
     SCRATCH.set(scratch);
     plan
 }
 
-fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
+fn plan_in(lists: &[This], threshold: u64, merge: bool, scratch: &mut PlanScratch) -> Plan {
     let PlanScratch { seen, written, by_copy } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
@@ -414,11 +435,33 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         crate::copyback::buffers::will_copy(&textures)
     });
     Plan {
-        cuts,
+        cuts: if merge { merge_groups(cuts, &sums, threshold) } else { cuts },
         hosts: counts,
         #[cfg(feature = "diagnostics")]
         summaries: sums,
     }
+}
+
+/// Only remove optional preparation cuts in *this* immediate title call,
+/// before detach and under both ordering locks. Never clear Host::submit's
+/// `ends`: those are actual fence marks consumed by the other queue.
+/// Keep full-sized groups eligible for early dispatch. Work backwards so
+/// a small tail can join its neighbour without delaying the first group.
+fn merge_groups(cuts: Cuts, sums: &[Summary], threshold: u64) -> Cuts {
+    let Cuts::Split(mut bounds) = cuts else { return cuts };
+    let small = |group: &[Summary]| {
+        !group.iter().any(|s| s.run || s.sync) && group.iter().map(|s| s.weight).sum::<u64>() < threshold
+    };
+    let before = bounds.len();
+    for i in (1..bounds.len() - 1).rev() {
+        if small(&sums[bounds[i - 1]..bounds[i]]) && small(&sums[bounds[i]..bounds[i + 1]]) {
+            bounds.remove(i);
+        }
+    }
+    if before != bounds.len() {
+        add(MERGED, (before - bounds.len()) as u64);
+    }
+    if bounds.len() == 2 { Cuts::Whole } else { Cuts::Split(bounds) }
 }
 
 #[cfg(test)]
@@ -546,12 +589,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan_with(lists, threshold);
+    let plan = plan_with(lists, threshold, merge_for(m, queue, submit_merge_enabled()));
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let bounds = match plan.cuts {
         Cuts::Fallback => return false,
         Cuts::Whole => {
-            // Returning false here would release both ordering locks. A
+            // A readback or a merged plan must keep both ordering locks. A
             // signal could pass us or another call could take the owed copy.
             let (taken, order) = crate::list::detach(lists);
             drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
@@ -786,7 +829,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
-         read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
+         read_fill={} read_host={} read_copy={} targets_missed={} readback={} merged={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
         name(mode()),
         d[CALLS],
@@ -813,6 +856,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READ_COPY],
         d[MISSED],
         d[CUT_READBACK],
+        d[MERGED],
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );
@@ -821,6 +865,45 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_merge_defaults_on_only_for_live_graphics() {
+        assert!(merge_value(None));
+        assert!(merge_value(Some("1")));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!merge_value(Some(off)));
+        }
+        assert!(merge_for(LIVE, crate::queues::GRAPHICS, true));
+        assert!(!merge_for(LIVE, crate::queues::GRAPHICS, false));
+        assert!(!merge_for(LIVE, crate::queues::COMPUTE, true));
+        assert!(!merge_for(REPORT, crate::queues::GRAPHICS, true));
+        assert!(!merge_for(OFF, crate::queues::GRAPHICS, true));
+    }
+
+    #[test]
+    fn submit_merge_keeps_whole_calls_locked_and_respects_readback_veto() {
+        let lists = [64, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
+        let cuts = cut_bounds_with(&lists, 3, 256, || false);
+        assert_eq!(cuts, Cuts::Split(vec![0, 1, 2, 3]));
+        assert_eq!(merge_groups(cuts, &lists, 256), Cuts::Whole);
+        assert_eq!(merge_groups(Cuts::Whole, &[], 256), Cuts::Whole);
+        assert_eq!(merge_groups(Cuts::Fallback, &[], 256), Cuts::Fallback);
+    }
+
+    #[test]
+    fn submit_merge_preserves_sync_and_early_dispatch() {
+        let mut lists = [128, 128, 160].map(|weight| Summary { weight, ..Summary::default() });
+        let cuts = || Cuts::Split(vec![0, 1, 2, 3]);
+        assert_eq!(merge_groups(cuts(), &lists, 256), Cuts::Split(vec![0, 1, 3]));
+        lists[1].sync = true;
+        assert_eq!(merge_groups(cuts(), &lists, 256), cuts());
+        lists[1].sync = false;
+        lists[0].run = true;
+        lists[2].weight = 256;
+        assert_eq!(merge_groups(cuts(), &lists, 256), cuts());
+        lists[0].run = false;
+        assert_eq!(merge_groups(cuts(), &lists, 256), Cuts::Split(vec![0, 2, 3]));
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
@@ -876,7 +959,7 @@ mod tests {
     fn planner_reuses_storage_without_carrying_lists_or_flight_ranges() {
         let mut scratch = PlanScratch::default();
         let list: This = std::ptr::dangling();
-        assert_eq!(plan_in(&[list, list], 512, &mut scratch).cuts, Cuts::Fallback);
+        assert_eq!(plan_in(&[list, list], 512, true, &mut scratch).cuts, Cuts::Fallback);
         scratch.written.push((10, 20));
         scratch.by_copy.push((1, 10, 20));
         let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());

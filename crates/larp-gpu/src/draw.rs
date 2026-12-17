@@ -6418,7 +6418,6 @@ impl State {
         // (One run: none found in 45 reports, 16,000 slots swept a frame.)
         // Without it a slot is looked at when an event names it, and at no
         // other time.
-        #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
         if !all {
@@ -6442,6 +6441,11 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Only named slots are candidates. Keep the diagnostic sweep
+        // untouched and recheck all slots serially, including held views.
+        if alive {
+            crate::heappass::premake(heap, &slots[..named]);
+        }
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the

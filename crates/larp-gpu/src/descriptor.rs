@@ -114,6 +114,12 @@ impl Heap {
             .as_deref()
     }
 
+    /// Pin the initialized host heap without sending a title heap pointer
+    /// to the buffer pass workers. Never initialize it on a helper.
+    pub(crate) fn host_for_pass(&self) -> Option<Arc<host::HostHeap>> {
+        self.host.get()?.as_ref().map(Arc::clone)
+    }
+
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);

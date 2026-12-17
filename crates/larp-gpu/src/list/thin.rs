@@ -489,6 +489,31 @@ static WORK: Condvar = Condvar::new();
 const WORKER_QUANTUM: usize = 1;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+// DirectStorage yield signal, adapted from vodka-rdna / VIctory Bogdy.
+// SUBMITTING includes time spent translating inline. Count only actual waits
+// on a recording, including partial waits outside a whole-list submission.
+static WAITING_ON_TRANSLATORS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a title thread is blocked waiting for a list translator.
+pub fn translators_awaited() -> bool {
+    WAITING_ON_TRANSLATORS.load(Relaxed) != 0
+}
+
+struct TranslatorWait<'a>(&'a AtomicUsize);
+
+impl<'a> TranslatorWait<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for TranslatorWait<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 fn default_on_flag(asked: Option<&str>) -> bool {
     !asked.map(str::trim).is_some_and(|v| {
         v == "0"
@@ -1385,7 +1410,10 @@ impl Recording {
         // Publish the waiter before donating so the next chunk cannot
         // mistake this for a completed external call and immediately demote.
         boost_owner(self, true);
-        let (mut inner, result) = self.moved.wait_timeout(inner, timeout).unwrap_or_else(|e| e.into_inner());
+        let (mut inner, result) = {
+            let _waiting = TranslatorWait::begin(&WAITING_ON_TRANSLATORS);
+            self.moved.wait_timeout(inner, timeout).unwrap_or_else(|e| e.into_inner())
+        };
         self.waiters.fetch_sub(1, Release);
         if !whole {
             inner.progress_waiters -= 1;
@@ -3482,6 +3510,18 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn translator_wait_count_survives_overlapping_waits() {
+        let count = AtomicUsize::new(0);
+        let first = TranslatorWait::begin(&count);
+        let second = TranslatorWait::begin(&count);
+        assert_eq!(count.load(Relaxed), 2);
+        drop(first);
+        assert_eq!(count.load(Relaxed), 1);
+        drop(second);
+        assert_eq!(count.load(Relaxed), 0);
+    }
+
+    #[test]
     fn partial_and_close_waiters_are_notified_before_timeout() {
         let rec = job(false);
         // Exercise the real worker with a CPU-only back list. A live D3D
@@ -3509,6 +3549,10 @@ mod scheduler_tests {
                 });
                 rx.recv().unwrap();
                 // The worker cannot acquire the lock until registration.
+                {
+                    let _inner = held(&rec.inner);
+                    assert!(translators_awaited());
+                }
                 assert!(rec.run(false).is_none());
                 waiter.join().unwrap();
             });
