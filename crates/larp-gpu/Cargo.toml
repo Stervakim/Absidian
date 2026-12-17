@@ -8,7 +8,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-larp-core.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -67,7 +66,8 @@ v8-ntc-stable-int8 = ["abcent-private-playtest", "v8-ntc-native-custody"]
 # Separate, one-off engineering proof, never a gameplay preset.
 v8-ntc-stable620-engineering = ["v8-ntc-stable-int8"]
 # Source-only experimental translated SRV root ABI; never a Title route.
-v8-private-ntc-import = ["larp-shader/v8-private-ntc-import"]
+# The isolated patch also wires this feature to the lab-only shader translator.
+v8-private-ntc-import = []
 # Separate LF1024-A engineering qualification. Default/legacy/title do not call it.
 v8-ntc-lf1024-engineering = ["v8-ntc-stable620-engineering", "v8-private-ntc-import"]
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

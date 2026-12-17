@@ -12,6 +12,8 @@
 mod cache;
 
 pub use cache::{Cache, CacheKey};
+/// Shared sizing policy for offline shader translation and runtime PSO workers.
+pub use larp_core::cpu;
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

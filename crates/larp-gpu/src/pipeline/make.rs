@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_core::cpu::{self, Tuning};
+use larp_pipeline::cpu::{self, Tuning};
 use crate::drivercache;
 use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::Shader;

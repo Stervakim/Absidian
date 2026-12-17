@@ -1,38 +1,58 @@
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -66,8 +66,7 @@
+ # Separate, one-off engineering proof, never a gameplay preset.
+ v8-ntc-stable620-engineering = ["v8-ntc-stable-int8"]
+ # Source-only experimental translated SRV root ABI; never a Title route.
+-# The isolated patch also wires this feature to the lab-only shader translator.
+-v8-private-ntc-import = []
++v8-private-ntc-import = ["larp-shader/v8-private-ntc-import"]
+ # Separate LF1024-A engineering qualification. Default/legacy/title do not call it.
+ v8-ntc-lf1024-engineering = ["v8-ntc-stable620-engineering", "v8-private-ntc-import"]
+ # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+diff --git a/crates/larp-shader/Cargo.toml b/crates/larp-shader/Cargo.toml
+--- a/crates/larp-shader/Cargo.toml
++++ b/crates/larp-shader/Cargo.toml
+@@ -30,6 +30,8 @@
+ host = ["dep:windows"]
+ # Debugging switches (emitted-module dumps and the like).
+ diagnostics = []
++# Explicit isolated translated SampleLevel import; no normal title caller.
++v8-private-ntc-import = []
+
+ [lints]
+ workspace = true
 diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
-index 4cc0040..33373e0 100644
 --- a/crates/larp-shader/src/emit/lower.rs
 +++ b/crates/larp-shader/src/emit/lower.rs
-@@ -984,6 +984,16 @@ impl UniformJoins {
+@@ -989,6 +989,16 @@
  }
 
- pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-+    lower_with_private_import(parts, false)
+ fn lower_with_limits(parts: &Parts, limit: u32, report: bool) -> Result<Lowered, ShaderError> {
++    lower_with_private_import(parts, limit, report, false)
 +}
 +
 +#[cfg(feature = "v8-private-ntc-import")]
 +pub(super) fn lower_ntc_import_probe(parts: &Parts) -> Result<Lowered, ShaderError> {
-+    lower_with_private_import(parts, true)
++    lower_with_private_import(parts, super::loop_limit(), super::loop_report(), true)
 +}
 +
 +#[allow(unused_variables)]
-+fn lower_with_private_import(parts: &Parts, permit_private_import: bool) -> Result<Lowered, ShaderError> {
++fn lower_with_private_import(parts: &Parts, limit: u32, report: bool, permit_private_import: bool) -> Result<Lowered, ShaderError> {
      let _zone = larp_tracy::zone!("shader: lower");
      let shared = Shared::of(parts);
      let mut bad = HashMap::new();
-@@ -1000,7 +1010,11 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-     loop {
-         // The kills are counted for the attempt that stands, not for each one tried.
-         LIVE_QUADS.set([0; 2]);
--        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
-+        #[allow(unused_mut)]
-+        let mut attempt = Lower::new(parts, &shared, &bad, &ask, &together, &wavewise);
+@@ -1008,6 +1018,8 @@
+         let mut lower = Lower::new(parts, &shared, &bad, &ask, &together, &wavewise);
+         lower.loop_limit = limit;
+         lower.report_loop = report;
 +        #[cfg(feature = "v8-private-ntc-import")]
-+        { attempt.private_ntc_import = permit_private_import; }
-+        match attempt.run() {
++        { lower.private_ntc_import = permit_private_import; }
+         match lower.run() {
              Ok(l) if shrunk < 2 && root_budget_guard() && root_overshoot(parts.native.stage, &l).is_some() => {
                  let over = root_overshoot(parts.native.stage, &l).unwrap_or(0);
-                 if shrunk == 0 {
-@@ -1219,6 +1233,8 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
+@@ -1298,6 +1310,8 @@
 
  struct Lower<'a> {
      s: Shader,
@@ -41,7 +61,7 @@ index 4cc0040..33373e0 100644
      x: &'a Parts<'a>,
      shared: &'a Shared,
      bad: &'a HashMap<Value, Why>,
-@@ -4010,6 +4026,8 @@ impl<'a> Lower<'a> {
+@@ -4098,6 +4112,8 @@
          });
          Lower {
              s,
@@ -50,7 +70,7 @@ index 4cc0040..33373e0 100644
              x,
              shared,
              bad,
-@@ -5026,7 +5044,9 @@ impl<'a> Lower<'a> {
+@@ -5122,7 +5138,9 @@
              .map(|(&(slot, entry), &(t_reg, max_bytes))| (t_reg, slot, entry, max_bytes))
              .collect();
          promoted_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
@@ -61,7 +81,7 @@ index 4cc0040..33373e0 100644
          let mut promoted_table_srvs: Vec<(u8, u8, u32, u8)> = self
              .promoted_table_srvs
              .iter()
-@@ -16048,6 +16068,20 @@ impl<'a> Lower<'a> {
+@@ -16157,6 +16175,20 @@
                  .used_kind(src)
                  .is_some_and(|u| u.kind == ResourceType::Uav);
          let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
@@ -82,7 +102,7 @@ index 4cc0040..33373e0 100644
          if let Some(op) = name.strip_prefix("image_atomic_") {
              // GLC returns the old value. DXIL implements subtraction by adding
              // the two's complement of the operand at the same width.
-@@ -16275,6 +16309,9 @@ impl<'a> Lower<'a> {
+@@ -16384,6 +16416,9 @@
          } else {
              props
          };
@@ -92,7 +112,7 @@ index 4cc0040..33373e0 100644
          let h = self.handle(site, src, false, load_props)?;
          let fu = self.s.m.undef(self.s.t.f32);
          let iu = self.s.m.undef(self.s.t.i32);
-@@ -17063,6 +17100,36 @@ impl<'a> Lower<'a> {
+@@ -17172,6 +17207,36 @@
              .copied()
              .ok_or("an untracked buffer")?;
          let used = self.used_kind(src);
