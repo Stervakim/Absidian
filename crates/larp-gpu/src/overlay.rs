@@ -265,9 +265,8 @@ impl Look {
 }
 
 /// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the VODKA launcher's CSS
-/// design tokens (`launcher/src/theme.css`), defaulting to **Ember** (dark
-/// volcanic charcoal & orange) and overridable via `LARP_OVERLAY_THEME`.
+/// menu, pipeline compilation banner and texture collection). Defaults to
+/// the Absidian launcher palette and accepts overrides via `LARP_OVERLAY_THEME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OverlayPalette {
     bg: [u8; 3],
@@ -301,20 +300,20 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
-    const EMBER: Self = Self {
-        bg: [0x0c, 0x0b, 0x0a],
-        bg_elevated: [0x14, 0x12, 0x10],
-        surface: [0x1c, 0x19, 0x17],
-        surface_hover: [0x26, 0x22, 0x1f],
-        border: [0x2a, 0x25, 0x22],
-        border_strong: [0x43, 0x3b, 0x35],
-        fg: [0xf5, 0xf2, 0xee],
-        fg_muted: [0xa8, 0x9f, 0x96],
-        fg_subtle: [0x73, 0x6a, 0x62],
-        accent: [0xf9, 0x73, 0x16],
-        ok: [0x4a, 0xde, 0x80],
-        warn: [0xfb, 0xbf, 0x24],
-        danger: [0xf8, 0x71, 0x71],
+    const ABSIDIAN: Self = Self {
+        bg: [0x10, 0x0e, 0x15],
+        bg_elevated: [0x17, 0x14, 0x1f],
+        surface: [0x20, 0x1d, 0x2a],
+        surface_hover: [0x30, 0x28, 0x3e],
+        border: [0x93, 0x84, 0xa4],
+        border_strong: [0xd4, 0xb8, 0xff],
+        fg: [0xf2, 0xef, 0xf8],
+        fg_muted: [0xd6, 0xcb, 0xe3],
+        fg_subtle: [0xbd, 0xb6, 0xca],
+        accent: [0xbe, 0xa7, 0xf2],
+        ok: [0x8f, 0xe1, 0xb5],
+        warn: [0xff, 0xd2, 0x89],
+        danger: [0xff, 0xaa, 0xa9],
     };
 
     const OBSIDIAN: Self = Self {
@@ -399,7 +398,8 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "ember" => Some(Self::EMBER),
+            // Keep the persisted preset ID and launcher handoff backwards-compatible.
+            "ember" | "absidian" => Some(Self::ABSIDIAN),
             "obsidian" => Some(Self::OBSIDIAN),
             "paper" => Some(Self::PAPER),
             "zinc" => Some(Self::ZINC),
@@ -410,7 +410,7 @@ impl OverlayPalette {
     }
 
     fn parse(spec: &str) -> Self {
-        let mut p = Self::EMBER;
+        let mut p = Self::ABSIDIAN;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("preset") {
@@ -459,7 +459,7 @@ fn palette() -> &'static OverlayPalette {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::EMBER)
+            .unwrap_or(OverlayPalette::ABSIDIAN)
     })
 }
 
@@ -1604,10 +1604,17 @@ mod theme_tests {
 
     #[test]
     fn overlay_palette_parses_presets_and_token_overrides() {
-        assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::ABSIDIAN);
+        assert_eq!(OverlayPalette::parse("absidian"), OverlayPalette::ABSIDIAN);
+        assert_eq!(OverlayPalette::parse(""), OverlayPalette::ABSIDIAN);
+        let legacy = OverlayPalette::parse("ember;fg=#f0f0f0");
+        assert_eq!(legacy.accent, [0xbe, 0xa7, 0xf2]);
+        assert_eq!(legacy.fg, [0xf0, 0xf0, 0xf0]);
+        assert_ne!(legacy.accent, legacy.warn);
+        assert_ne!(legacy.accent, legacy.danger);
         assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
         assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);
-        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::ABSIDIAN);
 
         let custom = OverlayPalette::parse("obsidian;accent=#ff5500;bg=#101010;ok=#00ff88");
         assert_eq!(custom.bg, [0x10, 0x10, 0x10]);

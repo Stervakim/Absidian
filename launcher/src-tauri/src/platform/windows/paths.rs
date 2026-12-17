@@ -1,4 +1,4 @@
-use crate::config::{Config, GAME_EXE, Paths};
+use crate::config::{BRANDED_CORE_EXE, Config, GAME_EXE, Paths};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -43,6 +43,8 @@ pub fn initial(base: &Path) -> Config {
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| {
             [
+                dir.join(BRANDED_CORE_EXE),
+                dir.join("bin").join(BRANDED_CORE_EXE),
                 dir.join("vodka.exe"),
                 dir.join("bin").join("vodka.exe"),
                 dir.join("larp.exe"),

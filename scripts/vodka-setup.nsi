@@ -3,7 +3,7 @@
 ;   /DVERSION=x.y.z /DPAYLOAD=<staged-vodka-win64-dir> /DICON=<icon.ico> /DOUTFILE=<Absidian-Setup.exe>
 ;
 ; Installs into %LOCALAPPDATA%\Absidian (no admin / UAC required) so Absidian's
-; built-in self-updater can update AbsidianLauncher.exe and vodka.exe in place.
+; built-in self-updater can update AbsidianLauncher.exe and Absidian.exe in place.
 
 Unicode True
 

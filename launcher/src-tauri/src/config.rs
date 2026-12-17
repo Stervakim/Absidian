@@ -456,7 +456,8 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
                 "Check the VODKA core in Settings → Folders."
             );
             ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                !name.eq_ignore_ascii_case("AbsidianLauncher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -522,8 +523,57 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const BRANDED_CORE_EXE: &str = "Absidian.exe";
+pub(crate) const LEGACY_CORE_EXE: &str = "vodka.exe";
+pub(crate) const OLDEST_CORE_EXE: &str = "larp.exe";
+
+pub(crate) fn release_core_name(name: &std::ffi::OsStr) -> Option<&'static str> {
+    [BRANDED_CORE_EXE, LEGACY_CORE_EXE, OLDEST_CORE_EXE]
+        .into_iter()
+        .find(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+#[cfg(any(windows, test))]
+fn identical_core(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let compare = || -> std::io::Result<bool> {
+        let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+        let mut remaining = a.metadata()?.len();
+        if remaining == 0 || remaining != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut left, mut right) = ([0; 16384], [0; 16384]);
+        while remaining != 0 {
+            let count = remaining.min(left.len() as u64) as usize;
+            a.read_exact(&mut left[..count])?;
+            b.read_exact(&mut right[..count])?;
+            if left[..count] != right[..count] {
+                return Ok(false);
+            }
+            remaining -= count as u64;
+        }
+        Ok(a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0)
+    };
+    compare().unwrap_or(false)
+}
+
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
+    let selected = &paths.larp_exe;
+    if selected.is_absolute()
+        && matches!(selected.file_name().and_then(release_core_name), Some(LEGACY_CORE_EXE | OLDEST_CORE_EXE))
+        && let Some(parent) = selected.parent()
+    {
+        let branded = parent.join(BRANDED_CORE_EXE);
+        // Prefer only the migration copy of a still-existing configured runner.
+        if branded.is_file()
+            && validate_path("larpExe", &branded).is_ok()
+            && (!selected.exists() || identical_core(selected, &branded))
+        {
+            paths.larp_exe = branded;
+            return true;
+        }
+    }
     let is_legacy_name = paths
         .larp_exe
         .file_name()
@@ -541,9 +591,10 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
+        if let Some(core) = [BRANDED_CORE_EXE, LEGACY_CORE_EXE]
+            .into_iter().map(|name| dir.join(name)).find(|path| path.is_file() && validate_path("larpExe", path).is_ok())
+        {
+            paths.larp_exe = core;
             return true;
         }
     }

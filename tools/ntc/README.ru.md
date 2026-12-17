@@ -11,7 +11,7 @@
 Движок проверяет таблицу образцов при запуске, затем раз в две секунды читает новые записи индекса DirectStorage в фоновом потоке. Лаунчер показывает последний сохранённый результат из ntc/coverage-v1.json. Для разовой проверки без запуска игры используйте команду из каталога сборки, указав свои пути.
 
 ```powershell
-.\vodka.exe ntc-coverage --game 'D:\Game' --dstorage 'D:\Absidian\cache\dstorage'
+.\Absidian.exe ntc-coverage --game 'D:\Game' --dstorage 'D:\Absidian\cache\dstorage'
 ```
 
 ## Первый запуск с NTC
@@ -76,7 +76,7 @@ $paths = Get-ChildItem -LiteralPath "$game\data","$game\pack" -Filter *.ttpf -Fi
 
 ## Как повторить сборку
 
-Для игры используй cargo build --release --frozen -p larp --target x86_64-pc-windows-msvc --features ntc-onload. Подготовь из официального RTXNTC 0.10.1-beta файлы ntc-cli.exe, libntc.dll, dstorage.dll и dstoragecore.dll в ntc/sdk рядом со сборкой. Отдельно установи requirements.txt в venv и скопируй pack.py и prepare.py в ntc. Команда python -B ntc/prepare.py выполняет упаковку. Диагностику запускай в каталоге с отдельной копией движка и SDK, чтобы не смешать тестовый образец с игровыми. Последовательно выполни vodka.exe ntc-check --collect, упаковку и vodka.exe ntc-check.
+Для игры используй cargo build --release --frozen -p larp --target x86_64-pc-windows-msvc --features ntc-onload. Подготовь из официального RTXNTC 0.10.1-beta файлы ntc-cli.exe, libntc.dll, dstorage.dll и dstoragecore.dll в ntc/sdk рядом со сборкой. Отдельно установи requirements.txt в venv и скопируй pack.py и prepare.py в ntc. Команда python -B ntc/prepare.py выполняет упаковку. Диагностику запускай в каталоге с отдельной копией движка и SDK, чтобы не смешать тестовый образец с игровыми. Последовательно выполни Absidian.exe ntc-check --collect, упаковку и Absidian.exe ntc-check.
 
 Для сборки с автоматической подготовкой также собери launcher и пример ntc_archive. Скопируй ntc_archive.exe рядом с движком, а preplay.py, ntc_repair.py, pack.py и bulk.py в ntc. Из venv Windows Python 3.12 с установленными requirements.txt выполни python -B tools/ntc/bundle_runtime.py ПУТЬ_К_СБОРКЕ/ntc/runtime для создания автономной среды. Путь назначения должен быть новым. Все исполняемые компоненты должны поступать из доверенной сборки.
 

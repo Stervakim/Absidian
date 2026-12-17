@@ -464,6 +464,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
     if second.is_none() {
+        if let Some(name) = crate::config::release_core_name(std::ffi::OsStr::new(first)) {
+            return Some(PathBuf::from(name));
+        }
         for name in [install::LEGACY_LAUNCHER, install::BRANDED_LAUNCHER] {
             if first.eq_ignore_ascii_case(name) {
                 return Some(PathBuf::from(name));
@@ -472,7 +475,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     }
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "LICENSE" | "README.md"
+            "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -678,7 +681,7 @@ impl UpdateTarget<'_> {
                     self.selected.file_name().is_some_and(|name| {
                         name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
                     }),
-                    "Select the VODKA executable (vodka.exe)"
+                    "Select the Absidian core executable (Absidian.exe, vodka.exe, or larp.exe)"
                 );
                 crate::config::validate_path("larpExe", self.selected)?;
                 self.selected
@@ -706,7 +709,8 @@ impl UpdateTarget<'_> {
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
         let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
-        install::apply(package, original_root, Some(self.current), |_| {
+        let active = self.selected.file_name().and_then(crate::config::release_core_name);
+        install::apply_for_active_core(package, original_root, Some(self.current), active, |_| {
             // The journal replaces this exact executable too. Relaunch it so
             // portable paths and renamed launchers retain their .old cleanup.
             // Only its bootstrap may migrate legacy settings.
