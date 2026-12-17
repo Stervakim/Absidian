@@ -4,6 +4,7 @@ import { icons, segmentedTitleControls } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
 import { graphicsPresets, matchesPreset, presetOverrides } from '../graphics-presets'
 import { getLanguage, t } from '../i18n'
+import { compressTexturesButton, compressTexturesNotice } from '../ntc-compression'
 import {
   compactGpuName,
   displayChoice,
@@ -266,6 +267,8 @@ interface NtcCoverage {
   total: number
   complete: number
   archives: number
+  uncompressed_captures?: number
+  packed_captures?: number
 }
 
 function renderNtcCoverage(data: NtcCoverage | null): string {
@@ -280,6 +283,12 @@ function renderNtcCoverage(data: NtcCoverage | null): string {
   const fmt = new Intl.NumberFormat(language)
   const pct = Math.floor(10000 * covered / total) / 100
   const share = pct.toLocaleString(language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const { uncompressed_captures: uncompressed, packed_captures: packed } = data
+  const packStats = uncompressed == null || packed == null ? '' : `
+    <div class="ntc-summary">
+      <span>${ru ? 'Образцы без NTC' : 'Uncompressed captures'} <strong>${fmt.format(uncompressed)}</strong></span>
+      <span>${ru ? 'Готовые NTC-блоки' : 'Packed NTC blocks'} <strong>${fmt.format(packed)}</strong></span>
+    </div>`
   const note = ru
     ? 'Учитывается хотя бы один блок текстуры. Сжатие в NTC считается отдельно.'
     : 'A texture counts once at least one block is collected. Compression is tracked separately.'
@@ -292,10 +301,10 @@ function renderNtcCoverage(data: NtcCoverage | null): string {
       <div style="width:${pct}%"></div>
     </div>
     <div class="ntc-summary">
-      <span>${ru ? 'Осталось' : 'Remaining'} <strong>${fmt.format(total - covered)}</strong></span>
-      <span>${ru ? 'Собраны все блоки' : 'All blocks collected'} <strong>${fmt.format(complete)}</strong></span>
+      <span>${ru ? 'Ещё не встречались' : 'Textures not yet seen'} <strong>${fmt.format(total - covered)}</strong></span>
+      <span>${ru ? 'Текстуры со всеми блоками' : 'Textures with all blocks collected'} <strong>${fmt.format(complete)}</strong></span>
     </div>
-    <span class="ntc-note">${note}</span>`
+    ${packStats}<span class="ntc-note">${note}</span>`
 }
 
 async function refreshNtcCoverage(): Promise<void> {
@@ -306,7 +315,7 @@ async function refreshNtcCoverage(): Promise<void> {
   try {
     const data = await invoke<NtcCoverage | null>('ntc_coverage', { larpExe }).catch(() => null)
     if (card !== el('ntc-coverage') || larpExe !== state.config.paths.larpExe) return
-    const id = [getLanguage(), data?.covered, data?.total, data?.complete].join('/')
+    const id = [getLanguage(), data?.covered, data?.total, data?.complete, data?.uncompressed_captures, data?.packed_captures].join('/')
     if (id !== card.dataset.snapshot) {
       card.innerHTML = renderNtcCoverage(data)
       card.dataset.snapshot = id
@@ -347,10 +356,14 @@ function renderPlay(): string {
 
       ${coverage ? `<section class="ntc-coverage">
         <div id="ntc-coverage">${renderNtcCoverage(null)}</div>
-        <button type="button" class="ntc-reference" data-action="reveal-ntc-reference">
-          ${icons.folder}${getLanguage() === 'ru' ? 'Показать' : 'Show'} reference-v1.ntci
-        </button>
+        <div class="ntc-actions">
+          <button type="button" class="ntc-reference" data-action="reveal-ntc-reference">
+            ${icons.folder}${getLanguage() === 'ru' ? 'Показать' : 'Show'} reference-v1.ntci
+          </button>
+          ${compressTexturesButton()}
+        </div>
         <span class="ntc-note" id="ntc-reference-status" role="status"></span>
+        ${compressTexturesNotice()}
       </section>` : ''}
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">

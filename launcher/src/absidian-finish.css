@@ -309,16 +309,16 @@
 /* The reference action stays mounted while live coverage numbers refresh. */
 .ntc-coverage { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 #ntc-coverage { display: contents; }
-#ntc-coverage > :not(:first-child), #ntc-reference-status { grid-column: 1 / -1; }
-#ntc-reference-status:empty { display: none; }
+#ntc-coverage > :not(:first-child), #ntc-reference-status, #ntc-compress-status { grid-column: 1 / -1; }
+#ntc-reference-status:empty, #ntc-compress-status:empty { display: none; }
+.ntc-actions { grid-area: 1 / 2; display: flex; flex-wrap: wrap; gap: 7px; justify-content: flex-end; }
 .ntc-reference {
-  grid-area: 1 / 2;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
   margin-block: -3px;
-  margin-inline-start: 10px;
+  margin-inline-start: 0;
   padding: 5px 8px;
   color: var(--accent);
   background: transparent;
@@ -330,5 +330,5 @@
 .ntc-reference svg { width: 15px; height: 15px; }
 .ntc-reference:hover:enabled { background: var(--raise-hi); border-color: var(--accent); }
 @media (max-width: 780px) {
-  .ntc-reference { grid-area: auto / 1 / auto / -1; margin: 0; justify-self: start; }
+  .ntc-actions { grid-area: auto / 1 / auto / -1; justify-self: start; }
 }

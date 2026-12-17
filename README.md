@@ -23,10 +23,11 @@ Click **Updates** at the bottom left to check [Stervakim/Absidian](https://githu
 Varied routes, interiors and times of day help us find textures that other sessions may have missed.
 
 1. Open **Settings → Advanced → Neural texture compression (NTC, experimental)** and choose **Collect textures**.
-2. Play with your own copy of the game. **Play** tracks textures with at least one collected block and reports fully collected textures separately. Compression is a separate step.
-3. If you operate a reference PC, validate the samples and [export the index](tools/ntc/README.ru.md). Click **Show reference-v1.ntci** in the collection panel to select the file in Explorer.
+2. Play with your own copy of the game. The **Play** panel reports textures seen, textures with all blocks collected, uncompressed samples, and completed NTC packs separately.
+3. Click **Compress textures** beside the index button. If prompted, select `ntc-cli.exe` from [NVIDIA RTX NTC SDK 0.10.1 Beta](https://github.com/NVIDIA-RTX/RTXNTC/releases/tag/v0.10.1-beta). This first click only selects the SDK; click again to start compression.
+4. Once the launcher exports the validated index, click **Show reference-v1.ntci** to reveal it in Explorer.
 
-**Share only `ntc/reference-v1.ntci` with the team.** It contains hashes and processing parameters. Collection alone does not generate this file. Export runs on a reference PC. Keep the samples, compressed textures, coverage report, local configuration and saves on your machine. The launcher does not upload the index.
+**Share only `ntc/reference-v1.ntci` with the team.** It contains hashes and processing parameters. Collection alone does not generate it. Keep raw samples, compressed textures, configuration and saves on your PC. The launcher does not upload the index.
 
 Collection works without the SDK. **NTC → On** requires a compatible NVIDIA RTX GPU, a matching index and [RTXNTC 0.10.1-beta](https://github.com/NVIDIA-RTX/RTXNTC/releases/tag/v0.10.1-beta). Place the official `ntc-cli.exe`, `libntc.dll`, `dstorage.dll` and `dstoragecore.dll` in `ntc/sdk`. The engine uses the original BCn texture if a prepared texture is unavailable.
 

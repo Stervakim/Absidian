@@ -104,8 +104,12 @@ def read_limited(path: Path, limit: int) -> bytes:
 
 
 def verify_sdk(root: Path) -> None:
+    verify_sdk_dir(root / "sdk")
+
+
+def verify_sdk_dir(sdk: Path) -> None:
     for name, digest in SDK.items():
-        data = read_limited(root / "sdk" / name, 16 << 20)
+        data = read_limited(sdk / name, 16 << 20)
         if blake3(data).hexdigest() != digest:
             raise ValueError(f"unexpected NVIDIA RTXNTC binary {name}")
 
@@ -184,7 +188,7 @@ def pack_one(path: Path, args: argparse.Namespace) -> dict:
 
 
 def _train(key: str, shape: Surface, bc: bytes, args: argparse.Namespace) -> dict:
-    cli = getattr(args, "sdk_root", args.root) / "sdk" / "ntc-cli.exe"
+    cli = getattr(args, "sdk_dir", getattr(args, "sdk_root", args.root) / "sdk") / "ntc-cli.exe"
     pack = args.root / "pack"
     control = {"check": args.check} if hasattr(args, "check") else {}
     with tempfile.TemporaryDirectory(dir=pack, prefix=".train-") as tmp:
@@ -261,7 +265,8 @@ def batch(args: argparse.Namespace):
             log.write((json.dumps(item) + "\n").encode())
             log.flush()
 
-        for path in sorted(incoming.glob("*.bc")):
+        paths = args.paths if hasattr(args, "paths") else sorted(incoming.glob("*.bc"))
+        for path in paths:
             key = path.stem
             meta, ntc = pack / f"{key}.meta", pack / f"{key}.ntc"
             if not args.replace and meta.is_file() and ntc.is_file():
@@ -283,6 +288,8 @@ def batch(args: argparse.Namespace):
             # The key includes format, geometry, layout and original tiled bytes.
             # Also fingerprint the local export to notice a corrected .bc file.
             source = blake3(bc).hexdigest()
+            if hasattr(args, "expected_sources") and args.expected_sources.get(key) != (shape, source):
+                continue
             if key in rejected and rejected[key] in (None, source):
                 counts["previous"] += 1
                 continue

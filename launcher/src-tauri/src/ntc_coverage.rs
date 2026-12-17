@@ -1,5 +1,7 @@
 //! The engine atomically publishes a tiny summary next to the selected core.
 //! Never traverse the archive tree or the cache from the launcher's UI.
+#[path = "ntc_pack_counts.rs"]
+mod pack_counts;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,10 @@ pub(crate) struct Coverage {
     covered: u32,
     complete: u32,
     archives: u32,
+    #[serde(default, skip_deserializing)]
+    uncompressed_captures: Option<usize>,
+    #[serde(default, skip_deserializing)]
+    packed_captures: Option<usize>,
 }
 
 fn regular(path: &Path, directory: bool) -> bool {
@@ -59,7 +65,27 @@ fn read_snapshot(larp_exe: &Path) -> Option<Coverage> {
 
 #[tauri::command]
 pub(crate) async fn ntc_coverage(larp_exe: PathBuf) -> Option<Coverage> {
-    tauri::async_runtime::spawn_blocking(move || read_snapshot(&larp_exe))
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type LastScan = (PathBuf, Instant, Option<pack_counts::Counts>);
+    static LAST_SCAN: Mutex<Option<LastScan>> = Mutex::new(None);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut data = read_snapshot(&larp_exe)?;
+        let dir = larp_exe.parent()?.join("ntc");
+        if let Ok(mut last) = LAST_SCAN.lock() {
+            if !last.as_ref().is_some_and(|(path, at, _)| {
+                path == &dir && at.elapsed() < Duration::from_secs(12)
+            }) {
+                let counts = pack_counts::scan(&dir);
+                *last = Some((dir, Instant::now(), counts));
+            }
+            if let Some((_, _, Some(counts))) = *last {
+                data.uncompressed_captures = Some(counts.uncompressed);
+                data.packed_captures = Some(counts.packed);
+            }
+        }
+        Some(data)
+    })
         .await
         .ok()
         .flatten()

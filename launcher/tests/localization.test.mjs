@@ -312,6 +312,8 @@ test('the Play page keeps preparation results and cancellation available while t
     tx: esc, getLanguage, icons: { folder: '' }, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     config: { launch: { ntcMode: 'off' } }, boot: { defaultLaunch: { ntcHud: true } },
     renderNtcCoverage: () => 'COVERAGE',
+    compressTexturesButton: () => 'compress-ntc-textures',
+    compressTexturesNotice: () => '',
     showFirstRun: () => !state.ready || state.firstRunPending,
     renderQuickGraphicsInner: () => 'QUICK',
   }
@@ -331,6 +333,7 @@ test('the Play page keeps preparation results and cancellation available while t
       state.config.launch.ntcMode = mode
       assert.equal(state.renderPlay().includes('COVERAGE'), state.ready)
       assert.equal(state.renderPlay().includes('reveal-ntc-reference'), state.ready)
+      assert.equal(state.renderPlay().includes('compress-ntc-textures'), state.ready)
       assert.equal(state.renderPlay().includes('reference-v1.ntci'), state.ready)
     }
     state.config.launch.ntcMode = 'off'
@@ -445,13 +448,20 @@ test('NTC coverage polls one card, distinguishes partial data and ignores stale 
   assert.equal(calls, 2)
   assert.match(card.innerHTML, /28 \/ 70/)
   assert.match(card.innerHTML, /40,00%/)
-  assert.match(card.innerHTML, /Осталось <strong>42/)
-  assert.match(card.innerHTML, /Собраны все блоки <strong>3/)
+  assert.match(card.innerHTML, /Ещё не встречались <strong>42/)
+  assert.match(card.innerHTML, /Текстуры со всеми блоками <strong>3/)
   await setLanguage('en', null)
   snapshot.covered = 70
+  snapshot.uncompressed_captures = 19
+  snapshot.packed_captures = 3
   await s.refreshNtcCoverage()
   assert.match(card.innerHTML, /100\.00%/)
-  assert.match(card.innerHTML, /Remaining <strong>0/)
+  assert.match(card.innerHTML, /Textures not yet seen <strong>0/)
+  assert.match(card.innerHTML, /Uncompressed captures <strong>19/)
+  assert.match(card.innerHTML, /Packed NTC blocks <strong>3/)
+  snapshot.packed_captures = 4
+  await s.refreshNtcCoverage()
+  assert.match(card.innerHTML, /Packed NTC blocks <strong>4/)
   const late = s.refreshNtcCoverage()
   card = { dataset: {} }
   await late

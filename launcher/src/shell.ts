@@ -7,11 +7,12 @@ import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPrevious
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { getLanguage, setLanguage, t } from './i18n'
+import { runNtcCompression } from './ntc-compression'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
-import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
+import { playHeading, playPage, refreshNtcCoverage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   applyBestPreset,
@@ -605,6 +606,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await invoke<void>('open_cache', { path: state.config.paths.cacheDir })
       break
     }
+    case 'compress-ntc-textures':
+      await runNtcCompression(() => { void refreshNtcCoverage() })
+      break
     case 'reveal-ntc-reference': {
       const status = el('ntc-reference-status')
       const larpExe = state.config.paths.larpExe

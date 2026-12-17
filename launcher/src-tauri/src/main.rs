@@ -10,6 +10,7 @@ mod hardware;
 mod instance;
 mod mods;
 mod ntc_coverage;
+mod ntc_compress;
 mod pcsetup;
 mod platform;
 mod process;
@@ -706,6 +707,9 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            ntc_compress::ntc_compress_status,
+            ntc_compress::ntc_choose_compressor,
+            ntc_compress::ntc_start_compression,
             ntc_coverage::ntc_coverage,
             ntc_coverage::reveal_ntc_reference,
             check_path,
