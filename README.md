@@ -6,7 +6,7 @@
 
 Absidian is an unofficial Windows launcher for a GTA VI compatibility project, based on [VODKA](https://github.com/skuza-oss/vodka). It is not a GTA VI release and is not affiliated with Rockstar Games.
 
-**0.0.8 Beta patch.** Run `AbsidianLauncher.exe` from the [refreshed Windows x64 ZIP](https://github.com/Stervakim/Absidian/releases/download/v0.0.8-beta/absidian-win64-branded.zip). English and Russian branding were updated, and the updater accepts both the new launcher filename and legacy packages. The version is unchanged; download this refresh manually.
+**0.0.8 Beta patch.** Run `AbsidianLauncher.exe` from the [refreshed Windows x64 ZIP](https://github.com/Stervakim/Absidian/releases/download/v0.0.8-beta/absidian-win64-hud.zip); the core is `Absidian.exe`. F9, F10, pipeline progress, and NTC coverage now use the graphite-and-violet palette. The version is unchanged; download this refresh manually.
 
 ## What you can download
 
