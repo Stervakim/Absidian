@@ -680,7 +680,8 @@ mod tests {
     fn verify_packaged_absidian_release() {
         let path = std::env::var_os("ABSIDIAN_TEST_RELEASE_ZIP").unwrap();
         let expected = std::env::var("ABSIDIAN_TEST_LAUNCHER").unwrap();
-        let package = unpack(File::open(path).unwrap(), Some("v0.0.8-beta")).unwrap();
+        let tag = format!("v{}", CURRENT_VERSION);
+        let package = unpack(File::open(path).unwrap(), Some(&tag)).unwrap();
         assert!(package.vodka);
         assert_eq!(package.launcher.unwrap().0, expected);
     }

@@ -1,10 +1,10 @@
 ![Absidian · Windows x64](.github/assets/absidian.webp)
 
 <p align="center">
-  <a href="README.md">English</a>　·　<strong>Русский</strong>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta">Скачать 0.0.8 Beta</a>　·　<a href="tools/ntc/README.ru.md">NTC</a>　·　<a href="LICENSE">GPL-3.0</a>
+  <a href="README.md">English</a>　·　<strong>Русский</strong>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta">Скачать 0.0.9 Beta</a>　·　<a href="tools/ntc/README.ru.md">NTC</a>　·　<a href="LICENSE">GPL-3.0</a>
 </p>
 
-**Absidian 0.0.8 Beta** — лаунчер для Windows x64 и проект совместимости с GTA VI на базе ядра 0.7.6 NTC. В этой версии мы объединили сбор текстур, счётчик охвата и новый **Texture Cache v2** с полным набором инструментов лаунчера.
+**Absidian 0.0.9 Beta** — лаунчер для Windows x64 и проект совместимости с GTA VI на базе ядра 0.7.6 NTC. В этой версии мы объединили сбор текстур, счётчик охвата и новый **Texture Cache v2** с полным набором инструментов лаунчера.
 
 ![Главная вкладка Absidian со счётчиком NTC и быстрыми настройками графики](.github/assets/launcher-ru.png)
 
@@ -12,7 +12,7 @@
 
 ## Первый запуск
 
-1. Скачайте **absidian-win64.zip** из [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta). Распакуйте архив целиком в новую папку с правом записи. Сохраните прежнюю установку, если в ней есть настройки или прогресс.
+1. Скачайте **absidian-win64.zip** из [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta). Распакуйте архив целиком в новую папку с правом записи. Сохраните прежнюю установку, если в ней есть настройки или прогресс.
 2. Запустите **AbsidianLauncher.exe** из нового архива. Ядро игры называется **Absidian.exe**. В ранее скачанной 0.0.8 Beta имя лаунчера может быть старым. Выберите папку своей копии игры, проверьте компоненты в разделе **Система** и выполните подготовку шейдеров.
 3. Для переноса прогресса откройте **Сохранения** и импортируйте нужные слоты. Перед переносом сделайте копию папки данных. Если копируете конфигурацию, проверьте пути в **Настройки → Папки**.
 

@@ -775,6 +775,36 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
     }
 }
 
+// Adapted via vodka-rdna from VIctory Bogdy V2.4 (ByBogdy/victory-bogdy
+// engine/v1 d38b4ba2, crates/bogdy-hle/src/modules/dstorage.rs, GPL-3.0).
+// The original scheduling code credits the recompdev fork.
+fn yield_ms_for(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).min(20)
+}
+
+fn translator_yield_cap() -> Duration {
+    static CAP: OnceLock<Duration> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ms = yield_ms_for(std::env::var("LARP_DSTORAGE_YIELD_MS").ok().as_deref());
+        tracing::info!(ms, "dstorage: translator yield cap per read (LARP_DSTORAGE_YIELD_MS)");
+        Duration::from_millis(ms)
+    })
+}
+
+fn yield_slice(cap: Duration, elapsed: Duration, awaited: bool) -> Option<Duration> {
+    if !awaited || elapsed >= cap {
+        return None;
+    }
+    Some((cap - elapsed).min(Duration::from_micros(250)))
+}
+
+fn yield_to_translators(cap: Duration) {
+    let start = Instant::now();
+    while let Some(slice) = yield_slice(cap, start.elapsed(), larp_gpu::list::translators_awaited()) {
+        std::thread::sleep(slice);
+    }
+}
+
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
@@ -791,6 +821,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     } else {
         primary
     };
+    let yield_cap = translator_yield_cap();
     let adaptive = auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let mut current = base;
@@ -864,10 +895,37 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         if lanes.finished_waiters > 0 {
             scheduler.finished.notify_all();
         }
+        // Publish completion and release staging before yielding. Never put
+        // a worker to sleep with the scheduler locked or a read claimed.
+        if !yield_cap.is_zero() && larp_gpu::list::translators_awaited()
+            && lanes.can_yield_to_translators(burst, reader)
+        {
+            drop(lanes);
+            yield_to_translators(yield_cap);
+            lanes = scheduler.lock();
+        }
     }
 }
 
 impl Lanes {
+    fn can_yield_to_translators(&self, burst: bool, reader: usize) -> bool {
+        if self.finished_waiters != 0 {
+            return false;
+        }
+        // Preserve the leading primary's starvation escape for urgent or
+        // aged reads. Idle workers must instead be available on next submit.
+        let mut queued = false;
+        for lane in self.lanes.values() {
+            if let Some((_, _, submitted, _)) = lane.reads.front() {
+                if !burst && reader == 0 && (lane.class >= 2 || submitted.at.elapsed() >= Duration::from_millis(30)) {
+                    return false;
+                }
+                queued = true;
+            }
+        }
+        queued
+    }
+
     /// Burst workers only admit work when queued reads build up past the burst
     /// threshold or a High/Realtime lane (`class >= 2`) is waiting while the
     /// primary workers are occupied. Declining due to low load must not mark
@@ -2017,6 +2075,39 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn translator_yield_is_bounded_and_can_be_disabled() {
+        assert_eq!(yield_ms_for(None), 1);
+        assert_eq!(yield_ms_for(Some("bad")), 1);
+        assert_eq!(yield_ms_for(Some(" 0 ")), 0);
+        assert_eq!(yield_ms_for(Some("2")), 2);
+        assert_eq!(yield_ms_for(Some("123")), 20);
+
+        let cap = Duration::from_millis(1);
+        assert_eq!(yield_slice(Duration::ZERO, Duration::ZERO, true), None);
+        assert_eq!(yield_slice(cap, Duration::ZERO, true), Some(Duration::from_micros(250)));
+        assert_eq!(yield_slice(cap, Duration::from_micros(250), false), None);
+        assert_eq!(yield_slice(cap, Duration::from_micros(980), true), Some(Duration::from_micros(20)));
+        assert_eq!(yield_slice(cap, cap, true), None);
+        assert_eq!(yield_slice(cap, cap * 2, true), None);
+    }
+
+    #[test]
+    fn translator_yield_preserves_urgent_reads_and_queue_waiters() {
+        let mut lanes = test_lanes(STAGING);
+        assert!(!lanes.can_yield_to_translators(false, 1));
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        lanes.lanes.insert(2, Lane::new(1, 16));
+        push_read(&mut lanes, 1, 1024);
+        assert!(lanes.can_yield_to_translators(false, 1));
+        push_read(&mut lanes, 2, 1024);
+        assert!(!lanes.can_yield_to_translators(false, 0));
+        assert!(lanes.can_yield_to_translators(true, 0));
+        lanes.finished_waiters = 1;
+        assert!(!lanes.can_yield_to_translators(true, 0));
+        assert!(!lanes.can_yield_to_translators(false, 1));
+    }
 
     #[test]
     fn worker_priority_defaults_to_normal() {

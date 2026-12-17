@@ -1,5 +1,7 @@
 //! CPU-owned originals only. Existing renderer keeps the upload/fence lifetime.
-use super::{Stop, Store, Used, Writer, qualify, render_with, spawn_writer};
+#[cfg(test)]
+use super::qualify;
+use super::{Stop, Store, Used, Writer, prepare_rows, render_with, spawn_writer};
 use crate::texture::Part;
 use larp_formats::texture::Layout;
 use std::sync::{
@@ -25,7 +27,10 @@ static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
-static HIT_US: AtomicU64 = AtomicU64::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+static WARMING: AtomicU64 = AtomicU64::new(0);
+static HIT_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn enabled() -> bool {
     matches!(LIVE.get(), Some(Ok(_)))
@@ -46,7 +51,7 @@ pub(crate) fn report() {
         queued = QUEUED.load(Relaxed), writes, write_failures = failed,
         bypassed = BYPASSED.load(Relaxed), hit_bytes = HIT_BYTES.load(Relaxed),
         occupied = COLLISIONS.load(Relaxed), corrupt = CORRUPT.load(Relaxed),
-        hit_us = HIT_US.load(Relaxed), "Texture cache v2: cumulative CPU detile statistics");
+        direct = DIRECT.load(Relaxed), warming = WARMING.load(Relaxed), hit_us = HIT_NS.load(Relaxed)/1000, busy=BUSY.load(Relaxed), "Texture cache v2: cumulative CPU detile statistics");
 }
 
 fn report_first(counter: &AtomicU64, event: &'static str) {
@@ -61,6 +66,9 @@ fn refuse(publisher: bool, why: Stop) {
         &BYPASSED
     })
     .fetch_add(1, Relaxed);
+    if why == Stop::Busy {
+        BUSY.fetch_add(1, Relaxed);
+    }
     if why == Stop::Occupied {
         COLLISIONS.fetch_add(1, Relaxed);
     }
@@ -195,70 +203,83 @@ unsafe fn fill_with(
     if data.is_null() {
         return original();
     }
-    let start = std::time::Instant::now();
-    let Some(plan) = qualify(layout, input, format, live.recipe) else {
+    if !live
+        .store
+        .ram
+        .ready
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        WARMING.fetch_add(1, Relaxed);
         return original();
-    };
+    }
+    let start = std::time::Instant::now();
     let Some(rows) = layout_rows(layout, format, parts, extent) else {
         return original();
     };
-    let len = plan.len;
-    if rows.iter().try_fold(0usize, |sum, r| {
+    let Some(len) = rows.iter().try_fold(0usize, |sum, r| {
         sum.checked_add(r.active.checked_mul(r.count)?)
-    }) != Some(len)
+    }) else {
+        return original();
+    };
+    let scatter = |bytes: &[u8]| {
+        if bytes.len() != len {
+            return false;
+        }
+        let mut src = 0;
+        for r in &rows {
+            let (count, active) = if r.pitch == r.active {
+                (1, r.active * r.count)
+            } else {
+                (r.count, r.active)
+            };
+            for y in 0..count {
+                // SAFETY: layout_rows checked every disjoint upload extent,
+                // the source is independent, and len is the checked sum.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(src),
+                        data.add(r.start + y * r.pitch),
+                        active,
+                    )
+                }
+                src += active;
+            }
+        }
+        true
+    };
+    if let Some(bytes) = live.store.ram.fast(layout, input, format)
+        && scatter(bytes)
     {
+        REQUESTS.fetch_add(1, Relaxed);
+        DIRECT.fetch_add(1, Relaxed);
+        HIT_BYTES.fetch_add(len as u64, Relaxed);
+        HIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        report_first(&HITS, "hit-used");
+        return true;
+    }
+    let Some((plan, packed)) = prepare_rows(layout, input, format, live.recipe) else {
+        return original();
+    };
+    if len != plan.len {
         return original();
     }
     REQUESTS.fetch_add(1, Relaxed);
     let (ok, use_) = render_with(
         Some(&live.store),
         || Some(plan),
-        |bytes| {
-            if bytes.len() != len {
-                return false;
-            }
-            let mut src = 0;
-            for r in &rows {
-                for y in 0..r.count {
-                    // SAFETY: bounded checked disjoint GPU upload ranges; borrowed
-                    // cache payload is ordinary separate owned heap memory.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr().add(src),
-                            data.add(r.start + y * r.pitch),
-                            r.active,
-                        )
-                    }
-                    src += r.active;
-                }
-            }
-            true
-        },
+        scatter,
         original,
-        || {
-            let mut out = Vec::new();
-            out.try_reserve_exact(len).ok()?;
-            for r in &rows {
-                for y in 0..r.count {
-                    // SAFETY: reached only after original initialized each
-                    // checked active row. Do not construct a slice over padding.
-                    unsafe {
-                        out.extend_from_slice(std::slice::from_raw_parts(
-                            data.add(r.start + y * r.pitch),
-                            r.active,
-                        ));
-                    }
-                }
-            }
-            Some(out)
-        },
-        |_, plan, out| live.writer.try_submit(plan, out),
+        // The key was built from the same tight detile as the original.
+        // Never read back write-combined upload memory to queue a disk write.
+        || Some(packed),
+        |store, plan, out| store.ram.submit(&live.writer, plan, out),
     );
     match use_ {
         Used::Original => {}
         Used::Hit => {
+            live.store.ram.remember(&plan, layout, input, format);
             HIT_BYTES.fetch_add(len as u64, Relaxed);
-            HIT_US.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+            HIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
             report_first(&HITS, "hit-used");
         }
         Used::Queued => report_first(&QUEUED, "write-queued"),

@@ -34,6 +34,7 @@ fn windows_storage_reopens_and_refuses_corruption() {
     let open = || Store {
         disk: os::scratch(&name).unwrap(),
         serial: Mutex::new(()),
+        ram: Default::default(),
     };
     let plan = TexturePlan {
         key: [0xab; 32],

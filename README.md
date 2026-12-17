@@ -1,10 +1,10 @@
 ![Absidian · Windows x64](.github/assets/absidian.webp)
 
 <p align="center">
-  <strong>English</strong>　·　<a href="README.ru.md">Русский</a>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta">Download 0.0.8 Beta</a>　·　<a href="tools/ntc/">NTC tools</a>　·　<a href="LICENSE">GPL-3.0</a>
+  <strong>English</strong>　·　<a href="README.ru.md">Русский</a>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta">Download 0.0.9 Beta</a>　·　<a href="tools/ntc/">NTC tools</a>　·　<a href="LICENSE">GPL-3.0</a>
 </p>
 
-**Absidian 0.0.8 Beta** pairs a Windows x64 launcher with our 0.7.6 NTC engine for GTA VI compatibility. Track texture coverage as you play, tune graphics against a VRAM estimate and manage saves, mods and diagnostics from one window.
+**Absidian 0.0.9 Beta** pairs a Windows x64 launcher with our 0.7.6 NTC engine for GTA VI compatibility. Track texture coverage as you play, tune graphics against a VRAM estimate and manage saves, mods and diagnostics from one window.
 
 ![Absidian Play screen with NTC coverage, graphics controls and the shortcut to the portable index](.github/assets/launcher-en.png)
 
@@ -12,7 +12,7 @@
 
 ## First launch
 
-1. Download **absidian-win64.zip** from [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta). Extract the entire archive into a new writable folder. Keep your previous installation until you have verified your saves.
+1. Download **absidian-win64.zip** from [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta). Extract the entire archive into a new writable folder. Keep your previous installation until you have verified your saves.
 2. Run **AbsidianLauncher.exe** from the new archive. The game core is **Absidian.exe**. Older 0.0.8 Beta downloads may still use the legacy launcher filename. Select your own game folder, check components under **System** and prepare shaders.
 3. Use **Saves** to import your progress. Back up your data before moving it. If you copy an existing configuration, check its paths in **Settings → Folders**.
 

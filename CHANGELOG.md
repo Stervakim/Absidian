@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.9-beta - Texture cache and GPU preparation
+
+- Keeps the Absidian names, launcher design, and graphite/violet game overlays from 0.0.8 Beta.
+- R9 adds bounded RAM reuse for validated BCn Texture Cache v2 entries. The feature remains opt-in.
+- R10 adds experimental scheduling, DirectStorage yielding, buffer view preparation helpers, and graphics submission coalescing. No FPS or memory gains are claimed without an in-game comparison.
+
 ## 0.0.8-beta - Absidian for Windows x64
 
 Absidian pairs the 0.7.6 NTC engine with the redesigned launcher. This beta includes texture collection and coverage, experimental Texture Cache v2, and user-initiated updates from Stervakim/Absidian. See [the guide](README.md) for testing and reporting.

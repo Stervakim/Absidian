@@ -273,7 +273,8 @@ mod tests {
         let selected = select(vec![fixture("v0.0.9-beta.2"), fixture("v0.0.9-beta.10")]).unwrap();
         assert_eq!(selected.latest_version, "0.0.9-beta.10");
         assert!(selected.update_available);
-        assert!(newer("v0.0.8").is_some());
+        assert!(newer("v0.0.8").is_none());
+        assert!(newer("v0.0.9").is_some());
     }
 
     #[test]
@@ -287,7 +288,7 @@ mod tests {
         let mut dup = fixture(tag);
         dup.assets.push(fixture(tag).assets.remove(0));
         assert!(info(dup, Some(tag)).is_err());
-        let mut incomplete = fixture(tag);
+        let mut incomplete = fixture("v0.0.9-beta.1");
         incomplete.assets.pop();
         assert!(select(vec![incomplete]).is_err());
     }
@@ -308,7 +309,7 @@ mod tests {
         assert!(!allowed_update_url(&url.replace(commit, "main")));
         assert!(repository_files(&format!("{pin}\n{pin}")).is_err());
         assert!(repository_files("<!-- absidian-package:main -->").is_err());
-        let mut incomplete = fixture("v0.0.9-beta");
+        let mut incomplete = fixture("v0.0.9-beta.1");
         incomplete.body = Some(pin);
         incomplete.assets.pop();
         assert!(info(incomplete, None).is_err());
