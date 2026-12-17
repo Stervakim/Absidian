@@ -63,7 +63,7 @@ test('Absidian substitutes the default palette only and keeps saved colors porta
   const upstream = getPreset('ember')
   const theme = buildThemeForPreset('ember')
   try {
-    selectAbsidianBrand('Absidian 0.1.0')
+    selectAbsidianBrand('Absidian 0.1.1')
     const violet = getPreset('ember')
     assert.equal(violet.name, 'Absidian')
     assert.deepEqual(buildThemeForPreset('ember'), theme)

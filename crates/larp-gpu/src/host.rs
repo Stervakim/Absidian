@@ -27,6 +27,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod hitch_detail;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -254,7 +255,7 @@ pub(crate) struct Host {
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
-    copy_waited: Mutex<[u64; 2]>,
+    copy_waited: [CopyOrder; 2],
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -356,6 +357,81 @@ fn keep_copy(number: u64, (lease, list): Small, zeros: Vec<(ID3D12Resource, u64)
     }
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+}
+
+/// A queue can skip a repeated wait only after the earlier caller has
+/// observed completion or successfully enqueued Wait. Never claim a value
+/// with fetch_max before submitting the wait.
+#[derive(Default)]
+struct CopyOrder {
+    published: std::sync::atomic::AtomicU64,
+    submitting: Mutex<()>,
+}
+
+impl CopyOrder {
+    fn ensure(&self, value: u64, enqueue: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if self.published.load(Ordering::Acquire) >= value {
+            return Ok(());
+        }
+        self.ensure_slow(value, enqueue)
+    }
+
+    fn ensure_slow(&self, value: u64, enqueue: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let _guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.published.load(Ordering::Relaxed) < value {
+            enqueue()?;
+            self.published.store(value, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn copy_order_failure_does_not_publish_or_block_retry() {
+    let order = CopyOrder::default();
+    assert!(order.ensure(4, || Err("device removed".into())).is_err());
+    assert_eq!(order.published.load(Ordering::Acquire), 0);
+    order.ensure(4, || Ok(())).unwrap();
+    assert_eq!(order.published.load(Ordering::Acquire), 4);
+}
+
+#[test]
+fn copy_order_rechecks_after_another_caller_publishes() {
+    let order = CopyOrder::default();
+    // Both callers missed the fast path before a third caller published 9.
+    // Resume directly at the lock, without depending on thread scheduling.
+    order.ensure(9, || Ok(())).unwrap();
+    order.ensure_slow(7, || panic!("older wait submitted after a newer one")).unwrap();
+    order.ensure_slow(9, || panic!("duplicate wait submitted")).unwrap();
+    assert_eq!(order.published.load(Ordering::Acquire), 9);
+}
+
+#[test]
+fn copy_order_only_publishes_finished_waits_per_queue() {
+    use std::sync::atomic::AtomicU64;
+    let graphics = CopyOrder::default();
+    let compute = CopyOrder::default();
+    let highest = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for value in [7, 1, 3, 5, 8, 8, 3, 9] {
+            let (order, seen) = (&graphics, &highest);
+            scope.spawn(move || {
+                order.ensure(value, || {
+                    assert!(order.published.load(Ordering::Acquire) < value);
+                    assert!(seen.swap(value, Ordering::Relaxed) < value);
+                    Ok(())
+                }).unwrap();
+                assert!(seen.load(Ordering::Relaxed) >= value);
+            });
+        }
+    });
+    assert_eq!(highest.load(Ordering::Acquire), 9);
+    graphics.ensure(9, || panic!("duplicate graphics wait")).unwrap();
+    compute.ensure(9, || {
+        assert_eq!(compute.published.load(Ordering::Acquire), 0);
+        Ok(())
+    }).unwrap();
+    assert_eq!(compute.published.load(Ordering::Acquire), 9);
 }
 
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
@@ -2924,7 +3000,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_waited: Mutex::new([0; 2]),
+            copy_waited: std::array::from_fn(|_| CopyOrder::default()),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -6892,6 +6968,21 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+/// The same owner and address for both indices, on submit and after landing.
+fn flight_writes<'a>(
+    back: &'a [Declared],
+    backs: &'a [(usize, usize)],
+    closed: &'a [Closed],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    back.iter()
+        .flat_map(|(shadow, ranges)| {
+            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+            ranges.iter().map(move |&(a, b)| (owner, a, b))
+        })
+        .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(closed_in_line(closed))
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -7455,6 +7546,7 @@ enum Late {
     Signal(crate::fence::FenceRef, u64),
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
@@ -7506,6 +7598,39 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Planning and dependency checks need an immutable view after releasing
+/// the line lock. Each call still copies the current ranges under that
+/// lock. Only the storage is reused, never a previous view of the line.
+struct WriteSnapshot {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+thread_local! {
+    static WRITE_SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl Drop for WriteSnapshot {
+    fn drop(&mut self) {
+        self.written.reuse();
+        self.by_copy.reuse();
+        let _ = WRITE_SCRATCH.try_with(|slot| {
+            slot.set((std::mem::take(&mut self.written), std::mem::take(&mut self.by_copy)));
+        });
+    }
+}
+
+impl Line {
+    fn snapshot(&self) -> WriteSnapshot {
+        // Taking the scratch leaves an empty pair for a nested query.
+        let (mut written, mut by_copy) = WRITE_SCRATCH.take();
+        written.extend_from_slice(&self.written);
+        by_copy.extend_from_slice(&self.by_copy);
+        WriteSnapshot { written, by_copy }
+    }
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -7592,19 +7717,16 @@ impl ReadSettle {
 
     fn begin(runs: &[&HostList]) -> Self {
         READ_SETTLES[1].fetch_add(Self::flying(), Ordering::Relaxed);
-        let (written, by_copy) = {
-            let line = line();
-            (line.written.clone(), line.by_copy.clone())
-        };
+        let snapshot = line().snapshot();
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
                 if before.is_none()
                     && let Some(item) = CardStep::of(0, 0, step)
-                    && blocked_by(&written, &by_copy, &[item], false).is_some()
+                    && blocked_by(&snapshot.written, &snapshot.by_copy, &[item], false).is_some()
                 {
                     before = Some(total);
-                    read_first(step, &written, &by_copy);
+                    read_first(step, &snapshot.written, &snapshot.by_copy);
                 }
                 total += 1;
             }
@@ -7669,23 +7791,12 @@ fn in_air_disjoint(from: usize, to: usize) -> bool {
     min >= max || to <= min || from >= max
 }
 
-/// The line's `written` and `by_copy` are these now.
+/// The line's `written` and `by_copy` are these now. The sorted union
+/// covers every owner, so the two endpoints give the complete bounds.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+    let min = written.first().map_or(usize::MAX, |r| r.0);
+    let max = written.last().map_or(0, |r| r.1);
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
-    let mut min = usize::MAX;
-    let mut max = 0usize;
-    for &(a, b) in written {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
-    for &(_, a, b) in by_copy {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
     let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
     IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::Release);
@@ -8517,6 +8628,26 @@ fn join_copy_ranges(
     ranges.truncate(kept);
 }
 
+/// Feed both retained indices directly. They are already joined on entry.
+/// Do not re-sort an existing prefix for a submission with no new writes.
+fn join_writes(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    writes: impl IntoIterator<Item = (usize, usize, usize)>,
+) {
+    let before = written.len();
+    for (owner, a, b) in writes {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    if written.len() != before {
+        join_ranges(written, []);
+        join_copy_ranges(by_copy, []);
+    }
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -8891,6 +9022,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     note_hitch_us(HITCH_GPU_WAIT, us);
+    if let Some(t) = hitch_detail::enabled() {
+        t.relay(why, us);
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -10405,10 +10539,11 @@ impl Host {
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+        // A clean submission needs no read-modify-write.
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) && COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let Some(value) = next_order_fence_value(self.copy_sent.load(Ordering::Acquire)) else {
-            fail(format_args!("exhausted copy queue fence values"));
-        };
+                fail(format_args!("exhausted copy queue fence values"));
+            };
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
@@ -10424,38 +10559,32 @@ impl Host {
     /// last signal, and a wait on the queue for that value, unless the
     /// queue was told to wait for that much before or the fence has reached
     /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet.
-    /// Called under the submission lock, as [`Host::copy_send`] is; taken
-    /// under the lock of [`Host::copy_waited`], so that whatever any thread
-    /// sends to the queue after it returns is behind the copies.
+    /// Under the submission lock. Publish the order separately for each queue.
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
-        let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if queue == crate::queues::GRAPHICS {
             SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
         }
-        if value <= waited[queue] {
-            return;
+        let result = self.copy_waited[queue].ensure(value, || {
+            COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a plain query. Device removal must not publish a completed wait.
+            let Some(done) = completed_fence_value(unsafe { self.copy_fence.GetCompletedValue() }) else {
+                return Err("device removed while ordering the copy queue".into());
+            };
+            if done < value {
+                // SAFETY: the copy queue has already submitted this signal.
+                unsafe { self.queues[queue].Wait(&self.copy_fence, value) }
+                    .map_err(|e| format!("a host queue could not be told to wait for the copy queue ({e})"))?;
+                COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+            }
+            Ok(())
+        });
+        // Failure reporting runs outside the queue lock.
+        if let Err(message) = result {
+            fail(format_args!("{message}"));
         }
-        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        let Some(done) = completed_fence_value(unsafe { self.copy_fence.GetCompletedValue() }) else {
-            drop(waited);
-            fail(format_args!("device removed while ordering the copy queue"));
-        };
-        if done >= value {
-            waited[queue] = value;
-            return;
-        }
-        // SAFETY: our queue and the copy queue's fence, at a value whose
-        // signal is on the copy queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
-            drop(waited);
-            fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
-        }
-        waited[queue] = value;
-        COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -12239,26 +12368,12 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
-                }
-            }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            let pending = items.iter().filter_map(|item| {
+                let Late::Run(flight) = item else { return None };
+                *lists += flight.order.len().max(1);
+                Some(flight)
+            });
+            join_writes(written, by_copy, pending.flat_map(|f| flight_writes(&f.back, &f.backs, &f.closed)));
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -12876,25 +12991,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            join_writes(written, by_copy, flight_writes(&sent.back, &sent.backs, &sent.closed));
             in_air_changed(written, by_copy);
             *flying += order.len();
             items.push(Late::Run(Flight {
@@ -13004,25 +13101,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            join_writes(written, by_copy, flight_writes(&sent.back, &sent.backs, &sent.closed));
             in_air_changed(written, by_copy);
             *flying += 1;
             items.push(Late::Run(Flight {
@@ -13095,8 +13174,13 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let detail = hitch_detail::enabled();
+        let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
+        if let (Some(t), Some(begin)) = (detail, waiting) {
+            t.locked(locked - begin);
+        }
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -13337,6 +13421,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -13487,6 +13572,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -13599,6 +13685,9 @@ impl Host {
             list.finish_pending_close();
         }
         let prepared = std::time::Instant::now();
+        if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+            t.preparation(started, initial, refreshed, prepared, late);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -13674,6 +13763,9 @@ impl Host {
                 debug_assert!(runs.iter().all(|l| !matches!(*l.close_state(), closing::State::Closing(_))));
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if let Some(t) = detail {
+                t.sent(prepared.elapsed());
+            }
             // Execute may already have accepted some or all of these
             // lists even when a following Signal fails. Keep the lists,
             // prelude and all owners live and do not publish progress until
@@ -13877,6 +13969,9 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
         note_hitch_us(HITCH_PREP, prep_us);
         note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        if let Some(t) = detail {
+            t.synchronous(gpu_us);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -17616,6 +17711,7 @@ impl Meter {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
+        let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
@@ -17653,6 +17749,22 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if let Some(sample) = detail {
+                    let [lock, setup, refresh, send, queue] = sample.phases;
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        submit_lock_ms = format_args!("{lock:.2}"),
+                        prep_setup_ms = format_args!("{setup:.2}"),
+                        prep_refresh_ms = format_args!("{refresh:.2}"),
+                        prep_send_ms = format_args!("{send:.2}"),
+                        async_submit_ms = format_args!("{queue:.2}"),
+                        sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
+                        relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
+                        top_relay_reason = sample.largest_reason,
+                        top_relay_ms = format_args!("{:.2}", sample.largest_ms),
+                        "submission detail for long frame"
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
@@ -21464,6 +21576,55 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod pending_write_tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_keep_nested_queries_independent_and_recycle_only_bounded_storage() {
+        WRITE_SCRATCH.set((Vec::new(), Vec::new()));
+        let mut line = Line::default();
+        line.written.push((10, 20));
+        line.by_copy.push((3, 10, 20));
+        let outer = line.snapshot();
+        let buffers = (outer.written.as_ptr(), outer.by_copy.as_ptr());
+        line.written.clear();
+        line.by_copy.clear();
+        let nested = line.snapshot();
+        assert!(nested.written.is_empty() && nested.by_copy.is_empty());
+        drop(nested);
+        assert_eq!(outer.written, [(10, 20)]);
+        assert_eq!(outer.by_copy, [(3, 10, 20)]);
+        drop(outer);
+        let mut next = line.snapshot();
+        assert!(next.written.is_empty() && next.by_copy.is_empty());
+        assert_eq!((next.written.as_ptr(), next.by_copy.as_ptr()), buffers);
+        next.written.reserve(KEEP_BYTES / std::mem::size_of::<(usize, usize)>() + 1);
+        drop(next);
+        assert_eq!(line.snapshot().written.capacity(), 0);
+    }
+
+    #[test]
+    fn write_union_includes_every_owner_on_append_and_rebuild() {
+        let writes = [(4, 20, 40), (1, 10, 25), (1, 25, 30), (4, 39, 60), (0, 7, 7), (0, 5, 2)];
+        let mut written = Vec::with_capacity(16);
+        let mut by_copy = Vec::with_capacity(16);
+        let storage = (written.as_ptr(), by_copy.as_ptr());
+        for batch in writes.chunks(2) {
+            join_writes(&mut written, &mut by_copy, batch.iter().copied());
+        }
+        join_writes(&mut written, &mut by_copy, flight_writes(&[], &[(80, 90)], &[]));
+        assert_eq!(written, [(10, 60), (80, 90)]);
+        assert_eq!(by_copy, [(0, 80, 90), (1, 10, 30), (4, 20, 60)]);
+        written.clear();
+        by_copy.clear();
+        join_writes(&mut written, &mut by_copy, writes);
+        assert_eq!(written, [(10, 60)]);
+        assert_eq!(by_copy, [(1, 10, 30), (4, 20, 60)]);
+        assert_eq!(storage, (written.as_ptr(), by_copy.as_ptr()));
+    }
+}
 
 #[cfg(test)]
 mod in_air_seqlock_tests {

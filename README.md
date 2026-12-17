@@ -52,3 +52,7 @@ NTC and Texture Cache v2 operate independently. Both are experimental. Frame rat
 [Build instructions](ABSIDIAN.ru.md) · [NTC tools](tools/ntc/) · [Engineering archive](https://github.com/Stervakim/Absidian/tree/987de02fa5405ad3ed43856b3b7ea5619c18b3b1/engineering) · [Credits and notices](UPSTREAM.md#license-and-credits)
 
 Absidian is an independent fork of [VODKA](https://github.com/skuza-oss/vodka) by skuza and contributors, built on larp. [GPL-3.0-or-later](LICENSE). Third-party licenses apply to their respective components. No affiliation with Rockstar Games. No game files or game assets are included.
+
+## Diagnosing long frames
+
+Set `LARP_LOG_HITCH_DETAIL=1` before launch to include a `submission detail for long frame` entry in each hitch report. It splits preparation into setup, refresh and finalization, and reports submission lock time, asynchronous and synchronous submission time and relay waits. Worker timings can overlap or cross frame boundaries.

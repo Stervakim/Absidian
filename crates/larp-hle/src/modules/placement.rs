@@ -888,9 +888,9 @@ pub fn effective_frame_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
-/// Extend the MiniXS #501 cap through 8C/16T for R10, following the
-/// VIctory Bogdy title priority experiment. Use the actual bound pool.
-fn title_priority_limit(raw: Option<&str>, logical: usize) -> Option<i32> {
+/// Reserve HIGHEST (+2) for submission-critical translation on all CPU sizes.
+/// Realtime audio requests bypass this limit in set_thread_priority.
+fn title_priority_limit(raw: Option<&str>, _logical: usize) -> Option<i32> {
     let value = raw.unwrap_or_default().trim();
     if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
         return None;
@@ -898,7 +898,7 @@ fn title_priority_limit(raw: Option<&str>, logical: usize) -> Option<i32> {
     if let Ok(v) = value.parse::<i32>() {
         return Some(v.clamp(-2, 15));
     }
-    (logical <= 16).then_some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL)
+    Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL)
 }
 
 fn title_priority_max() -> Option<i32> {
@@ -999,6 +999,13 @@ fn set_thread_priority(
     let result = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
     if result == 0 {
         return result;
+    }
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if (-2..=15).contains(&priority) {
+        let bit = 1u32 << (priority + 2) as u32;
+        if SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+            tracing::info!(requested = priority, applied = clamped, "title thread priority request");
+        }
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
@@ -1255,15 +1262,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn title_priority_cap_uses_bound_pool_and_preserves_overrides() {
+    fn title_priority_cap_applies_to_all_pools_and_preserves_overrides() {
         use super::title_priority_limit;
-        for logical in [8, 12, 14, 16] {
+        for logical in [8, 12, 14, 16, 17, 24, 64] {
             assert_eq!(title_priority_limit(None, logical), Some(1));
             assert_eq!(title_priority_limit(Some("bad"), logical), Some(1));
             assert_eq!(title_priority_limit(Some(" OFF "), logical), None);
             assert_eq!(title_priority_limit(Some("none"), logical), None);
         }
-        assert_eq!(title_priority_limit(None, 17), None);
         assert_eq!(title_priority_limit(Some(" 0 "), 24), Some(0));
         assert_eq!(title_priority_limit(Some("-99"), 16), Some(-2));
         assert_eq!(title_priority_limit(Some("99"), 16), Some(15));

@@ -1,4 +1,12 @@
-# Absidian 0.1.0 · Windows x64 · ядро 0.7.7 NTC
+# Absidian 0.1.1 · Windows x64 · ядро 0.7.7 NTC
+
+## 0.1.1 · Локальная сборка для сравнения с 0.1.0
+
+- Переводчики графических команд по умолчанию получают приоритет +2 при ожидании. Для сравнения с +1 задайте `LARP_THIN_BOOST=1`. Приоритет аудио сохранён.
+- Параллельное чтение таблицы адресов, предварительный расчёт признаков конвейера, короткие списки команд до восьми элементов без отдельного выделения памяти.
+- Сокращены повторные ожидания копирования и обходы списков записи. Для детализации долгих кадров включите `LARP_LOG_HITCH_DETAIL=1`. Замеры потоков могут пересекаться.
+- Перенесены процессорные изменения [#3977](https://github.com/skuza-oss/vodka/pull/3977), [#3592](https://github.com/skuza-oss/vodka/pull/3592), [#1530](https://github.com/skuza-oss/vodka/pull/1530), [#1742](https://github.com/skuza-oss/vodka/pull/1742), [#1558](https://github.com/skuza-oss/vodka/pull/1558) и [#1593](https://github.com/skuza-oss/vodka/pull/1593). Режимы VRAM сохранены.
+
 
 Сборка для Windows x64 на основе [Vodka v0.7.7](https://github.com/skuza-oss/vodka/tree/6a4f304a73eb96a7ba3504a956ec93f4d6527614). Патч GPU и оформление перенесены из [Absidian 0.0.8 Alpha](https://github.com/Stervakim/Absidian/tree/ee41dabfbdf8b092c85dccae371da77953f53047). Сохранена интеграция [DualSense PS5 Parity](https://github.com/Chris346logo/dualsense-ps5-parity) из локальной Vodka. Исходный код распространяется по условиям GPL, см. LICENSE и уведомления авторов в файлах. У внешних библиотек свои лицензии.
 

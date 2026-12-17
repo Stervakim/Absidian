@@ -857,12 +857,12 @@ fn handoff(
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
 /// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
+///   6C/8C CPUs (#2091), with default priority inheritance to `HIGHEST` (+2)
 ///   only while translating a `required` recording for a blocked submission (or a
 ///   recording a waiter is actively blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `HIGHEST` (+2) by default for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -891,7 +891,7 @@ impl PriorityMode {
     fn peak_priority(self) -> i32 {
         match self {
             Self::Normal | Self::NormalUnthrottled => 0,
-            Self::Demand | Self::AboveNormal => 1,
+            Self::Demand | Self::AboveNormal => boost_level(),
         }
     }
 
@@ -899,6 +899,8 @@ impl PriorityMode {
         match self {
             Self::Normal => "normal",
             Self::NormalUnthrottled => "normal-unthrottled",
+            Self::Demand if boost_level() == 2 => "demand_high",
+            Self::AboveNormal if boost_level() == 2 => "high",
             Self::Demand => "demand_above_normal",
             Self::AboveNormal => "above_normal",
         }
@@ -961,8 +963,7 @@ fn duplicate_current_thread_handle() -> usize {
 
 #[cfg(windows)]
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
-    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = if above_normal { boost_level() } else { 0 };
     set_thread_level_os(handle, is_self, level)
 }
 
@@ -992,36 +993,19 @@ fn set_thread_level_os(_handle: usize, _is_self: bool, _level: i32) -> bool {
     false
 }
 
-/// The level a demand boost raises a translator to (`LARP_THIN_BOOST`):
-/// `above` (default, +1, `THREAD_PRIORITY_ABOVE_NORMAL`) ties with the
-/// title's threads, which `LARP_TITLE_PRIORITY_MAX` caps at +1; `highest`
-/// (or `2`, +2, `THREAD_PRIORITY_HIGHEST`) puts the translator a blocked
-/// title thread waits on ahead of them. Only the demand mode boosts this
-/// high; `LARP_THIN_PRIORITY=above` keeps +1.
+/// Keep the submission-critical translators above the default title cap (+1).
+/// LARP_THIN_BOOST=1 or above restores the previous +1 boost in both modes.
 fn boost_level_for(asked: Option<&str>) -> i32 {
     match asked.map(str::trim) {
+        None | Some("") => 2,
         Some(v) if v == "2" || v.eq_ignore_ascii_case("highest") => 2,
         _ => 1,
     }
 }
 
-fn profile_boost(profile: PerformanceProfile, asked: Option<&str>) -> i32 {
-    boost_level_for(asked.or((profile == PerformanceProfile::Adaptive).then_some("highest")))
-}
-
 fn boost_level() -> i32 {
     static LEVEL: OnceLock<i32> = OnceLock::new();
-    *LEVEL.get_or_init(|| profile_boost(performance_profile(), std::env::var("LARP_THIN_BOOST").ok().as_deref()))
-}
-
-/// [`set_thread_priority_os`] for a boost: in the demand mode at
-/// [`boost_level`], else `ABOVE_NORMAL`; `NORMAL` when not boosted.
-fn set_boost_priority_os(handle: usize, is_self: bool, boosted: bool) -> bool {
-    if boosted && priority_mode() == PriorityMode::Demand && boost_level() != 1 {
-        set_thread_level_os(handle, is_self, boost_level())
-    } else {
-        set_thread_priority_os(handle, is_self, boosted)
-    }
+    *LEVEL.get_or_init(|| boost_level_for(std::env::var("LARP_THIN_BOOST").ok().as_deref()))
 }
 
 pub(crate) struct WorkerRegistration<'a>(&'a WorkerSlot);
@@ -1100,7 +1084,7 @@ impl WorkerSlot {
     fn boost_if_epoch(&self, ep: u64, is_self: bool, blocked: bool) -> bool {
         self.boost_if_epoch_with(ep, is_self, |handle, own, above| {
             let limit = boost_limit(stream_pressure(), blocked);
-            reserve_boost(&BOOSTED_WORKERS, limit, || set_boost_priority_os(handle, own, above))
+            reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, above))
         })
     }
 
@@ -1934,7 +1918,7 @@ fn start() {
     tracing::info!(
         threads = n,
         profile = ?performance_profile(),
-        boost = if prio_mode == PriorityMode::Demand { boost_level() } else { prio_mode.peak_priority() },
+        boost = prio_mode.peak_priority(),
         early_priority = early_priority(),
         largest_first = by_size,
         priority = prio_mode.label(),
@@ -2067,15 +2051,44 @@ fn promote_pending(
     (first, wake)
 }
 
+/// A submission keeps direct lists and deferred recordings in one ordered
+/// sequence. Resolve the host pointers only after the wait.
+enum SubmissionSlot {
+    Direct(This),
+    Deferred(Arc<Recording>),
+}
+
+// The queue borrows the result as a slice. Keep short batches inline
+// all the way to that borrow, with no limit on larger submissions.
+const INLINE_LISTS: usize = 8;
+type SubmissionSlots = smallvec::SmallVec<[SubmissionSlot; INLINE_LISTS]>;
+pub(crate) type SubmittedLists = smallvec::SmallVec<[This; INLINE_LISTS]>;
+
+fn resolve_slots(slots: SubmissionSlots) -> SubmittedLists {
+    let mut out = SubmittedLists::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            SubmissionSlot::Direct(list) => out.push(list),
+            SubmissionSlot::Deferred(recording) => {
+                let back = recording.back();
+                if !back.is_null() {
+                    out.push(back);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
 /// Batch-aware submission drain (VODKA Wave 8 + v0.7.3): marks the entire batch
 /// `required` upfront so workers immediately preempt background/next-frame lists
-/// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
+/// and inherit the configured boost on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
     let thin_t0 = std::time::Instant::now();
     let timing = submission_timing();
     let measure = timing.threshold_us != 0;
@@ -2087,9 +2100,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = SubmissionSlots::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; INLINE_LISTS]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -2106,8 +2118,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(SubmissionSlot::Direct(l));
             continue;
         }
         let mut front = locked_front(l);
@@ -2122,8 +2133,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(SubmissionSlot::Deferred(recording));
         }
     }
     let closed_us = if measure { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -2204,28 +2214,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if timing.detailed && timing.slow(thin_t0.elapsed().as_micros() as u64) {
-        trace::last_done(&slots, thin_t0)
+        let deferred = slots.iter().filter_map(|slot| match slot {
+            SubmissionSlot::Deferred(recording) => Some(recording),
+            SubmissionSlot::Direct(_) => None,
+        });
+        trace::last_done(deferred, thin_t0)
     } else {
         None
     };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
-                }
-                back
-            }
-        };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
+    let out = resolve_slots(slots);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if timing.slow(total_us) {
@@ -3351,7 +3348,7 @@ mod scheduler_tests {
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
         for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
-            assert_eq!(priority_for(asked), 1);
+            assert_eq!(priority_for(asked), boost_level());
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
         }
         for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
@@ -3359,14 +3356,16 @@ mod scheduler_tests {
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal);
         }
         for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
-            assert_eq!(priority_for(Some(asked)), 1);
+            assert_eq!(priority_for(Some(asked)), boost_level());
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
     }
 
     #[test]
     fn demand_boost_level_reads_its_switch() {
-        for asked in [None, Some(""), Some("above"), Some("1"), Some("x")] {
+        assert_eq!(boost_level_for(None), 2);
+        assert_eq!(boost_level_for(Some("")), 2);
+        for asked in [Some("above"), Some("1"), Some("x")] {
             assert_eq!(boost_level_for(asked), 1);
         }
         for asked in ["highest", " HIGHEST ", "2"] {
@@ -3391,6 +3390,43 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn resolved_lists_stay_inline_through_eight_and_spill_without_truncating() {
+        for count in [0, 1, 7, 8, 9, 64] {
+            let slots: SubmissionSlots = (1..=count)
+                .map(|i| SubmissionSlot::Direct(std::ptr::without_provenance::<u8>(i) as This))
+                .collect();
+            let result = resolve_slots(slots);
+            assert_eq!(result.spilled(), count > 8);
+            assert!(result.iter().map(|&p| p as usize).eq(1..=count));
+        }
+    }
+
+    #[test]
+    fn resolving_mixed_submissions_preserves_order_duplicates_and_null_rules() {
+        let direct = std::ptr::without_provenance::<u8>(1) as This;
+        let back = std::ptr::without_provenance::<u8>(2) as This;
+        let ready = job(false);
+        ready.back_ptr.store(back as usize, Release);
+        for repeats in [0, 1, 2, 20] {
+            let mut slots = SubmissionSlots::new();
+            let mut expected = Vec::new();
+            for _ in 0..repeats {
+                slots.push(SubmissionSlot::Direct(direct));
+                slots.push(SubmissionSlot::Deferred(job(false)));
+                slots.push(SubmissionSlot::Deferred(ready.clone()));
+                slots.push(SubmissionSlot::Direct(std::ptr::null()));
+                expected.extend([direct, back, std::ptr::null()]);
+            }
+            assert_eq!(slots.spilled(), repeats > 2);
+            let result = resolve_slots(slots);
+            assert_eq!(&result[..], expected.as_slice());
+            assert_eq!(result.spilled(), repeats > 2);
+            assert_eq!(Arc::strong_count(&ready), 1);
+        }
+        ready.back_ptr.store(0, Release);
+    }
+
+    #[test]
     fn submitted_keeps_direct_and_duplicate_slots_after_a_missing_back() {
         let direct = super::upload_tests::closed_list();
         let direct_ptr: This = (&raw const *direct).cast();
@@ -3412,7 +3448,7 @@ mod scheduler_tests {
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
         assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
+            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]).as_slice(),
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
@@ -3430,10 +3466,6 @@ mod scheduler_tests {
         assert!(defer_enabled(Smooth, Some("auto")));
         assert!(defer_enabled(Smooth, Some("1")));
         assert!(!defer_enabled(Balanced, Some("off")));
-        assert_eq!(profile_boost(Adaptive, None), 2);
-        assert_eq!(profile_boost(Adaptive, Some("1")), 1);
-        assert_eq!(profile_boost(Stock, None), 1);
-        assert_eq!(profile_boost(Balanced, Some("highest")), 2);
     }
 
     #[test]
@@ -4529,7 +4561,7 @@ mod elision_tests {
         assert!(!rec.done());
         assert_eq!(rec.handed.load(Acquire), 2);
         assert!(rec.run(true).is_none() && rec.done());
-        assert_eq!(submitted(&[this]), [back]);
+        assert_eq!(submitted(&[this]).as_slice(), &[back]);
     }
 
     #[test]
@@ -5050,7 +5082,7 @@ mod upload_tests {
                         barrier.wait();
                         for _ in 0..4 {
                             let lists = super::submitted(&[title as This, title as This]);
-                            assert_eq!(lists, [addr as This; 2]);
+                            assert_eq!(lists.as_slice(), &[addr as This; 2]);
                             assert_eq!(super::submitted_as(title as This), addr as This);
                             if worker < 2 {
                                 tables_done(&lists);
