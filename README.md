@@ -1,27 +1,22 @@
-# Absidian
+# Absidian 0.1.0
 
-> [!NOTE]
-> **Absidian 0.1.0 is in development.**
->
-> **Обновление Absidian 0.1.0 готовится.**
+**[Download for Windows x64](https://github.com/Stervakim/Absidian/releases/download/v0.1.0/absidian-win64.zip)** · [Русский](README.ru.md) · [Release notes](https://github.com/Stervakim/Absidian/releases/tag/v0.1.0) · [SHA-256](https://github.com/Stervakim/Absidian/releases/download/v0.1.0/SHA256SUMS.txt)
 
-[Русский](README.ru.md) · [Download 0.0.9 Beta](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta)
+Absidian is an unofficial Windows launcher and compatibility engine for GTA VI, based on [VODKA](https://github.com/skuza-oss/vodka). It has no affiliation with Rockstar Games. The download contains no game files.
 
-[Engineering sources: NTC and Texture Cache v2](engineering/)
+## Install or update
 
-Absidian is an unofficial Windows launcher for a GTA VI compatibility project, based on [VODKA](https://github.com/skuza-oss/vodka). It is not a GTA VI release and is not affiliated with Rockstar Games.
+- **From 0.0.9A** — Close the game, choose **Updates** in the launcher and confirm the restart.
+- **First install or no Updates button** — Extract `absidian-win64.zip` into a new writable folder and run `AbsidianLauncher.exe`. Keep your previous folder until you have checked your saves and settings.
 
-**Current release: 0.0.9 Beta.** On Windows x64, run `AbsidianLauncher.exe`; the core is `Absidian.exe`.
+## What's new
 
-## What you can download
+Version 0.1.0 combines the three VRAM optimizations from 0.0.9A with the R12 core on VODKA 0.7.7. The launcher enables all three when you choose **Play**. They preserve your texture quality settings. Memory usage varies by GPU and scene.
 
-- **[0.0.9 Beta for Windows x64](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta):** current beta, with the launcher and compatibility engine. No game files are included.
-- **[0.0.8 Beta](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta):** previous beta.
-- **[0.0.8 Alpha](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-alpha):** earlier launcher preview; Play is disabled.
-- **Source and archives:** the exact launcher source, the engine source patch, a Graphify snapshot and checksums, available separately and in one ZIP.
+This release also includes Texture Cache v2 warmup, local NTC texture repair, optional graphics pipeline prediction and fixes for NVIDIA Reflex and ray-traced shadows. The first launch after updating may need shader preparation.
 
-## What we're working on
+## Source and development
 
-**NVIDIA RTX Neural Texture Compression (NTC)** and a **custom texture cache** are being developed to reduce video memory pressure. Neither has been validated in GTA VI. We do not claim any FPS or VRAM gains yet.
+For the code matching the download, use the [v0.1.0 source](https://github.com/Stervakim/Absidian/tree/v0.1.0) and [build instructions](https://github.com/Stervakim/Absidian/blob/v0.1.0/SOURCE.md). The default branch hosts the project overview and development material.
 
-Contributions are welcome. See [Contributing](CONTRIBUTING.md) and [GPL-3.0 license](LICENSE).
+[Earlier releases](https://github.com/Stervakim/Absidian/releases) · [NTC and Texture Cache v2 research](engineering/) · [Contributing](CONTRIBUTING.md) · [GPL-3.0](LICENSE)

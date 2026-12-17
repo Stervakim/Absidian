@@ -1,22 +1,22 @@
-# Absidian
+# Absidian 0.1.0
 
-[English](README.md) · [Скачать 0.0.9 Beta](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta)
+**[Скачать для Windows x64](https://github.com/Stervakim/Absidian/releases/download/v0.1.0/absidian-win64.zip)** · [English](README.md) · [Описание релиза](https://github.com/Stervakim/Absidian/releases/tag/v0.1.0) · [SHA-256](https://github.com/Stervakim/Absidian/releases/download/v0.1.0/SHA256SUMS.txt)
 
-[Исходники разработки: NTC и Texture Cache v2](engineering/)
+Absidian объединяет неофициальный лаунчер для Windows и ядро совместимости с GTA VI на базе [VODKA](https://github.com/skuza-oss/vodka). Проект не связан с Rockstar Games. Файлы игры в архив не входят.
 
-Absidian — неофициальный Windows-лаунчер для проекта совместимости с GTA VI, основанный на [VODKA](https://github.com/skuza-oss/vodka). Это не релиз GTA VI и не проект Rockstar Games.
+## Как установить или обновить
 
-**Текущая версия: 0.0.9 Beta.** В Windows x64 запускайте `AbsidianLauncher.exe`; ядро называется `Absidian.exe`.
+- **С версии 0.0.9A** — закройте игру, нажмите «Обновления» в лаунчере и подтвердите перезапуск.
+- **При первой установке или если кнопки нет** — распакуйте `absidian-win64.zip` в новую папку с правом записи и откройте `AbsidianLauncher.exe`. Сохраните прежнюю папку, пока не проверите настройки и сохранения.
 
-## Что можно скачать
+## Что нового
 
-- **[0.0.9 Beta для Windows x64](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta):** текущая бета, лаунчер и ядро совместимости. Игровых файлов в архиве нет.
-- **[0.0.8 Beta](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta):** предыдущая бета.
-- **[0.0.8 Alpha](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-alpha):** предыдущая версия для ознакомления; запуск игры отключён.
-- **Исходники и архивы:** полные исходники этого лаунчера, патч движка, снимок Graphify и контрольные суммы. Всё есть по отдельности и одним ZIP.
+В 0.1.0 объединили три режима экономии видеопамяти из 0.0.9A с ядром R12 на базе VODKA 0.7.7. Лаунчер включает все три режима по кнопке «Играть». Настройки качества текстур сохраняются. Расход памяти зависит от видеокарты и сцены.
 
-## Над чем работаем
+В релиз вошли прогрев Texture Cache v2, восстановление текстур NTC на вашем ПК, прогнозирование графических конвейеров и исправления для NVIDIA Reflex и теней с трассировкой лучей. При первом запуске после обновления может понадобиться подготовка шейдеров.
 
-**NVIDIA RTX Neural Texture Compression (NTC)** и **собственный кэш текстур** разрабатываются, чтобы снизить нагрузку на видеопамять. В GTA VI их пока не проверяли. Прирост FPS и экономию видеопамяти пока не заявляем.
+## Исходники и разработка
 
-Будем рады помощи. См. [как внести вклад](CONTRIBUTING.md) и [лицензию GPL-3.0](LICENSE).
+Для сборки опубликованной версии используйте [исходники v0.1.0](https://github.com/Stervakim/Absidian/tree/v0.1.0) и [инструкцию по сборке](https://github.com/Stervakim/Absidian/blob/v0.1.0/SOURCE.md). В ветке по умолчанию находятся описание проекта и материалы разработки.
+
+[Руководство](https://github.com/Stervakim/Absidian/blob/v0.1.0/ABSIDIAN.ru.md) · [Предыдущие релизы](https://github.com/Stervakim/Absidian/releases) · [Разработка NTC и Texture Cache v2](engineering/) · [Как помочь](CONTRIBUTING.md) · [GPL-3.0](LICENSE)
