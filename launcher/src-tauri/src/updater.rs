@@ -679,7 +679,9 @@ impl UpdateTarget<'_> {
             } else {
                 ensure!(
                     self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
+                        name.eq_ignore_ascii_case("Absidian.exe")
+                            || name.eq_ignore_ascii_case("vodka.exe")
+                            || name.eq_ignore_ascii_case("larp.exe")
                     }),
                     "Select the Absidian core executable (Absidian.exe, vodka.exe, or larp.exe)"
                 );
@@ -845,6 +847,20 @@ mod tests {
             zip.write_all(b"replacement").unwrap();
         }
         install::unpack(zip.finish().unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn forward_update_accepts_the_installed_absidian_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("AbsidianLauncher.exe");
+        fs::write(&current, b"launcher").unwrap();
+        for name in ["Absidian.exe", "vodka.exe", "larp.exe"] {
+            let runner = base.join(name);
+            fs::write(&runner, b"runner").unwrap();
+            let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
+            assert_eq!(target.root().unwrap(), base.canonicalize().unwrap(), "{name}");
+        }
     }
 
     #[test]
