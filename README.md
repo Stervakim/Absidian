@@ -1,5 +1,10 @@
 # Absidian
 
+> [!NOTE]
+> **Absidian 0.1.0 is in development.**
+>
+> **Обновление Absidian 0.1.0 готовится.**
+
 [Русский](README.ru.md) · [Download 0.0.8 Beta](https://github.com/Stervakim/Absidian/releases/tag/v0.0.8-beta)
 
 [Engineering sources: NTC and Texture Cache v2](engineering/)
