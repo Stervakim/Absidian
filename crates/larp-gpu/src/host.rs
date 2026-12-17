@@ -12958,7 +12958,7 @@ impl Host {
         let mut key = Vec::new();
         for n in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] { key.extend(n.to_le_bytes()); }
         key.extend(driver.to_le_bytes());
-        key.extend([self.mesh_shaders() as u8, self.depth_bounds() as u8, (desc.VendorId == 0x1002) as u8]);
+        key.extend(crate::vendor::warm_adapter_flags(desc.VendorId, self.mesh_shaders(), self.depth_bounds()));
         Some(key)
     }
 

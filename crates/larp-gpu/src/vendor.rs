@@ -38,6 +38,11 @@ impl From<u32> for Vendor {
     }
 }
 
+/// Keep the 0.0.9A adapter fingerprint layout while using the selected vendor policy.
+pub(crate) fn warm_adapter_flags(vendor: u32, mesh: bool, depth: bool) -> [u8; 3] {
+    [mesh as u8, depth as u8, (Vendor::from(vendor) == Vendor::Amd) as u8]
+}
+
 impl Vendor {
     fn id(self) -> u32 {
         match self {
