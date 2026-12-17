@@ -1,0 +1,7 @@
+# Shader metadata is hashed byte for byte by the runtime.
+*.interface text eol=lf
+*.views text eol=lf
+*.tuavs text eol=lf
+*.tsrvs text eol=lf
+*.cbvs text eol=lf
+*.srvs text eol=lf
