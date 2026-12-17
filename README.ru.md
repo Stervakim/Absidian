@@ -6,7 +6,7 @@
 
 Absidian — неофициальный Windows-лаунчер для проекта совместимости с GTA VI, основанный на [VODKA](https://github.com/skuza-oss/vodka). Это не релиз GTA VI и не проект Rockstar Games.
 
-**Патч 0.0.8 Beta.** В [обновлённом ZIP для Windows x64](https://github.com/Stervakim/Absidian/releases/download/v0.0.8-beta/absidian-win64-branded.zip) запускайте `AbsidianLauncher.exe`. Обновлены надписи EN/RU; лаунчер принимает новое имя файла в обновлениях и поддерживает прежние архивы. Номер версии не менялся: повторная установка патча выполняется вручную.
+**Патч 0.0.8 Beta.** В [обновлённом ZIP для Windows x64](https://github.com/Stervakim/Absidian/releases/download/v0.0.8-beta/absidian-win64-hud.zip) запускайте `AbsidianLauncher.exe`; ядро называется `Absidian.exe`. F9, F10, индикатор прогрева и счётчик NTC переведены на графитово-фиолетовую палитру. Номер версии не менялся: патч скачивается вручную.
 
 ## Что можно скачать
 
