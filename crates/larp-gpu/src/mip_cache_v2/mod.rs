@@ -12,6 +12,7 @@ pub(super) mod host_fill;
 #[path = "windows.rs"]
 mod os;
 mod record;
+mod resident;
 
 #[cfg(test)]
 mod tests;
@@ -55,7 +56,9 @@ pub(super) enum Used {
 pub(super) struct Store {
     disk: os::Disk,
     serial: Mutex<()>,
+    ram: resident::Resident,
 }
+#[derive(Clone, Copy)]
 pub(super) struct TexturePlan {
     pub len: usize,
     pub key: Digest,
@@ -71,12 +74,17 @@ fn element(format: u32) -> Option<u32> {
 
 /// Hash only initialized authored BC blocks in canonical level/row/column
 /// order. No title addresses, padding, GPU handles or timestamps.
-pub(super) fn qualify(
+#[cfg(test)]
+fn qualify(layout: &Layout, source: &[u8], format: u32, recipe: Digest) -> Option<TexturePlan> {
+    prepare_rows(layout, source, format, recipe).map(|(plan, _)| plan)
+}
+
+pub(super) fn prepare_rows(
     layout: &Layout,
     source: &[u8],
     format: u32,
     recipe: Digest,
-) -> Option<TexturePlan> {
+) -> Option<(TexturePlan, Vec<u8>)> {
     let d = layout.desc;
     if recipe == [0; 32]
         || element(format)? != d.element_bytes
@@ -112,6 +120,10 @@ pub(super) fn qualify(
     if !(1..=LIMIT).contains(&total) {
         return None;
     }
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(total).ok()?;
+    packed.resize(total, 0);
+    let mut at = 0;
     let mut h =
         blake3::Hasher::new_derive_key("Absidian CAV2 canonical loaded BCn results 2026-12-16 v1");
     h.update(&recipe);
@@ -129,21 +141,22 @@ pub(super) fn qualify(
         h.update(&(i as u32).to_le_bytes());
         h.update(&m.width.to_le_bytes());
         h.update(&m.height.to_le_bytes());
-        for y in 0..m.height {
-            for x in 0..m.width {
-                let begin = usize::try_from(layout.offset(i as u32, x, y, 0).ok()?).ok()?;
-                let end = begin.checked_add(d.element_bytes as usize)?;
-                if end as u64 > layout.size {
-                    return None;
-                }
-                h.update(source.get(begin..end)?);
-            }
-        }
+        // A single BLAKE3 update over the same active row-major bytes
+        // preserves v1 keys and uses the existing vectorized detiler.
+        let pitch = m.width as usize * d.element_bytes as usize;
+        let size = pitch * m.height as usize;
+        let mip = &mut packed[at..at + size];
+        layout.detile(source, i as u32, 0, mip, pitch, size).ok()?;
+        h.update(mip);
+        at += size;
     }
-    Some(TexturePlan {
-        len: total,
-        key: *h.finalize().as_bytes(),
-    })
+    Some((
+        TexturePlan {
+            len: total,
+            key: *h.finalize().as_bytes(),
+        },
+        packed,
+    ))
 }
 
 pub(super) fn start(opt_in: bool, parent: impl FnOnce() -> Option<PathBuf>) -> Result<Store, Stop> {
@@ -154,6 +167,7 @@ pub(super) fn start(opt_in: bool, parent: impl FnOnce() -> Option<PathBuf>) -> R
     Ok(Store {
         disk: os::open(&supplied)?,
         serial: Mutex::new(()),
+        ram: Default::default(),
     })
 }
 impl Store {
@@ -170,6 +184,7 @@ impl Store {
         record::checked_payload(&index, &bytes, digest)?;
         Ok(Some(bytes))
     }
+    #[cfg(test)]
     fn lookup(&self, plan: &TexturePlan) -> Result<Option<Vec<u8>>, Stop> {
         let _in_process = self.serial.try_lock().map_err(|_| Stop::Busy)?;
         self.fetch_locked(plan)
@@ -216,8 +231,8 @@ pub(super) fn render_with(
     let Some(p) = plan() else {
         return (origin(), Used::Original);
     };
-    match c.lookup(&p) {
-        Ok(Some(bytes)) if scatter(&bytes) => (true, Used::Hit),
+    match c.ram.lookup(&p) {
+        Ok(Some(bytes)) if scatter(bytes) => (true, Used::Hit),
         Ok(Some(_)) => (origin(), Used::Rejected(Stop::Corrupt)),
         Err(why) => (origin(), Used::Rejected(why)),
         Ok(None) => {
@@ -249,18 +264,21 @@ impl Writer {
     }
 }
 
-/// At most two waiting payloads and one in progress, all owned, CPU-only;
+/// At most 16 waiting payloads, with an 8 MiB total byte budget including the active write;
 /// no title upload/GPU allocation, command, or fence retained by the writer.
 pub(super) fn spawn_writer(
     store: Arc<Store>,
     receipt: impl Fn(Result<(), Stop>) + Send + 'static,
 ) -> Result<(Writer, thread::JoinHandle<()>), Stop> {
-    let (request, input) = mpsc::sync_channel::<(TexturePlan, Vec<u8>)>(2);
+    let (request, input) = mpsc::sync_channel::<(TexturePlan, Vec<u8>)>(16);
     let worker = thread::Builder::new()
         .name("abcent-cav2-write".into())
         .spawn(move || {
+            store.restore();
             while let Ok((plan, bytes)) = input.recv() {
-                receipt(store.put(&plan, &bytes));
+                let result = store.publish(&plan, bytes);
+                store.ram.finish(&plan);
+                receipt(result);
             }
         })
         .map_err(|_| Stop::Io)?;

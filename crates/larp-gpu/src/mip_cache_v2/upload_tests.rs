@@ -107,10 +107,19 @@ fn deferred_write_then_reopen_matches_original_with_padding() {
         let store = Arc::new(Store {
             disk: os::scratch(&name).unwrap(),
             serial: Mutex::new(()),
+            ram: Default::default(),
         });
         let (tx, rx) = mpsc::channel();
         let (writer, worker) =
             spawn_writer(Arc::clone(&store), move |r| tx.send(r).unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.ram.ready.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cache restore timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let live = Live {
             store,
             writer,
@@ -163,7 +172,7 @@ fn deferred_write_then_reopen_matches_original_with_padding() {
 #[ignore = "manual timing, run in release mode on a local NTFS volume"]
 fn warm_cpu_probe() {
     use std::{hint::black_box, time::Instant};
-    for width in [128u32, 512, 1024] {
+    for width in [16u32, 32, 128, 512, 1024] {
         let name = format!("Absidian-CAV2-test-bench-{}-{width}", std::process::id());
         let root = os::local_base().unwrap().join(&name);
         assert!(!root.exists());
@@ -204,10 +213,19 @@ fn warm_cpu_probe() {
         let store = Arc::new(Store {
             disk: os::scratch(&name).unwrap(),
             serial: Mutex::new(()),
+            ram: Default::default(),
         });
         let (tx, rx) = mpsc::channel();
         let (writer, worker) =
             spawn_writer(Arc::clone(&store), move |r| tx.send(r).unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.ram.ready.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cache restore timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let live = Live {
             store,
             writer,
@@ -217,6 +235,7 @@ fn warm_cpu_probe() {
         let mut out = vec![0; extent];
         // SAFETY: single tightly packed mip; pitch * rows == extent.
         let ptr = baseline.as_mut_ptr();
+        let miss = Instant::now();
         assert!(unsafe {
             fill_with(&live, &layout, &input, format, &parts, ptr, extent, || {
                 layout
@@ -231,6 +250,7 @@ fn warm_cpu_probe() {
                     .is_ok()
             })
         });
+        let miss_ns = miss.elapsed().as_nanos();
         assert_eq!(rx.recv_timeout(Duration::from_secs(8)).unwrap(), Ok(()));
         let mut orig = vec![];
         let mut hit = vec![];
@@ -264,10 +284,11 @@ fn warm_cpu_probe() {
             hit.push(start.elapsed().as_nanos());
             assert!(out == baseline);
         }
+        let first_hit_ns = hit[0];
         orig.sort();
         hit.sort();
         println!(
-            "BC3 {width} original_median_ns={} hit_median_ns={} original_p95_ns={} hit_p95_ns={}",
+            "BC3 {width} miss_ns={miss_ns} first_hit_ns={first_hit_ns} original_median_ns={} hit_median_ns={} original_p95_ns={} hit_p95_ns={}",
             orig[25], hit[25], orig[48], hit[48]
         );
         drop(live);
