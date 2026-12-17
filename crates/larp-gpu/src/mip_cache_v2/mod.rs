@@ -7,6 +7,7 @@ use std::{
     thread,
 };
 pub(super) mod host_fill;
+pub mod warm;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
@@ -182,7 +183,6 @@ impl Store {
         record::checked_payload(&index, &bytes, digest)?;
         Ok(Some(bytes))
     }
-    #[cfg(test)]
     fn lookup(&self, plan: &TexturePlan) -> Result<Option<Vec<u8>>, Stop> {
         let _in_process = self.serial.try_lock().map_err(|_| Stop::Busy)?;
         self.fetch_locked(plan)
@@ -286,4 +286,12 @@ pub(super) fn spawn_writer(
 #[cfg(windows)]
 pub(super) fn local_cache() -> Result<Store, Stop> {
     start(true, os::open_configured)
+}
+
+fn recipe(title: Digest) -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("Absidian CAV2 original BCn detile recipe 1");
+    h.update(&title);
+    h.update(blake3::hash(include_bytes!("../../../larp-formats/src/texture.rs")).as_bytes());
+    h.update(blake3::hash(include_bytes!("../texture.rs")).as_bytes());
+    *h.finalize().as_bytes()
 }

@@ -51,7 +51,7 @@ fn legacy_keys_and_fast_matches_cover_only_authored_bytes() {
         assert_eq!(p.key, *old.finalize().as_bytes());
         assert_eq!(packed, expected);
         let ram = Resident::default();
-        ram.install(p.key, packed);
+        ram.install(p.key, packed, false);
         ram.remember(&p, &layout, &input, format);
         assert_eq!(ram.fast(&layout, &input, format), Some(expected.as_slice()));
         assert!(ram.fast(&layout, &input, format + 1).is_none());
@@ -84,6 +84,24 @@ fn legacy_keys_and_fast_matches_cover_only_authored_bytes() {
 }
 
 #[test]
+fn restored_evidence_is_exact_and_once_not_a_live_publication() {
+    let ram = Resident::default();
+    let restored = TexturePlan { key: [17; 32], len: 4 };
+    let fresh = TexturePlan { key: [18; 32], len: 4 };
+    ram.install(restored.key, vec![1; 4], true);
+    ram.install(fresh.key, vec![2; 4], false);
+    assert!(!ram.take_restored_hit(&fresh));
+    let mut wrong = restored;
+    wrong.key[1] ^= 1;
+    assert!(!ram.take_restored_hit(&wrong));
+    wrong = restored;
+    wrong.len += 1;
+    assert!(!ram.take_restored_hit(&wrong));
+    assert!(ram.take_restored_hit(&restored));
+    assert!(!ram.take_restored_hit(&restored));
+}
+
+#[test]
 fn memory_and_backlog_remain_bounded() {
     let ram = Resident::default();
     assert!(ram.reserve(BUDGET));
@@ -92,7 +110,7 @@ fn memory_and_backlog_remain_bounded() {
         key: [1; 32],
         len: 4,
     };
-    ram.install(p.key, vec![1; 4]);
+    ram.install(p.key, vec![1; 4], false);
     assert_eq!(ram.lookup(&p), Err(Stop::Pressure));
     let (tx, rx) = mpsc::sync_channel(2);
     let w = Writer(tx);

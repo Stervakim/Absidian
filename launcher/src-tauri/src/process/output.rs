@@ -38,6 +38,8 @@ pub(crate) struct Output {
     pub(super) installation: crate::instance::Installation,
     pub(super) app: AppHandle,
     pub(super) log: File,
+    #[cfg(windows)]
+    pub(super) log_path: PathBuf,
     pub(super) status: Status,
     pub(super) history: Arc<Mutex<crate::diagnostics::History>>,
 }

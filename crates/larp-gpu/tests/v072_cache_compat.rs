@@ -1,7 +1,7 @@
 //! Release guard for v0.7.2 (eeb86ae). Run after building larp with the release DXC.
 //! Set VODKA_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
-//! A new executable still changes the manifest identity. These checks guard the
+//! A new unattested executable changes the manifest identity. A verified release recipe may be reused. These checks guard the
 //! formats and key inputs, not actual driver acceptance or a warm launch.
 
 use std::collections::BTreeMap;
@@ -33,10 +33,10 @@ fn disk_formats() {
         (SHADER, "CacheKey::for_version(id, 2, &input)"),
         (
             MANIFEST,
-            r#"const FILE_PREFIX: &str = "warm-manifest-v2-";"#,
+            r#"const FILE_PREFIX: &str = "abs-warm-v3-";"#,
         ),
         (MANIFEST, r#"const MAGIC: &[u8; 8] = b"VICMAN02";"#),
-        (MANIFEST, r#"const VERSION: &[u8] = b"warm-manifest-v2";"#),
+        (MANIFEST, r#"const VERSION: &[u8] = b"abs-warm-identity-v3";"#),
         (MANIFEST, "const IDENTITY: usize = 32;"),
         (MANIFEST, "const HEADER: usize = MAGIC.len() + IDENTITY;"),
         (MANIFEST, "const RECORD: usize = 32;"),
@@ -134,6 +134,8 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 
 #[test]
 fn pipeline_keys() {
+    // The new abs-warm-v3 namespace and receipt/adapter guards are intentionally not v0.7.2 keys.
+    // All subsequent pipeline, blob, shader and sampler encoding snapshots stay pinned.
     pin(
         "warm identity",
         [
@@ -144,7 +146,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "159820eaf15639f4ea4dfe516ba2e0de7b13000b628c250ab2c9b10a16fb04be",
+        "b1cafae403a2972bee517a4ba5241c382b19d78c0e9911fac256e07078cf22d4",
     );
     pin(
         "pipeline keys",

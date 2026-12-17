@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0
+
+- Combined the public 0.0.9A VRAM policy with the R12 core and launcher on Vodka 0.7.7. Windows Play uses alias sharing, eligible placed render targets and fresh 4 MiB copy heaps. Explicit zero overrides remain available.
+- Restored optional Texture Cache v2 warmup alongside R12 profiles, NTC collection and repair, Reflex fixes, local RT shadows, pipeline forecasting and Windows texture page decommit.
+- Enabled on-demand Windows updates from Stervakim/Absidian. A bundled copy of the warmup helper keeps upgrades from 0.0.9A functional when the updater leaves an older helper on disk.
+- Kept VSH5 translation and driver blob validation. The adapter-aware warm manifest has its own identity. The first run may need preparation.
+
 ## Absidian R12 (local)
 
 - Predict graphics pipelines using draw history and idle workers. Adapted from [Vodka #3914](https://github.com/skuza-oss/vodka/pull/3914) at `7cd128b1a561`.

@@ -92,10 +92,6 @@ pub(crate) fn prepare(title: [u8; 32]) -> &'static str {
         return "unsupported-title";
     }
     match LIVE.get_or_init(|| {
-        let mut h = blake3::Hasher::new_derive_key("Absidian CAV2 original BCn detile recipe 1");
-        h.update(&title);
-        h.update(blake3::hash(include_bytes!("../../../larp-formats/src/texture.rs")).as_bytes());
-        h.update(blake3::hash(include_bytes!("../texture.rs")).as_bytes());
         let store = Arc::new(super::local_cache()?);
         let (writer, worker) = spawn_writer(Arc::clone(&store), |r| match r {
             Ok(()) => report_first(&WRITES, "written"),
@@ -106,7 +102,7 @@ pub(crate) fn prepare(title: [u8; 32]) -> &'static str {
         Ok(Live {
             store,
             writer,
-            recipe: *h.finalize().as_bytes(),
+            recipe: super::recipe(title),
         })
     }) {
         Ok(_) => "ready",
@@ -274,9 +270,15 @@ unsafe fn fill_with(
         || Some(packed),
         |store, plan, out| store.ram.submit(&live.writer, plan, out),
     );
+    if ok && layout.desc.mips == 1 {
+        super::warm::receipt(plan.key);
+    }
     match use_ {
         Used::Original => {}
         Used::Hit => {
+            if layout.desc.mips == 1 && live.store.ram.take_restored_hit(&plan) {
+                super::warm::restored_hit(plan.key);
+            }
             live.store.ram.remember(&plan, layout, input, format);
             HIT_BYTES.fetch_add(len as u64, Relaxed);
             HIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);

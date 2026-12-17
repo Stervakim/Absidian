@@ -221,6 +221,7 @@ fn startup_recovery_is_separate_from_the_original_process_message() {
             total: None,
             startup_error: error,
             crash: None,
+            texture_cache_v2: None,
         })
         .unwrap();
         assert_eq!(status["message"], THROW);

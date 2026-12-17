@@ -475,6 +475,7 @@ function textureControls(launch) {
     config, boot: { defaultLaunch: {} }, launchFields, dualsenseFields, hdrSliderFields, renderSwitch,
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
     isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    updateChrome() {},
     saveConfig: async () => {},
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)

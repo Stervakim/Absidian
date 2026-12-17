@@ -787,6 +787,19 @@ fn placement_room() -> u64 {
     look.figures.map_or(0, |f| look.room(f))
 }
 
+/// A DXGI sample with no usable local budget is not a small card. Leave
+/// the latch unset so the next valid sample can classify this run. Never
+/// ask DXGI again after the decision, even if its reported budget moves.
+fn initial_tight_budget(fixed: &std::sync::OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
+    if let Some(&tight) = fixed.get() {
+        return tight;
+    }
+    match pressure_figures(sample()) {
+        Some(f) => *fixed.get_or_init(|| f.budget < SHARE_UNDER),
+        None => fixed.get().copied().unwrap_or(false),
+    }
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
@@ -802,10 +815,7 @@ pub(crate) fn share_pool() -> bool {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    ASKED.unwrap_or_else(|| initial_tight_budget(&BY_BUDGET, figures))
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -813,10 +823,7 @@ pub(crate) fn share_pool() -> bool {
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match TIGHT.get() {
-        Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
-    }
+    initial_tight_budget(&TIGHT, figures)
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -913,6 +920,19 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn initial_tight_class_waits_for_a_nonzero_budget_then_stops_sampling() {
+        for (budget, expected) in [(SHARE_UNDER - 1, true), (SHARE_UNDER, false), (16 * GIB, false)] {
+            let fixed = std::sync::OnceLock::new();
+            let card = |budget| Some(Figures { budget, system: budget, used: 0 });
+            assert!(!initial_tight_budget(&fixed, || None));
+            assert!(!initial_tight_budget(&fixed, || card(0)));
+            assert!(fixed.get().is_none());
+            assert_eq!(initial_tight_budget(&fixed, || card(budget)), expected);
+            assert_eq!(initial_tight_budget(&fixed, || panic!("queried after classification")), expected);
+        }
+    }
 
     #[test]
     fn zero_budget_skips_pressure_sampling_but_keeps_refusals() {

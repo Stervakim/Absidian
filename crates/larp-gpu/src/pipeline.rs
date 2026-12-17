@@ -1308,6 +1308,7 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod coverage;
 
 pub use host::compiler_guard::with_offline_shader;
 

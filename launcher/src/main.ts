@@ -56,7 +56,7 @@ import {
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
 import { el, formatTimestamp } from './render'
-import { ntcPhase, beginPreparation, finishPreparation } from './preparation'
+import { ntcPhase, beginPreparation, finishPreparation, preparationTextureResult } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
 import {
   app,
@@ -499,12 +499,14 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
     resetLiveMetrics(state.process.kind)
     if (state.process.kind === 'shaders') beginPreparation()
   }
+  const textureCacheV2 = !payload.active && payload.kind === 'shaders' ? preparationTextureResult(payload) : undefined
   const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
   if (!state.process.active) {
     state.stopping = false
     if (state.process.kind === 'shaders') {
       state.shaderStats.compileLimit = null
-      state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
+      const cancelledDuringV2 = textureCacheV2?.reason === 'cancelled' && state.shaderStats.newlyTranslated != null
+      state.shaderResult = { interrupted: (state.process.cancelled && !cancelledDuringV2) || state.process.failed, textureCacheV2 }
     }
     state.telemetry.startedAt = null
     const hasSummary = state.process.kind === 'shaders' && state.tab === 'Play' &&

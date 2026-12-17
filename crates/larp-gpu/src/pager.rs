@@ -2096,6 +2096,12 @@ fn add(i: usize, n: u64) {
 static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
 static REFUSED_FOR_SPACE: AtomicU64 = AtomicU64::new(0);
 
+/// Process-lifetime totals, read-only even before the title opens its
+/// pager. Reading these must not require access to the title's memory.
+pub(crate) fn refusal_totals() -> [u64; 2] {
+    [REFUSED_FOR_BUDGET.load(Relaxed), REFUSED_FOR_SPACE.load(Relaxed)]
+}
+
 fn refused_any() {
     REFUSED_FOR_SPACE.fetch_add(1, Relaxed);
 }

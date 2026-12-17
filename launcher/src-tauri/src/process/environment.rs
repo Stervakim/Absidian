@@ -205,6 +205,16 @@ pub(super) fn build(
         }
     }
     #[cfg(windows)]
+    for key in ["LARP_COMMITTED_RT_PLACED_TEST", "LARP_ALIAS_SHARE", "LARP_COPY_SLAB_SMALL", "LARP_MEM_LOG"] {
+        if kind == Kind::Play {
+            // Normal Play needs no script; retain an explicit 0 for A/B or recovery.
+            let off = std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("0"));
+            child.env(key, if off { "0" } else { "1" });
+        } else {
+            child.env_remove(key);
+        }
+    }
+    #[cfg(windows)]
     if kind == Kind::Play {
         child.env("ABSIDIAN_NTC", &config.launch.ntc_mode);
         child.env("ABSIDIAN_PERF_PROFILE", &config.launch.performance_profile);

@@ -1668,6 +1668,9 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     }
     let given = texture_maker().map_or(Given::Stopped, |maker| maker.give(TextureJob::Early(hosted.clone())));
     if given != Given::Queued {
+        if given == Given::Full {
+            crate::hostmem::note_early(crate::hostmem::Early::QueueFull);
+        }
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
@@ -1693,6 +1696,7 @@ fn make_early(hosted: Arc<Hosted>) {
     let making = MAKING.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let _making = Making;
     if crate::texevents::early_undrained().0 + making > EARLY_MOST {
+        crate::hostmem::note_early(crate::hostmem::Early::UndrainedLimit);
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;

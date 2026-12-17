@@ -30,7 +30,7 @@ function actionbar(): string {
       <div class="action-menu" popover id="launch-menu" role="group" aria-label="${tx('More launch options')}">
         <button type="button" data-process="play">${icons.play}<span id="launch-now">${tx('Play now (may stutter)')}</span></button>
         <button type="button" data-action="prepare-play" id="prepare-play">${icons.shaders}${tx('Prepare & play')}</button>
-        <button type="button" data-process="shaders">${icons.shaders}${tx('Prepare shaders only')}</button>
+        <button type="button" data-process="shaders">${icons.shaders}<span id="prepare-shaders-label">${tx('Prepare shaders only')}</span></button>
         <button type="button" data-jump-settings="game">${icons.settings}${tx('Launch options')}</button>
         <button type="button" data-tab="Mods">${icons.mods}${tx('Mods')}</button>
       </div>
@@ -96,6 +96,10 @@ function updateActionbar(): void {
   more.disabled = blocked
   more.classList.toggle('primary', !main.disabled)
   if (active) el('launch-menu')?.hidePopover()
+  const prep = el('prepare-shaders-label')
+  if (prep) prep.textContent = state.config.launch?.textureCacheV2
+    ? getLanguage() === 'ru' ? 'Подготовить шейдеры и кэш текстур v2' : 'Prepare shaders and Texture Cache v2'
+    : t('Prepare shaders only')
   const now = el('launch-now')
   if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
   el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)

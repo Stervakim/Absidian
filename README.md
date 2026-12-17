@@ -1,22 +1,22 @@
 ![Absidian · Windows x64](.github/assets/absidian.webp)
 
 <p align="center">
-  <strong>English</strong>　·　<a href="README.ru.md">Русский</a>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta">Download 0.0.9 Beta</a>　·　<a href="tools/ntc/">NTC tools</a>　·　<a href="LICENSE">GPL-3.0</a>
+  <strong>English</strong>　·　<a href="README.ru.md">Русский</a>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.1.0">Download 0.1.0</a>　·　<a href="tools/ntc/">NTC tools</a>　·　<a href="LICENSE">GPL-3.0</a>
 </p>
 
-**Absidian R12** pairs the Windows x64 0.0.9 Beta launcher with our 0.7.7 NTC engine for GTA VI compatibility. Track texture coverage as you play, tune graphics against a VRAM estimate and manage saves, mods and diagnostics from one window.
+**Absidian 0.1.0** pairs the Windows x64 0.1.0 launcher with our 0.7.7 NTC engine for GTA VI compatibility. Track texture coverage as you play, tune graphics against a VRAM estimate and manage saves, mods and diagnostics from one window.
 
 ![Absidian Play screen with NTC coverage, graphics controls and the shortcut to the portable index](.github/assets/launcher-en.png)
 
 *The screenshot uses simulated hardware and collection data. Your counter will show your own progress.*
 
-## Local build R12
+## Update from 0.0.9A
 
-Use the [local build instructions](ABSIDIAN.ru.md). Select a performance profile in Advanced settings. The extended HID effects are opt-in. The local pair is protected from release updates.
+Close the game, choose **Updates** and confirm the restart. Play enables all three 0.0.9A memory options. Older private R12 launchers require a one-time manual installation. See the [Russian guide](ABSIDIAN.ru.md).
 
-## Published 0.0.9 Beta (separate build)
+## First installation
 
-1. Download **absidian-win64.zip** from [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta). Extract the entire archive into a new writable folder. Keep your previous installation until you have verified your saves.
+1. Download **absidian-win64.zip** from [Releases](https://github.com/Stervakim/Absidian/releases/tag/v0.1.0). Extract the entire archive into a new writable folder. Keep your previous installation until you have verified your saves.
 2. Run **AbsidianLauncher.exe** from the new archive. The game core is **Absidian.exe**. Older 0.0.8 Beta downloads may still use the legacy launcher filename. Select your own game folder, check components under **System** and prepare shaders.
 3. Use **Saves** to import your progress. Back up your data before moving it. If you copy an existing configuration, check its paths in **Settings → Folders**.
 

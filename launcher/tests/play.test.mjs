@@ -10,7 +10,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 const names = ['ntcPhase', 'getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
-  'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
+  'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying', 'preparationTextureResult', 'textureWarmLabel', 'textureWarmResult',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
@@ -368,4 +368,62 @@ test('N05 presets describe, write and match the effective values with pinned fra
     assert.equal(s.settingValue('frame_generation'), '2x')
     assert.match(feedback.at(-1), /2×/)
   }
+})
+
+test('combined preparation needs a separate successful V2 result and the same destination', () => {
+  for (const [phase, moved, expected] of [[undefined, false, false], ['error', false, false],
+    ['unavailable', false, false], ['complete', true, false], ['complete', false, true]]) {
+    const s = fixture()
+    s.config.launch.textureCacheV2 = true
+    s.config.paths.textureCacheV2Dir = 'D:/Demo'
+    s.beginPreparation()
+    s.setPlayWhenDone(true)
+    s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+    const warm = phase ? { phase, prepared: 2, reused: 1, skipped: 3 } : undefined
+    s.process = { kind: 'shaders', active: false, textureCacheV2: warm }
+    const result = s.preparationTextureResult(s.process)
+    assert.equal(result.phase, phase ?? 'unavailable')
+    if (!phase) {
+      assert.match(s.textureWarmResult(result, 'en'), /not confirmed/)
+      assert.match(s.textureWarmResult(result, 'ru'), /не подтверждена/)
+    }
+    if (moved) s.config.paths.textureCacheV2Dir = 'E:/Demo'
+    assert.equal(s.finishPreparation(), expected)
+    assert.equal(s.shadersReady(), expected)
+  }
+  const s = fixture()
+  s.beginPreparation()
+  assert.equal(s.preparationTextureResult({ kind: 'shaders', active: false }), undefined)
+})
+
+test('the V2 phase uses its own counts in the shared progress bar and preserves shader counters', () => {
+  const s = fixture()
+  for (const id of ['shader-msg', 'shader-pct', 'shader-eta', 'shader-c-translated', 'texture-warm-result']) s.elements[id] = {}
+  s.process = { kind: 'shaders', active: true, done: 5, total: 5, textureCacheV2: { phase: 'preparing', done: 3, total: 4 } }
+  s.getLanguage = () => 'ru'
+  s.updateShaderDrawer()
+  assert.equal(s.elements['shader-msg'].textContent, 'Подготовка кэша текстур v2')
+  assert.equal(s.elements['shader-pct'].textContent, '75%')
+  assert.equal(s.elements['shader-c-translated'].textContent, '5 / 5')
+  assert.match(s.elements['shader-eta'].textContent, /3 \/ 4$/)
+  s.shaderResult = { interrupted: false, textureCacheV2: { phase: 'complete', prepared: 2, reused: 4, skipped: 1 } }
+  s.process.active = false
+  s.getLanguage = () => 'en'
+  s.updateShaderDrawer()
+  assert.match(s.elements['texture-warm-result'].textContent, /Written: 2, reused: 4, skipped: 1/)
+})
+
+test('the existing preparation action gets a combined label only while V2 is enabled', () => {
+  const s = fixture()
+  for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after', 'prepare-shaders-label']) {
+    s.elements[id] = { classList: { toggle() {} } }
+  }
+  s.updateActionbar()
+  assert.equal(s.elements['prepare-shaders-label'].textContent, 'Prepare shaders only')
+  s.config.launch.textureCacheV2 = true
+  s.updateActionbar()
+  assert.equal(s.elements['prepare-shaders-label'].textContent, 'Prepare shaders and Texture Cache v2')
+  s.getLanguage = () => 'ru'
+  s.updateActionbar()
+  assert.equal(s.elements['prepare-shaders-label'].textContent, 'Подготовить шейдеры и кэш текстур v2')
 })

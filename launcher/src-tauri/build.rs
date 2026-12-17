@@ -57,6 +57,20 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
     let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
     println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
+    // Older launchers replace just the two main programs during an update.
+    // Ship the matching warmup helper inside the launcher as well.
+    println!("cargo:rerun-if-env-changed=ABSIDIAN_WARM_HELPER");
+    let helper = env::var_os("ABSIDIAN_WARM_HELPER").map(|path| {
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path).expect("read ABSIDIAN_WARM_HELPER");
+        let stamp = format!("VODKA-BUILD-ID:{};", id.as_ref().expect("missing build ID"));
+        assert!(bytes.starts_with(b"MZ") && bytes.len() < 16 * 1024 * 1024
+            && bytes.windows(stamp.len()).any(|s| s == stamp.as_bytes()), "wrong warmup helper build");
+        bytes
+    }).unwrap_or_default();
+    let dest = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("absidian-warm.bin");
+    fs::write(dest, helper).expect("write warmup image");
     emit_shipped_shaders();
     tauri_build::build();
 }

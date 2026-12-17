@@ -12,6 +12,7 @@ const EMPTY: usize = 256;
 struct Entry {
     key: Digest,
     bytes: Vec<u8>,
+    restored_hit: AtomicBool,
     mirror: OnceLock<Option<Mirror>>,
 }
 pub(super) struct Resident {
@@ -44,7 +45,7 @@ impl Resident {
             })
             .is_ok()
     }
-    fn install(&self, key: Digest, bytes: Vec<u8>) {
+    fn install(&self, key: Digest, bytes: Vec<u8>, restored_from_disk: bool) {
         self.slots[key[0] as usize].get_or_init(|| {
             if !self.reserve(bytes.capacity()) {
                 return Err(Stop::Pressure);
@@ -52,6 +53,7 @@ impl Resident {
             Ok(Entry {
                 key,
                 bytes,
+                restored_hit: AtomicBool::new(restored_from_disk),
                 mirror: OnceLock::new(),
             })
         });
@@ -96,6 +98,12 @@ impl Resident {
             Some(Ok(e)) if e.bytes.len() != p.len => Err(Stop::Corrupt),
             Some(Ok(e)) => Ok(Some(&e.bytes)),
         }
+    }
+    // Called only after these rows were used in a real fill, never on restore alone.
+    pub(super) fn take_restored_hit(&self, p: &TexturePlan) -> bool {
+        matches!(self.slots[p.key[0] as usize].get(),
+            Some(Ok(entry)) if entry.key == p.key && entry.bytes.len() == p.len
+                && entry.restored_hit.swap(false, Ordering::Relaxed))
     }
     // A selector is only a hint. Reuse requires equality of the complete
     // layout and every authored source byte, even on a selector collision.
@@ -257,7 +265,7 @@ impl Store {
             .read(&format!("{slot:02x}.seg"), len)?
             .ok_or(Stop::Corrupt)?;
         record::checked_payload(&idx, &bytes, digest)?;
-        self.ram.install(key, bytes);
+        self.ram.install(key, bytes, true);
         Ok(())
     }
     pub(super) fn restore(&self) {
@@ -270,7 +278,7 @@ impl Store {
     }
     pub(super) fn publish(&self, plan: &TexturePlan, bytes: Vec<u8>) -> Result<(), Stop> {
         self.put(plan, &bytes)?;
-        self.ram.install(plan.key, bytes);
+        self.ram.install(plan.key, bytes, false);
         Ok(())
     }
 }

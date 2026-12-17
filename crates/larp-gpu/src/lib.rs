@@ -35,6 +35,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 pub mod heapfeed;
 mod heappass;
@@ -46,6 +47,8 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 #[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
 mod mip_cache_v2;
+#[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+pub use mip_cache_v2::warm as texture_cache_v2_warm;
 pub mod mips;
 #[cfg(feature = "ntc-onload")]
 pub mod ntc;

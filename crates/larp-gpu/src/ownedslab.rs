@@ -28,6 +28,9 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// Legacy and system memory heap capacity.
 const HEAP: u64 = 16 << 20;
+// Absidian 0.0.9A (adapted from Vodka f6426ea6): only use fresh offsets in
+// separate 4 MiB local heaps. Keep the 0.7.7 allocation and budget guards.
+const SMALL_HEAP: u64 = 4 << 20;
 /// Maximum size eligible for placement.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -109,6 +112,8 @@ const CLASSES: usize = (LARGEST / ALIGN) as usize;
 enum Kind {
     Shared,
     Legacy,
+    SmallOwned,
+    SmallUploaded,
     Owned,
     Uploaded,
 }
@@ -117,6 +122,8 @@ impl Kind {
     fn bin(self, bytes: u64) -> usize {
         match self {
             Self::Shared | Self::Legacy => 0,
+            Self::SmallOwned => CLASSES * 2,
+            Self::SmallUploaded => CLASSES * 2 + 1,
             Self::Owned => (bytes / ALIGN - 1) as usize,
             Self::Uploaded => CLASSES + (bytes / ALIGN - 1) as usize,
         }
@@ -127,6 +134,7 @@ impl Kind {
         if matches!(self, Self::Legacy | Self::Shared) {
             return HEAP;
         }
+        if matches!(self, Self::SmallOwned | Self::SmallUploaded) { return SMALL_HEAP; }
         let slots = if slack >= 128 << 20 { 2 } else if slack >= 64 << 20 { 4 } else { 8 };
         bytes * slots.min((2 << 20) / bytes)
     }
@@ -151,12 +159,12 @@ impl<H: Clone> Now<H> {
 
 struct Slabs<H> {
     counts: &'static Counts,
-    bins: [Option<Now<H>>; CLASSES * 2],
+    bins: [Option<Now<H>>; CLASSES * 2 + 2],
 }
 
 impl<H> Slabs<H> {
     const fn new(counts: &'static Counts) -> Self {
-        Self { counts, bins: [const { None }; CLASSES * 2] }
+        Self { counts, bins: [const { None }; CLASSES * 2 + 2] }
     }
 }
 
@@ -570,7 +578,31 @@ fn enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
 }
 
+fn small_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = small_layout(std::env::var("LARP_COPY_SLAB_SMALL").ok().as_deref());
+        tracing::info!(enabled, "perf: fresh 4 MiB producer-separated copy heaps (LARP_COPY_SLAB_SMALL)");
+        enabled
+    })
+}
+
+fn small_layout(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn copy_kind(kind: Kind, small: bool, bins: bool) -> Kind {
+    match kind {
+        Kind::Shared => Kind::Shared,
+        Kind::Owned if small => Kind::SmallOwned,
+        Kind::Uploaded if small => Kind::SmallUploaded,
+        _ if bins => kind,
+        _ => Kind::Legacy,
+    }
+}
+
 fn reuse_enabled() -> bool {
+    if small_enabled() { return false; }
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB_REUSE", "reuse freed copy-slab slots")
 }
@@ -592,7 +624,7 @@ pub(crate) fn log_mode() {
 }
 
 fn local_place(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
-    let kind = if bins_enabled() { kind } else { Kind::Legacy };
+    let kind = copy_kind(kind, small_enabled(), bins_enabled());
     let gate = budget_gate_enabled();
     place_owned(&SLABS, size, enabled(), kind, |cap| growth_allowed(gate, cap, crate::cardmem::may_grow), |cap| make(false, cap))
 }
@@ -1281,3 +1313,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ownedslab/small_tests.rs"]
+mod small_tests;

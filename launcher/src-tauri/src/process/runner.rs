@@ -47,6 +47,7 @@ impl Status {
             cancelled: false,
             startup_error: None,
             crash: None,
+            texture_cache_v2: None,
         }
     }
 }
@@ -172,15 +173,18 @@ impl Runner {
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");
+        let log_path = logs.join("launcher.log");
         fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs.join("launcher.log"))?;
+            .open(&log_path)?;
         let mut output = Output {
             installation,
             app,
             log,
+            #[cfg(windows)]
+            log_path,
             history: self.history.clone(),
             status: Status::starting(kind),
         };
@@ -367,7 +371,22 @@ impl Runner {
             let fallback = planned(ctx, config, root, kind, true)?;
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
+            #[cfg(windows)]
+            if config.launch.texture_cache_v2 {
+                output.status.texture_cache_v2 = Some(texture_warm::Status::unavailable("legacy-shader-mode"));
+            }
             return Ok(report);
+        }
+        #[cfg(windows)]
+        if kind == Kind::Shaders && config.launch.texture_cache_v2 {
+            if report.exit.success()
+                && !report.diagnostics.preparation.outcome(&config.launch.prepare_mode).0
+                && self.check_cancelled().is_ok()
+            {
+                texture_warm::run(self, config, root, output)?;
+            } else {
+                output.status.texture_cache_v2 = Some(texture_warm::Status::unavailable("shaders-not-prepared"));
+            }
         }
         Ok(report)
     }

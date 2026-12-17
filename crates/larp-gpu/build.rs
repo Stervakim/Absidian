@@ -43,7 +43,15 @@ fn compile_private_ntc620() {
         .include(temp).file("stable_ntc/context.cpp").compile("abcent_ntc620_bridge");
 }
 
+mod warm_sources;
+
 fn main() {
+    warm_sources::configure();
+    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
+    let id = std::env::var("VODKA_BUILD_ID").unwrap_or_default();
+    assert!(id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid build identity for the archive helper");
+    println!("cargo:rustc-env=CAV2_HELPER_BUILD_ID={id}");
     compile_private_ntc620();
     println!("cargo:rerun-if-changed=d3d12ma");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

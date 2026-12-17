@@ -1,3 +1,4 @@
+import type { TextureCacheWarmStatus } from './types'
 import type { DiagnosticStatus } from './api/diagnostics'
 import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
@@ -101,7 +102,7 @@ class LauncherState {
   lookKeysOpen = false
   telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
   shaderStats = new ShaderStats()
-  shaderResult: { interrupted: boolean; notice?: LauncherState['notice'] } | undefined
+  shaderResult: { interrupted: boolean; textureCacheV2?: TextureCacheWarmStatus; notice?: LauncherState['notice'] } | undefined
   mods: ModList | undefined
   modsBusy = false
   modsRequest = 0

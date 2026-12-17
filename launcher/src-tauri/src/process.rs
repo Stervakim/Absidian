@@ -40,6 +40,7 @@ mod plan;
 pub(crate) use plan::export_playtest_plan;
 use plan::*;
 mod preparation;
+mod texture_warm;
 use preparation::*;
 #[cfg(windows)]
 mod ntc;
@@ -79,6 +80,8 @@ struct Status {
     cancelled: bool,
     startup_error: Option<StartupError>,
     crash: Option<crash::Crash>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    texture_cache_v2: Option<texture_warm::Status>,
 }
 
 #[derive(Serialize, Clone)]

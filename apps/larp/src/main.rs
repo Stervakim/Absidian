@@ -77,10 +77,13 @@ fn tune_allocator() {
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
+// Public label for this core-only release; the launcher/helper pairing stamp stays unchanged.
+const CORE_RELEASE: &str = "0.0.9A";
+
 #[derive(Parser)]
 #[command(
     name = "vodka",
-    version,
+    version = CORE_RELEASE,
     about = "VODKA — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
@@ -354,6 +357,7 @@ fn main() -> Result<()> {
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        core_revision = CORE_RELEASE,
         build = std::hint::black_box(BUILD_ID),
         "vodka build"
     );

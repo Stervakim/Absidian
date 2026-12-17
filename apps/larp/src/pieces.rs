@@ -295,7 +295,14 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        // A non-indexed drawable has vertex data but no source of index counts.
+        let indices = if packed != 0 {
+            (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3)
+        } else if ib != 0 {
+            get::<u32>(ib + 8)
+        } else {
+            0
+        };
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
@@ -531,4 +538,58 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     larp_hle::rootsize::hooked();
     Ok(())
+}
+
+#[cfg(test)]
+mod bvh_index_tests {
+    use super::{bvh_geometry, get, put};
+
+    // Construct only the referenced fields of a valid drawable in owned storage.
+    fn descriptor(have_indices: bool, have_packed: bool) -> (u32, u64, u8) {
+        let mut geom = [0u8; 0x48];
+        let mut vertices = [0u8; 0x48];
+        let mut format = [0u8; 0x140];
+        let mut ordinary = [0u8; 0x40];
+        let mut packed = [0u8; 0x10];
+        let mut backing = [0u8; 0x40];
+        let mut dst = [0u8; 48];
+        let g = geom.as_mut_ptr() as usize;
+        let v = vertices.as_mut_ptr() as usize;
+        let f = format.as_mut_ptr() as usize;
+        let i = ordinary.as_mut_ptr() as usize;
+        let p = packed.as_mut_ptr() as usize;
+        let b = backing.as_mut_ptr() as usize;
+        let out = dst.as_mut_ptr() as usize;
+        // SAFETY: every nonzero pointer above names a live array with room for its fields.
+        unsafe {
+            put(g + 8, v);
+            put(v + 0x40, f);
+            if have_indices {
+                put(g + 0x10, i);
+                put(i + 8, 24u32);
+                put(i + 0xC, 4u16);
+                put(i + 0x38, 0x2000u64);
+            }
+            if have_packed {
+                put(g + 0x40, p);
+                put(p, b);
+                put(p + 0xA, (1u32 << 31) | 3);
+                put(b + 0x38, 0x4000u64);
+            }
+            assert_eq!(bvh_geometry(out, g, 0, 0), 0);
+            (get(out + 0x20), get(out + 0x10), get(out + 0x19))
+        }
+    }
+
+    #[test]
+    fn drawable_without_indices_produces_an_empty_index_description() {
+        assert_eq!(descriptor(false, false), (0, 0, 0x39));
+    }
+
+    #[test]
+    fn ordinary_and_packed_drawables_keep_counts_formats_and_addresses() {
+        assert_eq!(descriptor(true, false), (24, 0x2000, 0x2A));
+        assert_eq!(descriptor(false, true), (9, 0x4000, 0x35));
+        assert_eq!(descriptor(true, true), (9, 0x4000, 0x35));
+    }
 }

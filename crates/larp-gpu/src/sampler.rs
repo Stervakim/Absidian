@@ -29,7 +29,12 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Two anisotropic-point axes at one tap reduce to point min/mag.
+        // Leave mip selection and comparison/min/max reduction to their normal paths.
+        let aniso = match (self.min, self.mag, self.anisotropy) {
+            (2, 2, 0 | 1) => false,
+            _ => self.mag >= 2 || self.min >= 2,
+        };
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -160,6 +165,44 @@ mod tests {
                 words[11] = bias.to_bits();
                 assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
             }
+        }
+    }
+
+    #[test]
+    fn one_sample_point_axes_keep_mips_and_reduction() {
+        let mut words = [0u32; 27];
+        words[1] = 2;
+        words[2] = 2;
+        words[9] = 1.0_f32.to_bits();
+        words[10] = 7.0_f32.to_bits();
+        for taps in [0, 1] {
+            words[13] = taps;
+            for (mode, compare, reduction) in [(0, 1, 0), (0, 4, 1), (1, 4, 2), (2, 4, 3)] {
+                words[5] = mode;
+                words[16] = compare;
+                for mip in 0..=2 {
+                    words[3] = mip;
+                    let desc = console(&words);
+                    assert_eq!(desc.Filter.0, reduction * 128 + i32::from(mip == 2));
+                    assert_eq!(desc.MaxAnisotropy, 1);
+                    assert_eq!(desc.ComparisonFunc.0, compare as i32);
+                    assert_eq!((desc.MinLOD, desc.MaxLOD), (1.0, if mip == 0 { 1.0 } else { 7.0 }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anisotropic_mixed_axes_and_multi_sample_paths_are_unchanged() {
+        let mut words = [0u32; 27];
+        words[3] = 1;
+        for (mag, min, taps) in [(3, 2, 1), (2, 3, 1), (0, 2, 1), (2, 0, 1), (2, 2, 2), (2, 2, 32)] {
+            words[1] = mag;
+            words[2] = min;
+            words[13] = taps;
+            let desc = console(&words);
+            assert_eq!(desc.Filter.0, 0x55);
+            assert_eq!(desc.MaxAnisotropy, taps.clamp(1, 16));
         }
     }
 }

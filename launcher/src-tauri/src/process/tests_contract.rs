@@ -62,6 +62,10 @@ fn shared() -> Env {
 fn play() -> Env {
     let mut env = shared();
     env.extend([
+        ("LARP_COMMITTED_RT_PLACED_TEST", "1"),
+        ("LARP_ALIAS_SHARE", "1"),
+        ("LARP_COPY_SLAB_SMALL", "1"),
+        ("LARP_MEM_LOG", "1"),
         ("ABSIDIAN_NTC", "off"),
         ("ABSIDIAN_PERF_PROFILE", "balanced"),
         ("ABSIDIAN_DS_EFFECTS", "0"),
@@ -127,6 +131,24 @@ fn default_play_command() {
     );
     assert!(config.paths.game_dir.join("bindings.ini").is_file());
     assert!(config.paths.cache_dir.join("shaders").is_dir());
+}
+
+#[test]
+fn explicit_vram_control_is_honored_without_turning_off_other_play_defaults() {
+    isolated(
+        |child, _| { child.env("LARP_ALIAS_SHARE", "0"); },
+        |root| {
+            let config = fixture(root);
+            let mut expected = play();
+            expected.insert("LARP_ALIAS_SHARE", "0");
+            let child = action(&config, root, Kind::Play, false);
+            let actual: BTreeMap<_, _> = child.get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?))).collect();
+            for key in ["LARP_ALIAS_SHARE", "LARP_COPY_SLAB_SMALL", "LARP_COMMITTED_RT_PLACED_TEST", "LARP_MEM_LOG"] {
+                assert_eq!(actual.get(key), expected.get(key));
+            }
+        },
+    );
 }
 
 #[test]
@@ -313,6 +335,10 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     assert!(!root.join(MFG_UI_INI).exists());
 
     expected.extend([
+        ("LARP_COMMITTED_RT_PLACED_TEST", "1"),
+        ("LARP_ALIAS_SHARE", "1"),
+        ("LARP_COPY_SLAB_SMALL", "1"),
+        ("LARP_MEM_LOG", "1"),
         ("ABSIDIAN_NTC", "collect"),
         ("ABSIDIAN_PERF_PROFILE", "smooth"),
         ("ABSIDIAN_DS_EFFECTS", "1"),
@@ -557,6 +583,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
+    COMMITTED_RT_PLACED_TEST ALIAS_SHARE COPY_SLAB_SMALL MEM_LOG
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
@@ -663,6 +690,7 @@ fn process_status_and_batched_log_payloads() {
         cancelled: false,
         startup_error: None,
         crash: None,
+        texture_cache_v2: None,
     };
     assert_eq!(
         to_value(&status).unwrap(),

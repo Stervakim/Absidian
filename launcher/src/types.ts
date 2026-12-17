@@ -188,7 +188,18 @@ export interface Hardware {
   os: string
 }
 
+export interface TextureCacheWarmStatus {
+  phase: 'preparing' | 'complete' | 'error' | 'unavailable'
+  done?: number | null
+  total?: number | null
+  prepared?: number | null
+  reused?: number | null
+  skipped?: number | null
+  reason?: string | null
+}
+
 export interface ProcessStatus {
+  textureCacheV2?: TextureCacheWarmStatus | null
   kind: ProcessKind
   active: boolean
   message: string

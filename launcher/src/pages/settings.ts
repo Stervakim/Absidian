@@ -78,6 +78,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
+  if (key === 'textureCacheV2') views.updateChrome()
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {

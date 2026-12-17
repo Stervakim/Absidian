@@ -1,5 +1,5 @@
 //! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
+//! same verified pipeline identity, the name of its blob on disk (`super::blobs::name`), so that a
 //! start after the first passes over a pipeline made only for its blob
 //! (`super::make`, `Pending::make`) without translating its shaders or
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
@@ -11,7 +11,7 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
+//! verified release recipe or exact executable (translator, root signatures, host description of the
 //! state), the translation's settings ([`translation_settings`]), the
 //! screen effects left out (`crate::shader_cache::postfx_asked`), the
 //! shader replacements, the static samplers' places (`super::samplers`), the
@@ -22,7 +22,7 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! Each `warm-manifest-v2-<identity>.bin` beside the blobs holds [`MAGIC`], the
+//! Each `abs-warm-v3-<identity>.bin` beside the blobs holds [`MAGIC`], the
 //! identity (32 bytes), then records in strictly increasing key order. Each
 //! record pairs a 16-byte title pipeline key with a 16-byte blob name. The
 //! final 32 bytes are the BLAKE3 digest of the header and all records. A
@@ -45,13 +45,13 @@ use std::sync::{Mutex, Once, OnceLock};
 
 use larp_shader::emit::Strips;
 
-const FILE_PREFIX: &str = "warm-manifest-v2-";
+const FILE_PREFIX: &str = "abs-warm-v3-";
 /// Keep a few configurations across upgrades without accumulating a file per executable forever.
 const KEEP_MANIFESTS: usize = 8;
 const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v2";
+const VERSION: &[u8] = b"abs-warm-identity-v3";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
@@ -132,7 +132,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
-    "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
+    "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_COPY_SLAB_SMALL", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -161,10 +161,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_WARM_AUDIT",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where some render targets' memory comes from (#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_SUBMIT_AHEAD",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
@@ -422,7 +427,7 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// without one). An unattested build hashes its executable on the calling thread.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -511,6 +516,39 @@ fn active() -> Option<&'static Loaded> {
     MANIFEST.get().filter(|loaded| {
         loaded.generation == larp_shader::emit::settings_generation() && crate::shader_cache::warm_index_allowed()
     })
+}
+
+/// Observe the first 32 sorted keys of the previous-draw set (not all possible pipelines).
+/// One background snapshot, independent of the warm worker. Never repairs entries, touches
+/// cache mtimes, changes skip policy, or imports manifests from other builds.
+pub(super) fn audit_previous(keys: &'static std::collections::HashSet<String>) {
+    static AUDIT: Once = Once::new();
+    AUDIT.call_once(|| {
+        if !std::env::var("LARP_WARM_AUDIT").is_ok_and(|s| s.trim()=="1") { return; }
+        if keys.is_empty() { tracing::info!("PSO coverage: no previous draws, nothing to verify"); return; }
+        if let Err(e) = std::thread::Builder::new().name("abs-cache-audit".into()).spawn(move || {
+            use super::coverage::{probe,Status::*};
+            let Some(dir) = super::blobs::entries_dir() else { return };
+            let Some(id) = MANIFEST.get().map(|m| m.identity) else { tracing::info!("PSO coverage: manifest inactive (off/lazy/unavailable), no disk scan"); return };
+            // Open and validate a bounded, persisted snapshot; never call load_from (which touches mtime).
+            let path=manifest_path(dir,&id);
+            let f=match File::open(path) { Ok(f)=>f,Err(e)=> { tracing::info!(error=%e, prior_draws=keys.len(), "PSO coverage: no readable current manifest");return; } };
+            const LIMIT:u64=8*1024*1024;
+            if !f.metadata().is_ok_and(|m|m.is_file() && m.len()<=LIMIT) {tracing::info!("PSO coverage: manifest not sampled (size/type)");return;}
+            let mut raw=Vec::new();
+            if f.take(LIMIT+1).read_to_end(&mut raw).is_err() || raw.len() as u64>LIMIT {tracing::info!("PSO coverage: manifest unreadable or over budget");return;}
+            let Some(entries)=decode(&raw,&id) else {tracing::info!("PSO coverage: manifest failed checksum/format/identity");return;};
+            let mut selected=std::collections::BTreeSet::new();
+            for key in keys {selected.insert(key); if selected.len()>32 {selected.pop_last();}}
+            let mut left=2*1024*1024;
+            let (mut verified,mut missing,mut damaged,mut unreadable,mut deferred,mut unlisted)=(0,0,0,0,0,0);
+            for key in &selected {
+                let Some(name)=hex16(key).and_then(|k|entries.get(&k)) else {unlisted+=1;continue};
+                match probe(dir,&to_hex(name),&mut left) { Verified=>verified+=1,Missing=>missing+=1,Damaged=>damaged+=1,Unreadable=>unreadable+=1,Deferred=>deferred+=1 }
+            }
+            tracing::info!(prior_draws=keys.len(), sampled=selected.len(), verified, missing, damaged, unreadable, deferred, unlisted, "PSO coverage: persisted blob checksums for known draws (not driver acceptance)");
+        }) {tracing::debug!(error=%e, "PSO coverage worker unavailable");}
+    });
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -767,9 +805,9 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
+    /// Tagged build recipe (only explicitly attested public builds); exact exe digest otherwise.
+    exe: [u8; 32], // tagged release recipe, or exact executable hash for other recipes
+    adapter: Vec<u8>,
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
@@ -799,6 +837,7 @@ impl Parts {
         part(VERSION);
         part(&self.dir);
         part(&self.exe);
+        part(&self.adapter);
         part(&self.translation);
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
@@ -819,7 +858,7 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
+    let exe = match build_identity() {
         Ok(exe) => exe,
         Err(e) => {
             tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
@@ -828,10 +867,11 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     };
     // Key the same active shadow variant as the pipeline workers. Without a
     // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
+    let adapter = crate::host::host()?.warm_adapter_key()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
+        adapter,
         translation: translation_settings(),
         // The settings file is read before the title runs (`larp_hle::settings::load`),
         // so before its first pipeline loads the manifest (`make::listed`).
@@ -840,7 +880,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
-        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        modules: [module("d3d12.dll", true)?, module("D3D12Core.dll", false)?],
         env: blob_env(std::env::vars_os()),
     };
     Some(parts.identity())
@@ -856,6 +896,17 @@ fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> 
     larp_shader::emit::settings_hash(settings)
 }
 
+fn build_identity() -> io::Result<[u8; 32]> {
+    let recipe = env!("ABSIDIAN_PIPELINE_RECIPE");
+    let mut h = blake3::Hasher::new();
+    if let Ok(id) = blake3::Hash::from_hex(recipe) {
+        h.update(b"public-recipe-v1"); h.update(id.as_bytes());
+    } else {
+        h.update(b"exact-exe-v1"); h.update(&exe_hash()?);
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
 fn exe_hash() -> io::Result<[u8; 32]> {
     let file = File::open(std::env::current_exe()?)?;
     let mut hash = blake3::Hasher::new();
@@ -865,7 +916,7 @@ fn exe_hash() -> io::Result<[u8; 32]> {
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
 /// is not loaded.
-fn module(name: &str) -> Vec<u8> {
+fn module(name: &str, required: bool) -> Option<Vec<u8>> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const ROOM: usize = 32_768;
@@ -875,14 +926,13 @@ fn module(name: &str) -> Vec<u8> {
     let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
     if handle.is_null() {
         out.extend_from_slice(b": not loaded");
-        return out;
+        return (!required).then_some(out);
     }
     let mut path = vec![0u16; ROOM];
     // SAFETY: a module's handle and a buffer of the length given.
     let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
     let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
-        out.extend_from_slice(b": no path");
-        return out;
+        return None;
     };
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
@@ -892,12 +942,9 @@ fn module(name: &str) -> Vec<u8> {
             out.push(1);
             out.extend_from_slice(&identity);
         }
-        Err(e) => {
-            out.push(0);
-            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
-        }
+        Err(_) => return None,
     }
-    out
+    Some(out)
 }
 
 /// The bytes of the file at `path`, hashed: a replaced module changes this
@@ -959,6 +1006,7 @@ mod tests {
         Parts {
             dir: b"F:/cache/pipelines/blobs".to_vec(),
             exe: [1; 32],
+            adapter: vec![4, 5],
             translation: [2; 32],
             postfx: Strips::default(),
             diagnostics: false,
@@ -985,9 +1033,10 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
+            ("adapter or driver", |p| p.adapter.push(6)),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("depth of field left out", |p| p.postfx.dof = true),
             ("vignette left out", |p| p.postfx.vignette = true),
@@ -1075,7 +1124,7 @@ mod tests {
             "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS", "LARP_FORECAST_PIPELINES",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
-            "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
+            "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_COPY_SLAB_SMALL", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_CPU_PROFILE", "LARP_THIN_BOOST", "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DSTORAGE_YIELD_MS", "LARP_HEAP_PASS_HELPERS", "LARP_SUBMIT_MERGE",
@@ -1204,6 +1253,26 @@ mod tests {
         Ok(dir)
     }
 
+    /// Switching the placed render targets (#3285) on or off keeps the warm
+    /// manifest: where a render target's memory comes from names no blob.
+    #[test]
+    fn placed_render_target_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_COMMITTED_RT_PLACED_TEST", value))),
+                base,
+                "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
+            );
+        }
+    }
+
     #[test]
     fn shared_blob_directory_keeps_both_identities_across_a_b_a() -> io::Result<()> {
         let dir = fixture("shared")?;
@@ -1239,7 +1308,7 @@ mod tests {
         let dir = fixture("rollback")?;
         let identity = parts().identity();
         let hex = blake3::Hash::from_bytes(identity).to_hex();
-        let v1_paths = [dir.join("warm-manifest-v1.bin"), dir.join(format!("warm-manifest-v1-{hex}.bin"))];
+        let v1_paths = [dir.join("warm-manifest-v1.bin"), dir.join(format!("warm-manifest-v1-{hex}.bin")), dir.join(format!("warm-manifest-v2-{hex}.bin"))];
         let mut v1 = b"VICMAN01".to_vec();
         v1.extend_from_slice(&identity);
         v1.extend_from_slice(&name(1));
@@ -1250,7 +1319,7 @@ mod tests {
 
         let (loaded, found) = load_from(&dir, identity, Mode::Verify);
         assert_eq!(found, "none");
-        assert_eq!(loaded.path, dir.join(format!("warm-manifest-v2-{hex}.bin")));
+        assert_eq!(loaded.path, dir.join(format!("abs-warm-v3-{hex}.bin")));
         assert!(state(&loaded).entries.is_empty());
         assert!(flush_loaded(&loaded).is_none());
         *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
@@ -1258,7 +1327,7 @@ mod tests {
         std::fs::create_dir(&loaded.path)?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
         assert!(state(&loaded).dirty);
-        assert_eq!(std::fs::read_dir(&dir)?.count(), 3);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 4);
         std::fs::remove_dir(&loaded.path)?;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         let bytes = encode(&identity, vec![(name(1), name(3))]);

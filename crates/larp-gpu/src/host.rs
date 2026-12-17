@@ -12948,6 +12948,20 @@ impl Host {
         Ok(())
     }
 
+    /// Exact driver and graphics capabilities for the PSO warm-manifest fingerprint.
+    pub(crate) fn warm_adapter_key(&self) -> Option<Vec<u8>> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: the live selected DXGI adapter, queried without mutation.
+        let (desc, driver) = unsafe {
+            (adapter.GetDesc1().ok()?, adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()?)
+        };
+        let mut key = Vec::new();
+        for n in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] { key.extend(n.to_le_bytes()); }
+        key.extend(driver.to_le_bytes());
+        key.extend([self.mesh_shaders() as u8, self.depth_bounds() as u8, (desc.VendorId == 0x1002) as u8]);
+        Some(key)
+    }
+
     /// The adapter selected for this device, never the title's emulated adapter.
     pub(crate) fn nr_adapter(&self) -> Option<DXGI_ADAPTER_DESC1> {
         // SAFETY: a live DXGI adapter, queried once when NR is requested.
@@ -17800,6 +17814,7 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
@@ -18832,22 +18847,20 @@ impl Host {
     /// card, the budget, the use, what could still be reserved and what
     /// is reserved (the layer reserves none).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
-        let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
-        let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
-            [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
-        };
-        Some([all(&own), all(&shared)])
+        let [own, shared] = self.video_memory_segments();
+        Some([own?, shared?])
+    }
+
+    /// Keep a successful group when the other is unavailable. Observers
+    /// that require a complete pair still use video_memory_groups().
+    pub(crate) fn video_memory_segments(&self) -> [Option<[u64; 4]>; 2] {
+        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| {
+            let adapter = self.adapter.as_ref()?;
+            let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: node 0 of the selected adapter; m is writable output.
+            unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut m) }.ok()?;
+            Some([m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation])
+        })
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

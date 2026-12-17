@@ -369,7 +369,7 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading Absidian v{}…", info.latest_version),
         0,
         info.asset_size,
     );
@@ -412,7 +412,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                format!("Downloading Absidian v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -782,7 +782,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     emit_progress(
         app,
         "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
+        format!("Installing Absidian v{}…", info.latest_version),
         0,
         None,
     );
@@ -962,6 +962,60 @@ mod tests {
             zip.write_all(b"replacement").unwrap();
         }
         install::unpack(zip.finish().unwrap(), None).unwrap()
+    }
+
+    #[test]
+    #[ignore = "Set ABSIDIAN_TEST_RELEASE_ZIP to the final archive beside SHA256SUMS.txt"]
+    fn verify_packaged_absidian_forward_update() -> Result<()> {
+        let zip = PathBuf::from(std::env::var_os("ABSIDIAN_TEST_RELEASE_ZIP").unwrap());
+        let tag = format!("v{CURRENT_VERSION}");
+        ensure!(zip.file_name().unwrap() == ASSET_NAME);
+        let sums = fs::read_to_string(zip.with_file_name(CHECKSUMS_NAME))?;
+        let expected = parse_checksum(&sums, ASSET_NAME).context("Missing SHA-256 entry")?;
+        ensure!((1..=MAX_RELEASE_ZIP).contains(&fs::metadata(&zip)?.len()));
+        ensure!(expected == format!("{:x}", Sha256::digest(fs::read(&zip)?)));
+        let incoming = shader_inventory(File::open(&zip)?)?;
+        let package = install::unpack(File::open(&zip)?, Some(&tag))?;
+        let sandbox = tempfile::tempdir()?;
+        let base = sandbox.path();
+        let current = base.join("AbsidianLauncher.exe");
+        let selected = base.join("Absidian.exe");
+        fs::write(&current, b"old launcher")?;
+        fs::write(&selected, b"old core")?;
+        let preserved = [
+            "launcher-config.json",
+            "data/saves/slot",
+            "cache/shaders/partial.bin",
+            "cache/pipelines/created-pipelines.bin",
+            "texture-cache/entry",
+            "ntc/reference-v1.ntci",
+            "ntc_archive.exe",
+        ];
+        for file in preserved {
+            let path = base.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, file.as_bytes())?;
+        }
+        let target = UpdateTarget { base, current: &current, selected: &selected, rollback: false };
+        let root = target.root()?;
+        let mut restarted = false;
+        target.apply(&root, package, |exe| {
+            ensure!(exe == current);
+            restart_with_clean_pack(&root, &incoming, || {
+                history::verify_pair(&tag, &fs::read(&selected)?, &fs::read(exe)?)?;
+                for name in &incoming {
+                    ensure!(root.join("shader-replace").join(name).is_file());
+                }
+                restarted = true;
+                Ok(())
+            })
+        })?;
+        assert!(restarted);
+        assert_eq!(fs::read(append_suffix(&current, ".old"))?, b"old launcher");
+        for file in preserved {
+            assert_eq!(fs::read(base.join(file))?, file.as_bytes());
+        }
+        Ok(())
     }
 
     #[test]

@@ -23,7 +23,7 @@ import {
   settingValue,
   tx,
 } from '../render'
-import { ntcPhase, playWhenDone, shadersReady } from '../preparation'
+import { ntcPhase, playWhenDone, shadersReady, textureWarmLabel, textureWarmResult } from '../preparation'
 import { ShaderStats } from '../shaderStats'
 import { renderProfileSelect } from '../profiles'
 import { state } from '../state'
@@ -57,6 +57,12 @@ function updateShaderDrawer(): void {
     result.hidden = !state.shaderResult || !!state.process?.active || (state.firstRunPending && state.shaderResult.interrupted)
     if (state.shaderResult) summary.textContent = state.shaderStats.summary(state.shaderResult.interrupted, t, getLanguage())
   }
+  const textureResult = el('texture-warm-result')
+  if (textureResult) {
+    const status = state.shaderResult?.textureCacheV2
+    textureResult.hidden = !status
+    textureResult.textContent = status ? textureWarmResult(status, getLanguage()) : ''
+  }
   const drawer = el('shader-drawer')
   const show = !!state.process?.active && state.process.kind === 'shaders'
   if (drawer) drawer.hidden = !show
@@ -82,15 +88,20 @@ function updateShaderDrawer(): void {
   const cPipes = el('shader-c-pipelines')
   const cElapsed = el('shader-c-elapsed')
 
+  const texture = state.process.textureCacheV2?.phase === 'preparing' ? state.process.textureCacheV2 : undefined
   const label = el('shader-counter-label')
   if (label) label.textContent = t(state.shaderStats.label)
-  const done = state.process.done ?? state.shaderStats.done
-  const total = state.process.total ?? state.shaderStats.total
+  const shaderDone = state.process.done ?? state.shaderStats.done
+  const shaderTotal = state.process.total ?? state.shaderStats.total
+  const done = texture ? texture.done : shaderDone
+  const total = texture ? texture.total : shaderTotal
   const hasDeterminate = done != null && total != null && total > 0
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
 
   if (msgEl) {
-    if (hasDeterminate) {
+    if (texture) {
+      msgEl.textContent = textureWarmLabel(getLanguage())
+    } else if (hasDeterminate) {
       msgEl.textContent = state.shaderStats.compatibility ? t('Translating shaders in compatibility mode')
         : done >= total ? t('Finishing…') : t('Preparing shaders')
     } else if (!state.process.message || /^preparing shaders$/i.test(state.process.message.trim()) || /^starting/i.test(state.process.message.trim())) {
@@ -104,11 +115,15 @@ function updateShaderDrawer(): void {
   const eta = el('shader-eta')
   if (eta) {
     const elapsed = state.telemetry.startedAt ? Date.now() - state.telemetry.startedAt : 0
-    eta.textContent = hasDeterminate && done > 0 && done < total && elapsed > 0
+    eta.textContent = texture ? textureWarmLabel(getLanguage()) + (done == null ? '' : total != null && total > 0
+      ? ' · ' + t('{0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
+      : ' · ' + done.toLocaleString(getLanguage()))
+      : hasDeterminate && done > 0 && done < total && elapsed > 0
       ? t('About {0} left', formatDuration(Math.ceil(elapsed * (total - done) / done / 1000) * 1000))
       : hasDeterminate && done >= total ? t('Finishing…') : t('Estimating…')
   }
   if (track && fill) {
+    track.setAttribute('aria-label', texture ? textureWarmLabel(getLanguage()) : t('Shader preparation progress'))
     if (pct == null) track.removeAttribute('aria-valuenow')
     else track.setAttribute('aria-valuenow', String(pct))
     track.classList.toggle('indeterminate', !hasDeterminate)
@@ -117,7 +132,7 @@ function updateShaderDrawer(): void {
 
   if (cTrans) {
     cTrans.textContent =
-      done != null && total != null ? t('{0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage())) : done != null ? done.toLocaleString(getLanguage()) : '—'
+      shaderDone != null && shaderTotal != null ? t('{0} / {1}', shaderDone.toLocaleString(getLanguage()), shaderTotal.toLocaleString(getLanguage())) : shaderDone != null ? shaderDone.toLocaleString(getLanguage()) : '—'
   }
   if (cCached) cCached.textContent = state.shaderStats.cached != null ? state.shaderStats.cached.toLocaleString(getLanguage()) : '—'
   if (cPipes) cPipes.textContent = state.shaderStats.pipelines != null ? state.shaderStats.pipelines.toLocaleString(getLanguage()) : '—'
@@ -141,9 +156,10 @@ function playHeading(): [string, string] {
   if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')]
   if (showFirstRun()) return [t('Set up VODKA'), firstRunSubtitle()]
   if (state.process?.active && state.process.kind === 'shaders') {
-    return [t('Preparing shaders'), playWhenDone()
+    const heading = state.process.textureCacheV2?.phase === 'preparing' ? textureWarmLabel(getLanguage()) : t('Preparing shaders')
+    return [heading, playWhenDone()
       ? t('The game starts when preparation finishes.')
-      : t('You can change settings while shaders are prepared.')]
+      : state.process.textureCacheV2?.phase === 'preparing' ? '' : t('You can change settings while shaders are prepared.')]
   }
   if (state.process?.crash) {
     return [t('The game closed unexpectedly'), '']
@@ -338,6 +354,7 @@ function renderPlay(): string {
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>
+        <p class="callout-text" id="texture-warm-result" role="status" hidden></p>
         <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
       </div>
       <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>

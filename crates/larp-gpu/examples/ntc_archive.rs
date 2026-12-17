@@ -236,9 +236,99 @@ fn build_index(root: PathBuf, game: PathBuf, client: bool) -> Result<()> {
     install_index(&root.join("textures-v1.tsv"), rows.as_bytes())
 }
 
+#[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+fn warm_v2(game: &Path, log: &Path) -> Result<()> {
+    use larp_gpu::texture_cache_v2_warm::{PROOF, Seed};
+    use std::collections::HashSet;
+    const LOG_LIMIT: u64 = 16 * 1024 * 1024;
+    const SCAN_LIMIT: usize = 4096;
+    const READ_LIMIT: usize = 192 * MIB;
+
+    ensure!(game.is_absolute() && log.is_absolute(), "expected absolute paths");
+    let game = checked_dir(game, false)?;
+    let parent = checked_dir(log.parent().context("missing log parent")?, false)?;
+    let log = parent.join(log.file_name().context("missing log filename")?);
+    let meta = log.symlink_metadata()?;
+    reject_link(&meta)?;
+    ensure!(meta.is_file(), "not a regular previous engine log");
+    let mut stream = File::open(log)?;
+    stream.seek(SeekFrom::Start(meta.len().saturating_sub(LOG_LIMIT)))?;
+    let mut bytes = vec![];
+    stream.take(LOG_LIMIT).read_to_end(&mut bytes)?;
+    let proofs: HashSet<_> = String::from_utf8_lossy(&bytes).lines().rev()
+        .filter_map(|line| {
+            let (_, key) = line.split_once(PROOF)?;
+            Some(*blake3::Hash::from_hex(key.trim()).ok()?.as_bytes())
+        }).take(256).collect();
+    if proofs.is_empty() {
+        println!("CAV2-WARM written=0 existing=0 skipped=0 status=no-proof");
+        anyhow::bail!("no eligible runtime Texture Cache v2 proof in the previous engine log");
+    }
+
+    let header = index_header(&game)?;
+    let hash = header.split('\t').nth(1).context("missing title digest")?;
+    let mut seed = Seed::new(*blake3::Hash::from_hex(hash)?.as_bytes(), proofs);
+    let mut attempts = 0;
+    let mut read = 0;
+    // The existing archive whitelist proves layout and bounds only. Only an
+    // exact runtime recipe/key match can consume one private cache slot.
+    'archives: for path in discover(&game)? {
+        reject_link(&path.symlink_metadata()?)?;
+        let mut archive = std::io::BufReader::new(File::open(&path)?);
+        for level in index(&mut archive)? {
+            if seed.full() || attempts >= SCAN_LIMIT || read + level.packed > READ_LIMIT {
+                break 'archives;
+            }
+            attempts += 1;
+            read += level.packed;
+            archive.seek(SeekFrom::Start(level.offset))?;
+            let mut input = vec![0; level.packed];
+            archive.read_exact(&mut input)?;
+            let Ok(raw) = inflate(&input, level.size) else {
+                seed.stats.skipped += 1;
+                continue;
+            };
+            let Ok(layout) = Layout::new(&Desc {
+                dimension: Dimension::Tex2d, width: level.side, height: level.side,
+                depth: 1, mips: 1, element_bytes: level.element, block: 4, samples: 1,
+                swizzle: Swizzle(5),
+            }) else {
+                seed.stats.skipped += 1;
+                continue;
+            };
+            if layout.size == raw.len() as u64 {
+                if let Some(key) = seed.consider(&layout, &raw, level.format)? {
+                    println!("CAV2-SEED-WRITTEN v1 {}", blake3::Hash::from(key));
+                }
+            } else {
+                seed.stats.skipped += 1;
+            }
+        }
+    }
+    let stats = seed.stats;
+    let valid = stats.written + stats.existing > 0;
+    println!("CAV2-WARM written={} existing={} skipped={} status={}",
+        stats.written, stats.existing, stats.skipped, if valid { "ready" } else { "no-proof" });
+    ensure!(valid, "no verified same-title CAV2 entries within the source and slot budget");
+    Ok(())
+}
+
+#[cfg(not(all(windows, feature = "v8-texture-cache-v2-bcn")))]
+fn warm_v2(_: &Path, _: &Path) -> Result<()> {
+    println!("CAV2-WARM written=0 existing=0 skipped=0 status=no-proof");
+    anyhow::bail!("Texture Cache v2 is unavailable in this helper build")
+}
+
 fn main() -> Result<()> {
+    std::hint::black_box(concat!("VODKA-BUILD-ID:", env!("CAV2_HELPER_BUILD_ID"), ";"));
     let mut args = std::env::args_os().skip(1);
     let dir = PathBuf::from(args.next().context("expected inbox, limit and archive paths")?);
+    if dir == Path::new("warm-v2") {
+        let game = PathBuf::from(args.next().context("expected game directory")?);
+        let log = PathBuf::from(args.next().context("expected previous engine log")?);
+        ensure!(args.next().is_none(), "expected game directory and previous engine log only");
+        return warm_v2(&game, &log);
+    }
     let mode = args.next().context("expected new sample limit")?;
     if mode == "index" || mode == "client" {
         let game = PathBuf::from(args.next().context("expected game directory")?);

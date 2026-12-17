@@ -1956,6 +1956,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         let mut list = super::created::list();
         let with_variant = prior_quads();
         let drawn_keys = prior_draws();
+        super::manifest::audit_previous(drawn_keys);
         let count = list.len();
         let siblings = if predict && forecast {
             online::select(&list, drawn_keys, with_variant)

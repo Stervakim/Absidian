@@ -51,6 +51,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+mod pressure_line;
+pub(crate) use pressure_line::Early;
+static EARLY: pressure_line::EarlyCounts = pressure_line::EarlyCounts::new();
+
+pub(crate) fn note_early(why: Early) {
+    EARLY.note(mem_log_enabled(), why);
+}
+
 /// What memory is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -396,7 +404,8 @@ pub(crate) fn second() {
     }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let [own, shared] = crate::host::host().map_or([None; 2], |h| h.video_memory_segments());
+    let groups = own.zip(shared).map(|(a, b)| [a, b]);
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
@@ -405,6 +414,23 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
+    if force_info {
+        // Reuse the DXGI reads above. No new query, file, timer or queue
+        // walk; this INFO line shares the existing mem-log cadence.
+        let [queue_full, undrained_limit] = EARLY.totals();
+        let [pager_budget, pager_space] = crate::pager::refusal_totals();
+        tracing::info!(
+            sample_ms = now,
+            frame = crate::frame::current(),
+            local_used_budget_bytes = %pressure_line::Segment(own),
+            nonlocal_used_budget_bytes = %pressure_line::Segment(shared),
+            early_queue_full_total = queue_full,
+            early_undrained_limit_total = undrained_limit,
+            pager_budget_refused_total = pager_budget,
+            pager_arena_space_refused_total = pager_space,
+            "Absidian texture pressure v1"
+        );
+    }
     line(groups, passed, force_info);
 }
 

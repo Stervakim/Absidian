@@ -227,9 +227,10 @@ if ($WithLinux) {
 
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
+$helperExe = Join-Path $TargetDir "$targetTriple\release\examples\ntc_archive.exe"
 
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    foreach ($path in @($exe, $launcherExe, $helperExe)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -282,19 +283,27 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple --features "ntc-onload,v8-texture-cache-v2-bcn" }
+    } {
+        cargo build --release --locked -p larp --target $targetTriple --features "ntc-onload,v8-texture-cache-v2-bcn"
+        if ($LASTEXITCODE -eq 0) {
+            cargo build --release --locked -p larp-gpu --example ntc_archive --target $targetTriple --features "v8-texture-cache-v2-bcn"
+        }
+    }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
+        ABSIDIAN_WARM_HELPER = $helperExe
+        VODKA_SOURCE_COMMIT = $commit
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked }
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'AbsidianLauncher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-BuildId 'ntc_archive.exe' ([IO.File]::ReadAllBytes($helperExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -371,7 +380,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('Absidian.exe', 'vodka.exe', 'AbsidianLauncher.exe', 'LICENSE', 'README.md', 'README.ru.md', 'CHANGELOG.md')
+$rootFiles = @('Absidian.exe', 'vodka.exe', 'AbsidianLauncher.exe', 'ntc_archive.exe', 'LICENSE', 'README.md', 'README.ru.md', 'CHANGELOG.md')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -434,6 +443,7 @@ try {
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'Absidian.exe')
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'AbsidianLauncher.exe')
+    Copy-Item -LiteralPath $helperExe -Destination (Join-Path $payload 'ntc_archive.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -447,7 +457,8 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('Absidian.exe', 'AbsidianLauncher.exe') + @($copies.Keys) +
+    $programNames = @('Absidian.exe', 'AbsidianLauncher.exe', 'ntc_archive.exe')
+    $entryNames = $programNames + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -459,14 +470,14 @@ try {
         $archive.Dispose()
     }
 
-    # Check what was zipped, not only what was built: every file present, both programs this build.
+    # Check what was zipped, not only what was built: every file present, all programs from this build.
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entries = @{}
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('Absidian.exe', 'AbsidianLauncher.exe')) {
+        foreach ($name in $programNames) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }

@@ -1,4 +1,6 @@
 # Run with Windows PowerShell and Python 3.10+. No Cargo, DXC, NSIS or network required.
+param([switch]$TextureHelperOnly)
+
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
 $fixture = Join-Path $temp ('vodka-package-[local]-' + [guid]::NewGuid().ToString('N'))
@@ -42,7 +44,7 @@ function Assert-PackageFailure([string]$Pattern) {
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
-    foreach ($file in @('LICENSE', 'README.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
+    foreach ($file in @('LICENSE', 'README.md', 'README.ru.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
@@ -77,6 +79,8 @@ try {
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    $helperFixture = 'target/x86_64-pc-windows-msvc/release/examples/ntc_archive.exe'
+    Set-FixtureFile $helperFixture $id
     $native = Join-Path $target 'linux launcher'
     $header = [byte[]]::new(64)
     $header[0] = 127
@@ -97,10 +101,10 @@ try {
         ForEach-Object { $_.FullName.Substring($fixture.Length).Replace('\', '/') }
     Set-FixtureFile '.git/info/exclude' (($baseline + '/dist/') -join "`n")
     foreach ($i in 1..7) { Set-FixtureFile "launcher/src-tauri/icons/icon-$i.png" 'draft' }
-    Set-FixtureFile 'dist/VODKA-Setup.exe' 'old installer'
+    Set-FixtureFile 'dist/Absidian-Setup.exe' 'old installer'
     Set-FixtureFile 'dist/absidian-win64.zip' 'old zip'
     Set-FixtureFile 'dist/absidian-win64/README.md' 'old folder'
-    $setup = Join-Path $fixture 'dist\VODKA-Setup.exe'
+    $setup = Join-Path $fixture 'dist\Absidian-Setup.exe'
     $zip = Join-Path $fixture 'dist\absidian-win64.zip'
     # A missing installer tool must be diagnosed before checking an absent
     # binary, even in a checkout whose name contains wildcard characters.
@@ -119,7 +123,7 @@ try {
     }
 
     $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
-    try { Assert-PackageFailure 'VODKA-Setup\.exe' } finally { $handle.Dispose() }
+    try { Assert-PackageFailure 'Absidian-Setup\.exe' } finally { $handle.Dispose() }
     if ([IO.File]::ReadAllText($zip) -ne 'old zip') { throw 'Published zip with locked installer.' }
     if ([IO.File]::ReadAllText((Join-Path $fixture 'dist\absidian-win64\README.md')) -ne 'old folder') {
         throw 'Did not restore the previous folder with locked installer.'
@@ -155,6 +159,12 @@ try {
     if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  absidian-win64.zip") { throw 'Incorrect sums.' }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
+        $helpers = @($archive.Entries | Where-Object FullName -CEQ 'ntc_archive.exe')
+        if ($helpers.Count -ne 1) { throw 'Expected exactly one root ntc_archive.exe in Windows ZIP.' }
+        $helperReader = [IO.StreamReader]::new($helpers[0].Open())
+        try {
+            if ($helperReader.ReadToEnd() -cne $id) { throw 'Wrong ntc_archive.exe in Windows ZIP.' }
+        } finally { $helperReader.Dispose() }
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
@@ -167,6 +177,22 @@ try {
             if ($reader.ReadToEnd() -ne ('2' * 32)) { throw 'Wrong Blackwell shader in ZIP.' }
         } finally { $reader.Dispose() }
     } finally { $archive.Dispose() }
+
+    $beforeHelperFailures = (Get-FileHash -LiteralPath $zip).Hash
+    [IO.File]::Delete((Join-Path $fixture $helperFixture))
+    Assert-PackageFailure 'Release executable missing at .*ntc_archive\.exe'
+    Set-FixtureFile $helperFixture 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000001;'
+    Assert-PackageFailure 'ntc_archive\.exe has build ID .* expected'
+    Set-FixtureFile $helperFixture $id
+    if ((Get-FileHash -LiteralPath $zip).Hash -ne $beforeHelperFailures -or
+        [IO.File]::ReadAllText((Join-Path $fixture 'dist\SHA256SUMS.txt')).Trim() -ne $sums) {
+        throw 'A rejected helper changed the published ZIP or checksum.'
+    }
+
+    if ($TextureHelperOnly) {
+        Write-Host 'Windows texture helper package fixture passed.'
+        return
+    }
 
     # An old archive on disk must not join a Windows-only mirror upload.
     $linuxName = 'vodka-linux-x86_64.tar.gz'

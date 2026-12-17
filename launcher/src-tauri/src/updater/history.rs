@@ -63,7 +63,7 @@ fn repository_files(body: &str) -> Result<(String, Option<u64>, String)> {
     Ok((format!("{base}/{ASSET_NAME}"), None, format!("{base}/{CHECKSUMS_NAME}")))
 }
 
-fn info(release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
+fn info(current: &str, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
         !release.draft && version(tag).is_some_and(|v| release.prerelease == !v.pre.is_empty()),
@@ -109,8 +109,8 @@ fn info(release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     };
     let latest_version = tag[1..].to_owned();
     Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
-        update_available: is_newer(CURRENT_VERSION, &latest_version),
+        current_version: current.to_owned(),
+        update_available: is_newer(current, &latest_version),
         latest_version,
         release_name: release
             .name
@@ -127,23 +127,23 @@ fn info(release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     })
 }
 
-fn newer(tag: &str) -> Option<SemVer> {
+fn newer(current: &str, tag: &str) -> Option<SemVer> {
     let next = version(tag)?;
-    let current = parse_semver(CURRENT_VERSION)?;
+    let current = parse_semver(current)?;
     (next > current && (!current.pre.is_empty() || next.pre.is_empty())).then_some(next)
 }
 
-fn select(releases: Vec<GitHubRelease>) -> Result<UpdateInfo> {
+fn select(current: &str, releases: Vec<GitHubRelease>) -> Result<UpdateInfo> {
     let latest = releases.into_iter()
         .filter(|r| !r.draft && r.prerelease == r.tag_name.contains('-'))
-        .filter_map(|r| Some((newer(&r.tag_name)?, r)))
+        .filter_map(|r| Some((newer(current, &r.tag_name)?, r)))
         .max_by(|a, b| a.0.cmp(&b.0));
     if let Some((_, release)) = latest {
-        return info(release, None);
+        return info(current, release, None);
     }
     Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.into(),
-        latest_version: CURRENT_VERSION.into(),
+        current_version: current.into(),
+        latest_version: current.into(),
         update_available: false,
         release_name: String::new(),
         release_url: RELEASES.into(),
@@ -156,12 +156,12 @@ fn select(releases: Vec<GitHubRelease>) -> Result<UpdateInfo> {
 }
 
 pub(super) fn latest() -> Result<UpdateInfo> {
-    select(fetch("?per_page=100")?)
+    select(CURRENT_VERSION, fetch("?per_page=100")?)
 }
 
 pub(super) fn confirmed(tag: &str) -> Result<UpdateInfo> {
-    newer(tag).context("Choose a newer Absidian release")?;
-    info(fetch(&format!("/tags/{tag}"))?, Some(tag))
+    newer(CURRENT_VERSION, tag).context("Choose a newer Absidian release")?;
+    info(CURRENT_VERSION, fetch(&format!("/tags/{tag}"))?, Some(tag))
 }
 
 // Only list earlier, complete releases from this repository. Installation is forward-only.
@@ -172,7 +172,7 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
     for release in releases {
         if let Some(v) = version(&release.tag_name)
             && v < current
-            && let Ok(entry) = info(release, None)
+            && let Ok(entry) = info(CURRENT_VERSION, release, None)
         {
             previous.insert(v, entry);
         }
@@ -243,6 +243,8 @@ pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()>
 mod tests {
     use super::*;
 
+    const BETA: &str = "0.0.9-beta";
+
     fn fixture(tag: &str) -> GitHubRelease {
         GitHubRelease {
             tag_name: tag.into(),
@@ -264,33 +266,57 @@ mod tests {
     #[test]
     fn beta_only_moves_forward_within_the_project() {
         for tag in ["v0.0.8-alpha", "v0.0.8-beta", "v0.0.7", "v00.0.9", "v0.1.0/../", "v0.1.0+local", "v0.1.0-beta.01"] {
-            assert!(newer(tag).is_none(), "{tag}");
+            assert!(newer(BETA, tag).is_none(), "{tag}");
         }
         let mut draft = fixture("v999.0.0");
         draft.draft = true;
         let old = vec![fixture("v0.0.8-alpha"), fixture("v0.0.8-beta"), draft];
-        assert!(!select(old).unwrap().update_available);
-        let selected = select(vec![fixture("v0.0.9-beta.2"), fixture("v0.0.9-beta.10")]).unwrap();
+        assert!(!select(BETA, old).unwrap().update_available);
+        let selected = select(BETA, vec![fixture("v0.0.9-beta.2"), fixture("v0.0.9-beta.10")]).unwrap();
         assert_eq!(selected.latest_version, "0.0.9-beta.10");
         assert!(selected.update_available);
-        assert!(newer("v0.0.8").is_none());
-        assert!(newer("v0.0.9").is_some());
+        assert!(newer(BETA, "v0.0.8").is_none());
+        assert!(newer(BETA, "v0.0.9").is_some());
+    }
+
+    #[test]
+    fn beta_builds_can_move_to_stable_and_stable_stays_on_its_channel() {
+        for installed in ["0.0.8-beta", BETA, "0.0.9-beta.1"] {
+            let selected = select(installed, vec![fixture("v0.0.9-beta.1"), fixture("v0.1.0")]).unwrap();
+            assert!(selected.update_available);
+            assert_eq!(selected.current_version, installed);
+            assert_eq!(selected.latest_version, "0.1.0");
+            assert_eq!(selected.asset_url.unwrap(), format!("{RELEASES}/download/v0.1.0/{ASSET_NAME}"));
+            assert_eq!(selected.checksums_url.unwrap(), format!("{RELEASES}/download/v0.1.0/{CHECKSUMS_NAME}"));
+        }
+        let stable = "0.1.0";
+        let mut mislabeled = fixture("v0.2.0");
+        mislabeled.prerelease = true;
+        let unavailable = vec![fixture("v0.0.9-beta.1"), fixture("v0.1.0"), fixture("v0.2.0-beta.1"), mislabeled];
+        assert!(!select(stable, unavailable).unwrap().update_available);
+        assert!(newer(stable, "v0.2.0-beta.1").is_none());
+        let next = select(stable, vec![fixture("v0.2.0-beta.1"), fixture("v0.1.1")]).unwrap();
+        assert!(next.update_available);
+        assert_eq!(next.latest_version, "0.1.1");
+        let mut incomplete = fixture("v0.1.1");
+        incomplete.assets.pop();
+        assert!(select(stable, vec![incomplete]).is_err());
     }
 
     #[test]
     fn require_exact_tag_unique_assets_checksums_and_repository() {
         let tag = "v0.0.9-beta";
-        assert!(info(fixture(tag), Some(tag)).is_ok());
-        assert!(info(fixture(tag), Some("v0.0.9")).is_err());
+        assert!(info(BETA, fixture(tag), Some(tag)).is_ok());
+        assert!(info(BETA, fixture(tag), Some("v0.0.9")).is_err());
         let mut bad = fixture(tag);
         bad.assets[1].browser_download_url = "https://github.com/skuza-oss/vodka/releases/download/v0.0.9-beta/SHA256SUMS.txt".into();
-        assert!(info(bad, Some(tag)).is_err());
+        assert!(info(BETA, bad, Some(tag)).is_err());
         let mut dup = fixture(tag);
         dup.assets.push(fixture(tag).assets.remove(0));
-        assert!(info(dup, Some(tag)).is_err());
+        assert!(info(BETA, dup, Some(tag)).is_err());
         let mut incomplete = fixture("v0.0.9-beta.1");
         incomplete.assets.pop();
-        assert!(select(vec![incomplete]).is_err());
+        assert!(select(BETA, vec![incomplete]).is_err());
     }
 
     #[test]
@@ -300,7 +326,7 @@ mod tests {
         let pin = format!("<!-- absidian-package:{commit} -->");
         r.body = Some(format!("Beta notes\n{pin}"));
         r.assets.clear();
-        let entry = info(r, None).unwrap();
+        let entry = info(BETA, r, None).unwrap();
         assert_eq!(entry.notes, "Beta notes");
         let url = entry.asset_url.unwrap();
         assert_eq!(url, format!("https://raw.githubusercontent.com/Stervakim/Absidian/{commit}/downloads/absidian-win64.zip"));
@@ -312,7 +338,7 @@ mod tests {
         let mut incomplete = fixture("v0.0.9-beta.1");
         incomplete.body = Some(pin);
         incomplete.assets.pop();
-        assert!(info(incomplete, None).is_err());
+        assert!(info(BETA, incomplete, None).is_err());
     }
 
     #[test]
@@ -345,7 +371,7 @@ mod tests {
             }
             let mut release: GitHubRelease = serde_json::from_value(json).unwrap();
             release.assets = fixture("v0.5.0").assets;
-            let result = info(release, None).unwrap();
+            let result = info(BETA, release, None).unwrap();
             assert_eq!(result.release_name, "v0.5.0");
             assert_eq!(result.notes, "");
         }
