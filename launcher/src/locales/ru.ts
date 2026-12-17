@@ -1,5 +1,9 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Pipeline prediction": "Прогнозирование конвейеров",
+  "Requires Lazy Pipeline Compilation. Uses past draws to prepare likely pipelines while workers are idle.": "Включите компиляцию по требованию. Пока потоки свободны, игра заранее готовит конвейеры по истории отрисовки.",
+  "Release texture memory": "Освобождать память текстур",
+  "Experimental. Returns unused texture pages to Windows after upload. Turn off if loading becomes unstable.": "Экспериментальная функция. Возвращает Windows свободные страницы памяти после загрузки текстур на видеокарту. При сбоях загрузки отключите её.",
   "Performance profile": "Профиль производительности",
   "Balanced uses up to 6 command list workers. Smooth translates commands inline. Adaptive boosts worker priority during waits. Stock keeps R10 defaults.": "В режиме «Баланс» списки команд обрабатывают до 6 потоков. В плавном режиме команды обрабатываются сразу, в адаптивном при ожидании повышается приоритет потоков. Режим R10 сохраняет прежние настройки.",
   "Smooth": "Плавный",

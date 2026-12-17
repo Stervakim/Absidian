@@ -44,6 +44,7 @@ printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
 printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
+printf '%s\n' "${LARP_LAZY_PIPELINES-}:${LARP_LAZY_DRAWN_REPLAY-}:${LARP_PRELOAD_NO_DEPTH-}:${LARP_CUT_PSO_PRELOAD-}:${LARP_WARM_SIBLINGS-}:${LARP_FORECAST_PIPELINES-}" > "$RECORD.startup"
 exit "${STATUS:-0}"
 STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
@@ -65,6 +66,10 @@ reject() {
     grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
 
+reject 'applies only to play' bash "$run" --predictive-startup --prepare full "$game"
+reject 'applies only to play' bash "$run" --dry-run --predictive-startup "$game"
+reject 'applies only to play' bash "$run" --predictive-startup --config
+
 reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
 reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/vodka.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
@@ -84,6 +89,15 @@ reject 'Compiler checksum mismatch' env DLL=bad bash "$setup" --install-compiler
 bash "$setup" --install-compiler
 bash "$setup" --install-compiler
 [[ $(cat "$compiler") == compiler && $(wc -l < "$RECORD.curl") == 3 ]]
+(
+    unset LARP_LAZY_DRAWN_REPLAY LARP_LAZY_PIPELINES LARP_PRELOAD_NO_DEPTH LARP_FORECAST_PIPELINES LARP_WARM_SIBLINGS LARP_CUT_PSO_PRELOAD
+    export RECORD="$scratch/predictive"
+    export LARP_LINUX_DATA="$scratch/pdata" LARP_LINUX_CACHE="$scratch/pcache" WINEPREFIX="$scratch/pprefix"
+    LARP_PRELOAD_NO_DEPTH=drawn bash "$run" --predictive-startup "$game"
+    [[ $(cat "$RECORD.startup") == '1:1:auto:1:1:1' ]]
+    bash "$run" "$game"
+    [[ $(cat "$RECORD.startup") == ':::::' ]]
+)
 if compgen -G "$package/.vodka-compiler.*" >/dev/null; then exit 1; fi
 
 bash "$setup" --check

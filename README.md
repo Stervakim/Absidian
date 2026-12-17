@@ -4,13 +4,13 @@
   <strong>English</strong>　·　<a href="README.ru.md">Русский</a>　　/　　<a href="https://github.com/Stervakim/Absidian/releases/tag/v0.0.9-beta">Download 0.0.9 Beta</a>　·　<a href="tools/ntc/">NTC tools</a>　·　<a href="LICENSE">GPL-3.0</a>
 </p>
 
-**Absidian R11** pairs the Windows x64 0.0.9 Beta launcher with our 0.7.7 NTC engine for GTA VI compatibility. Track texture coverage as you play, tune graphics against a VRAM estimate and manage saves, mods and diagnostics from one window.
+**Absidian R12** pairs the Windows x64 0.0.9 Beta launcher with our 0.7.7 NTC engine for GTA VI compatibility. Track texture coverage as you play, tune graphics against a VRAM estimate and manage saves, mods and diagnostics from one window.
 
 ![Absidian Play screen with NTC coverage, graphics controls and the shortcut to the portable index](.github/assets/launcher-en.png)
 
 *The screenshot uses simulated hardware and collection data. Your counter will show your own progress.*
 
-## Local build R11
+## Local build R12
 
 Use the [local build instructions](ABSIDIAN.ru.md). Select a performance profile in Advanced settings. The extended HID effects are opt-in. The local pair is protected from release updates.
 

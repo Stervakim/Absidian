@@ -96,6 +96,10 @@ pub struct LaunchOptions {
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    #[cfg(windows)]
+    pub forecast_pipelines: bool,
+    #[cfg(windows)]
+    pub texture_page_decommit: bool,
     pub prepare_mode: String,
     #[cfg(windows)]
     pub ntc_mode: String,
@@ -183,6 +187,10 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
+            #[cfg(windows)]
+            forecast_pipelines: false,
+            #[cfg(windows)]
+            texture_page_decommit: false,
             prepare_mode: "full".into(),
             #[cfg(windows)]
             ntc_mode: "off".into(),

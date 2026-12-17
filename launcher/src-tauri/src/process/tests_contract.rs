@@ -150,6 +150,32 @@ fn ntc_hud_is_only_passed_for_collection_or_ntc_play() {
 }
 
 #[test]
+fn r12_forecast_requires_lazy_play_and_memory_policy_is_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    for (lazy, forecast, release) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+        config.launch.lazy_pipelines = lazy;
+        config.launch.forecast_pipelines = forecast;
+        config.launch.texture_page_decommit = release;
+        let saved = serde_json::to_value(&config).unwrap();
+        let loaded: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.launch, config.launch);
+        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+            let child = action(&loaded, temp.path(), kind, false);
+            let value = |name: &str| child.get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v?.to_str());
+            for key in ["LARP_FORECAST_PIPELINES", "LARP_LAZY_DRAWN_REPLAY", "LARP_CUT_PSO_PRELOAD",
+                        "LARP_WARM_SIBLINGS", "LARP_PRELOAD_NO_DEPTH"] {
+                let on = if key == "LARP_PRELOAD_NO_DEPTH" { "auto" } else { "1" };
+                assert_eq!(value(key), (kind == Kind::Play && lazy && forecast).then_some(on));
+            }
+            assert_eq!(value("LARP_TEXTURE_PAGE_DECOMMIT"), (kind == Kind::Play && release).then_some("1"));
+        }
+    }
+}
+
+#[test]
 fn r11_modes_round_trip_and_reject_invalid_profile_names() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = fixture(temp.path());
@@ -534,6 +560,7 @@ const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+    FORECAST_PIPELINES TEXTURE_PAGE_DECOMMIT LAZY_DRAWN_REPLAY PRELOAD_NO_DEPTH CUT_PSO_PRELOAD WARM_SIBLINGS
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER

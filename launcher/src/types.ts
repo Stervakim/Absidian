@@ -51,6 +51,8 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
+  forecastPipelines?: boolean
+  texturePageDecommit?: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   ntcMode?: 'off' | 'collect' | 'on'
   ntcHud?: boolean

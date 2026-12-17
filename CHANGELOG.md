@@ -1,5 +1,15 @@
 # Changelog
 
+## Absidian R12 (local)
+
+- Predict graphics pipelines using draw history and idle workers. Adapted from [Vodka #3914](https://github.com/skuza-oss/vodka/pull/3914) at `7cd128b1a561`.
+- Release eligible texture pages and limit commit pressure. Adapted from [Vodka #3896](https://github.com/skuza-oss/vodka/pull/3896) at `61ec19e49e01`.
+- Keep Reflex IDs ordered and reuse Streamline tokens. Adapted from [Vodka #3905](https://github.com/skuza-oss/vodka/pull/3905) at `31f8d1d44c20`.
+- Recover missing RT shadows and filter local shadow edges. Adapted from [Vodka #3863](https://github.com/skuza-oss/vodka/pull/3863) at `8f6706463967`.
+- Retain compatible shader and pipeline caches across updates. Adapted from [Vodka-RDNA #263](https://github.com/VGLALALA/vodka-rdna/pull/263) at `b8e141c1d256`.
+
+Windows launcher switches control prediction and texture decommit independently. Prediction requires lazy pipelines. The two options default to off for existing configs.
+
 ## Absidian R11 (local)
 
 - Integrated Vodka 0.7.7, the 0.0.9-beta launcher, Texture Cache v2 and NTC.

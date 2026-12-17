@@ -494,6 +494,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     } else {
         HashSet::new()
     };
+    let mut shipped = larp_gpu::pipeline::ShippedPipelines::begin();
     let history = start.elapsed();
     let mut blocked = Duration::ZERO;
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
@@ -558,6 +559,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             Some(&cfg.cache_dir),
             |bytes, hash, on_wait| {
                 let before = Instant::now();
+                if let Some(list) = &mut shipped {
+                    list.collect(hash, &bytes)?;
+                }
                 queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
                 blocked += before.elapsed();
                 Ok(())
@@ -570,6 +574,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     })?;
 
+    if let Some(list) = shipped {
+        list.finish()?;
+    }
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
     if total == 0 {
         canaries?;

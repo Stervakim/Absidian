@@ -1301,6 +1301,9 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+pub use created::ShippedPipelines;
+mod forecast;
+mod rolling;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;

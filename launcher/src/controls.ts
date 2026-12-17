@@ -281,6 +281,18 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'forecastPipelines',
+    label: 'Pipeline prediction',
+    description: 'Requires Lazy Pipeline Compilation. Uses past draws to prepare likely pipelines while workers are idle.',
+    control: 'toggle',
+  },
+  {
+    key: 'texturePageDecommit',
+    label: 'Release texture memory',
+    description: 'Experimental. Returns unused texture pages to Windows after upload. Turn off if loading becomes unstable.',
+    control: 'toggle',
+  },
+  {
     key: 'performanceProfile',
     label: 'Performance profile',
     description: 'Balanced uses up to 6 command list workers. Smooth translates commands inline. Adaptive boosts worker priority during waits. Stock keeps R10 defaults.',
@@ -586,6 +598,8 @@ export const advancedEngineFields: string[] = [
   'textureCacheV2',
   'prepareMode',
   'lazyPipelines',
+  'forecastPipelines',
+  'texturePageDecommit',
   'gpuCrashDiagnostics',
   'performanceProfile',
   'subrenderWorkers',

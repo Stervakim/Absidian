@@ -517,6 +517,14 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         ("licenses", Some(file)) if iter.next().is_none() && matches!(
             file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
         ) => Some(clean),
+        // The release may supply hashes and render state. Containers are
+        // rebuilt from local game files only. Never install cache entries.
+        ("pipelines-list", Some(file))
+            if iter.next().is_none()
+                && matches!(file.as_os_str().to_str()?, "created-pipelines.bin" | "quad-pipelines.txt") =>
+        {
+            Some(clean)
+        }
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -1443,6 +1451,48 @@ mod tests {
         install::apply(package(false), root, None, |_| Ok(())).unwrap();
         assert!(sidecars.iter().all(|name| !root.join(name).exists()));
         assert!(root.join(format!("{stem}.dxil")).is_file());
+    }
+
+    #[test]
+    fn release_archive_cannot_replace_learned_pipelines_or_partial_translations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut archive = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        for path in [
+            "Absidian.exe",
+            "AbsidianLauncher.exe",
+            "pipelines-list/created-pipelines.bin",
+            "pipelines-list/quad-pipelines.txt",
+            "pipelines-list/created-shaders.bin",
+        ] {
+            archive.start_file(path, SimpleFileOptions::default()).unwrap();
+            archive.write_all(b"shipped").unwrap();
+        }
+        let local = [
+            "cache/shaders/partial.bin",
+            "cache/pipelines/created-pipelines.bin",
+            "cache/pipelines/created-shaders.bin",
+            "cache/pipelines/drawn-pipelines.txt",
+            "cache/pipelines/quad-pipelines.txt",
+        ];
+        for path in local {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"local").unwrap();
+            archive.start_file(path, SimpleFileOptions::default()).unwrap();
+            archive.write_all(b"foreign").unwrap();
+        }
+        assert!(apply_archive(archive.finish().unwrap(), root).unwrap().1);
+        for path in local {
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"local", "{path}");
+        }
+        for file in ["created-pipelines.bin", "quad-pipelines.txt"] {
+            assert_eq!(fs::read(root.join("pipelines-list").join(file)).unwrap(), b"shipped");
+        }
+        assert!(!root.join("pipelines-list/created-shaders.bin").exists());
+        for path in ["pipelines-list/sub/created-pipelines.bin", "pipelines-list/../vodka.exe"] {
+            assert!(allowed_release_entry(path).is_none());
+        }
     }
 
     #[test]

@@ -481,6 +481,26 @@ function textureControls(launch) {
   return state
 }
 
+test('R12 pipeline and memory switches are independent and require backend support', async () => {
+  const values = { forecastPipelines: false, texturePageDecommit: false, lazyPipelines: true }
+  await setLanguage('ru', null)
+  for (const [key, label] of [['forecastPipelines', 'Прогнозирование конвейеров'], ['texturePageDecommit', 'Освобождать память текстур']]) {
+    const field = launchFields.find(f => f.key === key)
+    assert.ok(advancedEngineFields.includes(key))
+    const s = textureControls({ ...values })
+    assert.equal(s.renderLaunchFieldRow(field), '')
+    s.boot.defaultLaunch = { ...values }
+    assert.ok(s.renderLaunchFieldRow(field).includes(label))
+    for (const checked of [true, false]) {
+      const input = Object.assign(new s.HTMLInputElement(), { type: 'checkbox', checked, reportValidity: () => true })
+      s.handleLaunchInput(input, key)
+      assert.deepEqual(s.config.launch, { ...values, [key]: checked })
+      assert.equal(s.isLaunchModified(key), checked)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('R11 performance and DualSense options are independent, localized and gated by backend support', async () => {
   const performance = launchFields.find(f => f.key === 'performanceProfile')
   const effects = launchFields.find(f => f.key === 'dsEffects')
@@ -1140,7 +1160,7 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
   // Windows-specific Absidian controls ship in English and Russian.
   const cacheV2 = pathFields.find(field => field.key === 'textureCacheV2Dir')
   const absidianCopy = new Set([cacheV2.label, cacheV2.shortLabel, cacheV2.help, 'Smooth', 'Adaptive', 'Stock (R10)', 'HID disables USB radio audio and the previous engine vibration module.'])
-  for (const field of launchFields.filter(f => ['dsEffects', 'performanceProfile'].includes(f.key))) {
+  for (const field of launchFields.filter(f => ['dsEffects', 'performanceProfile', 'forecastPipelines', 'texturePageDecommit'].includes(f.key))) {
     absidianCopy.add(field.label)
     absidianCopy.add(field.description)
   }

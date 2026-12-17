@@ -86,6 +86,12 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
+    "LARP_FORECAST_PIPELINES",
+    "LARP_TEXTURE_PAGE_DECOMMIT",
+    "LARP_LAZY_DRAWN_REPLAY",
+    "LARP_PRELOAD_NO_DEPTH",
+    "LARP_CUT_PSO_PRELOAD",
+    "LARP_WARM_SIBLINGS",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
@@ -166,6 +172,19 @@ pub(super) fn build(
     let mut child = ctx.child(config, root, kind);
     #[cfg(windows)]
     {
+        // The predictor needs draw history and lazy compilation. Never change
+        // the behaviour of the separate shader preparation or profile tools.
+        if kind == Kind::Play && config.launch.lazy_pipelines && config.launch.forecast_pipelines {
+            child
+                .env("LARP_FORECAST_PIPELINES", "1")
+                .env("LARP_LAZY_DRAWN_REPLAY", "1")
+                .env("LARP_PRELOAD_NO_DEPTH", "auto")
+                .env("LARP_CUT_PSO_PRELOAD", "1")
+                .env("LARP_WARM_SIBLINGS", "1");
+        }
+        if kind == Kind::Play && config.launch.texture_page_decommit {
+            child.env("LARP_TEXTURE_PAGE_DECOMMIT", "1");
+        }
         // Preserve the HUD choice even when preparation falls back to original BCn.
         if kind == Kind::Play && matches!(config.launch.ntc_mode.as_str(), "collect" | "on") {
             child.env("ABSIDIAN_NTC_HUD", if config.launch.ntc_hud { "1" } else { "0" });

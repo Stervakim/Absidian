@@ -49,6 +49,51 @@ LARP_FRAME_GENERATION=off bash linux/run.sh "/path/to/title" -- --console series
 
 **Only the last command starts gameplay.** Substitute `balanced` or `fast` for `full` to change preparation mode. Preparation uses the same prefix and cache as gameplay. `setup.sh --check` checks local files and tools. `run.sh --print-env "/path/to/title"` previews the command. Both avoid starting a runner or creating state. `--config` starts the runtime to show paths. The first Proton invocation may initialize the prefix and let umu provision its Steam runtime. `--dry-run` loads the supplied image and binds imports without passing `--execute`. Use only trusted files and mods. Neither check confirms rendering.
 
+## Optional predictive startup
+
+Use `bash linux/run.sh --predictive-startup "/path/to/title"` on a play launch after a normal session. The switch enables lazy compilation, drawn replay, automatic preload pressure checks and cutscene preloads. It replaces the sibling ranking with a forecast when usable history and memory headroom exist. Regular launches and shader preparation are unchanged. Windows users can set the control environment variables below with `LARP_FORECAST_PIPELINES=1` for the same policy.
+
+The predictor keeps previous draws and quad variants, ranks up to 128 additional graphics pipelines from the local creation catalog, and reserves up to 64 of those positions for mesh-only depth passes. For a mesh shared by several active states, the forecast chooses one state by past usage. It ranks candidates by shader size and past draws of programs with similar reuse. It can also select up to 256 pipelines for passes without color targets. This requires at least eight prior draws of distinct mesh and pixel pairs in the same graphics state and coverage of at least one eighth of that state’s pairs. It favors pairs seen in multiple states whose mesh also has another pixel shader. These extra preloads can increase startup time and memory use.
+
+An extra pass reads shader sizes from the existing catalog. A missing or malformed index disables both shadow and depth family selection. A depth family candidate needs both shader records. All speculative picks share a queue, and memory pressure can prevent them from running. A brand-new cache cannot predict unknown pipeline descriptions. First-use hitches remain possible.
+
+During gameplay the progress thread can enqueue one registered graphics pipeline per idle tick, with at most 128 outstanding live predictions. First requests release slots. A new scene can trigger a prediction for related shader sets. No prediction adds an entry to draw history. Search the log for `graphics forecast` and `live graphics forecast`. The live counts describe issued predictions, first requests that were ready or late, and unused jobs. They do not measure time saved.
+
+### Comparing with sibling warming
+
+Use the same executable, game save, driver, graphics settings and route for both runs. Start each with an independent copy of the **same** pre-run pipeline cache and driver cache. Use separate copies of the same save data and keep frame generation off. Set `LARP_LINUX_CACHE` and `LARP_LINUX_DATA` to each run's own directories. Match the driver cache through your driver settings. Wait for the startup queue to drain before entering the world. Keep cold and warm results separate. Replace the example paths with the title and your two snapshot directories.
+
+```bash
+game=/path/to/title
+control=/path/to/control
+trial=/path/to/forecast
+export LARP_FRAME_GENERATION=off
+
+# Control with the existing sibling selector
+LARP_LINUX_CACHE="$control/cache" LARP_LINUX_DATA="$control/data" \
+LARP_LAZY_PIPELINES=1 LARP_LAZY_DRAWN_REPLAY=1 LARP_PRELOAD_NO_DEPTH=auto \
+  LARP_CUT_PSO_PRELOAD=1 LARP_WARM_SIBLINGS=1 LARP_FORECAST_PIPELINES=0 \
+  bash linux/run.sh "$game"
+
+# Forecast with the second set of copies
+LARP_LINUX_CACHE="$trial/cache" LARP_LINUX_DATA="$trial/data" \
+  bash linux/run.sh --predictive-startup "$game"
+```
+
+For timed comparisons follow the [VIrage procedure](../docs/visual-regression.md) on a supported host. The commands above illustrate play settings only. The standard collector isolates its environment, so verify the actual policy in each runtime log. Report startup time, memory skips, first-use stalls and frame-time tails. Several threads can wait on the same pipeline concurrently.
+
+### Check the ranking against a later session
+
+Copy the cache's `pipelines` directory before playing and again after a clean exit. Set `FORECAST_BEFORE` and `FORECAST_AFTER` to those directories as seen by the test executable. Run the test alone. On Windows, use `cargo test --locked -p larp-gpu --lib compare_forecast_coverage -- --ignored --nocapture`. For a Linux cross-build with Wine, use the build prerequisites above, then run the test executable that Cargo prints.
+
+```bash
+cargo xwin test --locked --target x86_64-pc-windows-msvc -p larp-gpu --lib --no-run
+FORECAST_BEFORE="$(winepath -w "$before")" FORECAST_AFTER="$(winepath -w "$after")" \
+  wine "$test_exe" compare_forecast_coverage --ignored --nocapture
+```
+
+Both selectors see only the earlier catalog and history. Compare the selected counts too. The forecast can select up to 384 candidates and sibling warming up to 128. The test counts distinct new base draws represented in that catalog and prints how many each selector predicted. It excludes previously drawn bases and known quad variants. A match measures coverage. It does not establish that compilation finished in time or that a frame was faster. Keep both snapshots private.
+
 ## Existing Wine installation
 
 Use a dedicated, initialized 64-bit prefix with the standard `Z:` mapping to `/`. Configure x64 **vkd3d-proton** (`d3d12.dll`, `d3d12core.dll`) and **[DXVK](https://github.com/doitsujin/dxvk)** (`dxgi.dll`) in the prefix's `drive_c/windows/system32`, or put the three trusted x64 DLLs next to `vodka.exe`. Wine's built-ins alone are insufficient. Do not mix the same prefix between plain Wine and Proton.

@@ -76,6 +76,47 @@ impl std::fmt::Display for Cancelled {
 }
 impl std::error::Error for Cancelled {}
 
+// Commands create the shader directory during planning. Test its contents,
+// not merely the directory. Version markers from older launchers cannot
+// invalidate entries keyed by shader inputs and driver compatibility.
+#[cfg(windows)]
+fn first_start_prepare(root: &Path, cache: &Path) -> bool {
+    let shaders = cache.join("shaders");
+    let empty = match fs::read_dir(shaders) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let pipelines = cache.join("pipelines");
+    empty || (!pipelines.join("created-pipelines.bin").exists()
+        && !pipelines.join("created-shaders.bin").exists()
+        && root.join("pipelines-list/created-pipelines.bin").is_file())
+}
+
+#[cfg(windows)]
+#[test]
+fn launcher_version_changes_never_force_preparation_or_erase_progress() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cache = root.join("custom-cache");
+    assert!(first_start_prepare(root, &cache));
+    for dir in ["logs", "pipelines-list", "custom-cache/shaders", "custom-cache/pipelines"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    assert!(first_start_prepare(root, &cache));
+    fs::write(root.join("logs/last-launcher-version"), b"1.3.5").unwrap();
+    fs::write(root.join("logs/recompile-after-update"), b"1.3.5").unwrap();
+    let partial = cache.join("shaders/partial.bin");
+    fs::write(&partial, b"partial").unwrap();
+    assert!(!first_start_prepare(root, &cache));
+    fs::write(root.join("pipelines-list/created-pipelines.bin"), b"shipped").unwrap();
+    assert!(first_start_prepare(root, &cache));
+    let learned = cache.join("pipelines/created-pipelines.bin");
+    fs::write(&learned, b"learned").unwrap();
+    assert!(!first_start_prepare(root, &cache));
+    assert_eq!(fs::read(learned).unwrap(), b"learned");
+    assert_eq!(fs::read(partial).unwrap(), b"partial");
+}
+
 impl Runner {
     fn reserve(&self, kind: Kind) -> Result<Operation> {
         let mut active = self.active.lock().unwrap();
@@ -285,6 +326,10 @@ impl Runner {
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
+                #[cfg(windows)]
+                if first_start_prepare(root, &config.paths.cache_dir) {
+                    self.prepare_before_play(ctx, config, root, output)?;
+                }
             }
             Kind::Shaders => {
                 crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
@@ -325,6 +370,34 @@ impl Runner {
             return Ok(report);
         }
         Ok(report)
+    }
+
+    // Keep the Play reservation across the optional first preparation and
+    // restore its status before the NTC gate. Stop must cancel the whole Play.
+    #[cfg(windows)]
+    fn prepare_before_play(
+        &self,
+        ctx: &LaunchContext,
+        config: &Config,
+        root: &Path,
+        output: &mut Output,
+    ) -> Result<()> {
+        self.check_cancelled()?;
+        let command = planned(ctx, config, root, Kind::Shaders, false)?;
+        output.note("First start: preparing shaders from local game files");
+        output.status.kind = Kind::Shaders;
+        let result = self.execute(command, output, false);
+        output.status.kind = Kind::Play;
+        output.status.done = None;
+        output.status.total = None;
+        let report = result?;
+        self.check_cancelled()?;
+        if report.exit.success() && !report.diagnostics.preparation.incomplete() {
+            output.note("First start: shaders prepared");
+        } else {
+            output.note("First start: shader preparation incomplete. The game will compile on demand.");
+        }
+        Ok(())
     }
 
     pub(super) fn should_translate(

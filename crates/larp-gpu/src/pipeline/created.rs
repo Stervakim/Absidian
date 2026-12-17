@@ -54,6 +54,8 @@ use super::Shader;
 use super::host::GraphicsState;
 
 const FILE: &str = "created-pipelines.bin";
+mod shipped;
+pub use shipped::ShippedPipelines;
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
 const SHADERS_FILE: &str = "created-shaders.bin";
@@ -372,6 +374,11 @@ fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
     out.flush()
 }
 
+#[cfg(test)]
+pub(super) fn snapshot_draws(dir: &Path) -> HashSet<String> {
+    read_keys(&dir.join(DRAWN_FILE))
+}
+
 fn read_keys(path: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
     read_key_lines(BufReader::new(file))
@@ -605,6 +612,27 @@ pub(crate) fn selected_containers(needed: &HashSet<&str>) -> HashMap<String, Sto
     load_containers(Some(needed))
 }
 
+/// Optional cost scan on the listing thread. Retain only sizes and hashes.
+/// A damaged or incomplete catalog must not displace ordinary predictions.
+pub(super) fn forecast_lengths() -> Option<HashMap<String, usize>> {
+    shader_lengths(&super::blobs::dir()?.join(SHADERS_FILE))
+}
+
+fn shader_lengths(path: &std::path::Path) -> Option<HashMap<String, usize>> {
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    read_lengths(BufReader::with_capacity(IO_BUFFER, file), len)
+}
+
+fn read_lengths(input: impl Read, len: u64) -> Option<HashMap<String, usize>> {
+    let mut sizes = HashMap::new();
+    let whole = read_records(input, SHADERS_TAG, |body| {
+        sizes.insert(blake3::hash(body).to_hex()[..16].to_owned(), body.len());
+        true
+    }).ok()?;
+    (whole == len && !sizes.is_empty()).then_some(sizes)
+}
+
 fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
@@ -628,6 +656,20 @@ mod replay_tests {
         assert_eq!(*full, hash);
         assert_eq!(body, bytes);
         body
+    }
+
+    #[test]
+    fn forecast_cost_scan_requires_complete_shader_records() {
+        let mut file = SHADERS_TAG.to_vec();
+        push(&mut file, b"one");
+        push(&mut file, b"second");
+        let n = file.len();
+        let entries = read_lengths(file.as_slice(), n as u64).unwrap();
+        assert_eq!(entries[&blake3::hash(b"second").to_hex()[..16]], 6);
+        for end in n-5..n {
+            assert!(read_lengths(&file[..end], end as u64).is_none());
+        }
+        assert!(read_lengths(file.as_slice(), n as u64 + 1).is_none());
     }
 
     #[test]
@@ -901,6 +943,12 @@ impl Stream {
 }
 
 impl Listed {
+    /// parse() interns identical state streams. The ID is for equality
+    /// within one live list only and never influences ranking order.
+    pub(super) fn state_id(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize)
+    }
+
     pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
         let stream = self.state.as_ref()?;
         if let Some(state) = stream.decoded.borrow().upgrade() {

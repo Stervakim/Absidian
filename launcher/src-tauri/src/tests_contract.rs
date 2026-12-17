@@ -83,7 +83,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
-            "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full", "ntcMode": "off", "ntcHud": true, "textureCacheV2": false,
+            "subrenderWorkers": 0, "lazyPipelines": false, "forecastPipelines": false, "texturePageDecommit": false, "prepareMode": "full", "ntcMode": "off", "ntcHud": true, "textureCacheV2": false,
             "performanceProfile": "balanced", "dsEffects": false,
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true,
             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
@@ -408,7 +408,7 @@ fn portable_bootstrap_advertises_the_local_engine_and_on_demand_updates() {
     assert!(boot.notice.is_none());
     assert!(!boot.first_run);
     let response = serde_json::to_value(boot).unwrap();
-    assert_eq!(response["displayName"], "Absidian R11 0.7.7");
+    assert_eq!(response["displayName"], "Absidian R12 0.7.7");
     let platform = &response["platform"];
     assert_eq!(platform["updateMode"], "disabled");
     let actions = platform["actions"].as_array().unwrap();

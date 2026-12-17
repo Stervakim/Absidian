@@ -6,6 +6,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 mode=play
 prepare_mode=
 print_env=0
+predictive=0
 game=
 game_dir=
 while (($#)); do
@@ -21,11 +22,13 @@ while (($#)); do
                 esac
             fi ;;
         --print-env) print_env=1 ;;
+        --predictive-startup) predictive=1 ;;
         -h|--help)
             echo 'Usage: bash linux/run.sh [--print-env] [--dry-run] GAME_EXE_OR_DIR [-- vodka run options...]'
             echo '       bash linux/run.sh [--print-env] --prepare full|balanced|fast GAME_EXE_OR_DIR'
             echo '       bash linux/run.sh [--print-env] --config'
             echo '       bash linux/run.sh [--print-env] --prepare-shaders|--translate GAME_DIR [-- options...]'
+            echo 'Play only: --predictive-startup replays prior draws and selected predictions. New draws can hitch.'
             echo 'Preparation scans the game directory without starting gameplay.'
             echo 'Only --print-env skips Wine/Proton. --dry-run loads the title and stops after import binding.'
             exit 0 ;;
@@ -37,6 +40,15 @@ while (($#)); do
     esac
     shift
 done
+
+if ((predictive)); then
+    [[ $mode == play ]] || die '--predictive-startup applies only to play.'
+    # make::predictions requires Auto even on Wine. Lazy admission still
+    # excludes unpredicted shadow casters and keeps compute/bake/cull.
+    export LARP_LAZY_PIPELINES=1 LARP_LAZY_DRAWN_REPLAY=1 LARP_PRELOAD_NO_DEPTH=auto
+    export LARP_CUT_PSO_PRELOAD=1 LARP_WARM_SIBLINGS=1 LARP_FORECAST_PIPELINES=1
+    printf '%s\n' 'VODKA: predictive startup, draw history and bounded graphics forecasts enabled.' >&2
+fi
 
 if [[ $mode == config ]]; then
     [[ -z $game && $# == 0 ]] || die '--config takes no game path or additional arguments.'
