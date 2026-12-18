@@ -8152,6 +8152,7 @@ struct SubmitCopies {
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     spans: Vec<RefreshSpan>,
+    large_ranges: FastSet<(usize, usize, usize)>,
     by_shadow: FastMap<usize, usize>,
     // (list occurrence, step index), retaining repeated lists and the
     // insertion point of each list's dynamically generated card writes.
@@ -8208,6 +8209,7 @@ impl SubmitCopies {
         self.by_copy.clear();
         self.spans.clear();
         self.by_shadow.reuse();
+        self.large_ranges.reuse();
         self.writes.clear();
     }
 
@@ -9478,37 +9480,57 @@ fn late_line(frames: f64) {
 fn push_declared_range<T>(
     out: &mut Vec<(T, Vec<(usize, usize)>)>,
     by_key: &mut FastMap<usize, usize>,
+    seen: &mut FastSet<(usize, usize, usize)>,
     key: usize,
     make: impl FnOnce() -> T,
     range: (usize, usize),
 ) {
-    if let Some(&idx) = by_key.get(&key) {
-        let ranges = &mut out[idx].1;
-        if !ranges.contains(&range) {
-            ranges.push(range);
+    use std::collections::hash_map::Entry;
+    let idx = match by_key.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(out.len());
+            out.push((make(), vec![range]));
+            return;
         }
-    } else {
-        let idx = out.len();
-        by_key.insert(key, idx);
-        out.push((make(), vec![range]));
+        Entry::Occupied(slot) => *slot.get(),
+    };
+    let ranges = &mut out[idx].1;
+    if ranges.last() == Some(&range) {
+        return;
     }
+    // Preserve first-seen order. Only index a slot when adding its 17th distinct range.
+    const LINEAR: usize = 16;
+    if ranges.len() <= LINEAR {
+        if ranges.contains(&range) {
+            return;
+        }
+        if ranges.len() == LINEAR {
+            seen.extend(ranges.iter().map(|&(a, b)| (idx, a, b)));
+            seen.insert((idx, range.0, range.1));
+        }
+    } else if !seen.insert((idx, range.0, range.1)) {
+        return;
+    }
+    ranges.push(range);
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList], writes: &[(usize, usize)]) -> Vec<Declared> {
+fn declared_writes(runs: &[&HostList], copies: &mut SubmitCopies) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
-    let mut by_shadow: FastMap<usize, usize> = FastMap::default();
+    // Refresh spans have been consumed. Reuse their slot map until reset.
+    copies.by_shadow.reuse();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         push_declared_range(
             &mut back,
-            &mut by_shadow,
+            &mut copies.by_shadow,
+            &mut copies.large_ranges,
             std::sync::Arc::as_ptr(shadow) as usize,
             || shadow.clone(),
             (address, address + len),
         );
     };
-    let mut writes = writes.iter().copied().peekable();
+    let mut writes = copies.writes.iter().copied().peekable();
     for (i, list) in runs.iter().enumerate() {
         if writes.peek().is_some_and(|&(list, _)| list == i) {
             let deferred = list.deferred();
@@ -13337,9 +13359,7 @@ impl Host {
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        lists.reserve(2 * runs.len());
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
@@ -13485,7 +13505,7 @@ impl Host {
             if !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
                 list.finish_pending_close();
             }
-            list.run_deferred(&mut batch, has_plans);
+            let ends_at_write = list.run_deferred(&mut batch, has_plans);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -13496,7 +13516,7 @@ impl Host {
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
-            let write_mark = late && list.ends_at_write();
+            let write_mark = late && ends_at_write;
             let folded = list.fold_barriers(fold_barriers && !released, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
                     let next = runs.get(i + 1)?;
@@ -13692,7 +13712,7 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs, &copies.writes);
+        let back = declared_writes(runs, &mut copies);
         copies.reset();
         SUBMIT_COPIES.set(copies);
         let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -16310,7 +16330,7 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch, has_plans: bool) {
+    fn run_deferred(&self, batch: &mut Batch, has_plans: bool) -> bool {
         #[cfg(debug_assertions)]
         let planned_len = PLANNED.with_borrow(FastMap::len);
         let mut copies = CopyRuns::default();
@@ -16347,7 +16367,9 @@ impl HostList {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let mut clean_gap = TakenGap::default();
-        for step in &self.deferred().copies {
+        let deferred = self.deferred();
+        let ends_at_write = deferred.ends_at_write;
+        for step in &deferred.copies {
             if !matches!(step, Step::Copy(..) | Step::Fill(..)) {
                 clean_gap = TakenGap::default();
                 copies.stop();
@@ -16554,6 +16576,7 @@ impl HostList {
                 }
             };
         }
+        drop(deferred);
         copies.stop();
         if copies.bytes != 0 || !copies.elapsed.is_zero() {
             PREPARING[0].fetch_add(copies.elapsed.as_micros() as u64, Ordering::Relaxed);
@@ -16561,6 +16584,7 @@ impl HostList {
         }
         #[cfg(debug_assertions)]
         debug_assert_eq!(planned_len, PLANNED.with_borrow(FastMap::len));
+        ends_at_write
     }
 }
 
@@ -16599,6 +16623,7 @@ struct Batch {
     /// An unwind drops these with the batch before its storage can be reused.
     card_copies: Vec<CardCopy>,
     refreshes: Vec<Gathered>,
+    watch_ranges: Vec<(usize, usize)>,
     // Reused only after the preceding parallel refresh has joined.
     wide_bytes: Option<std::sync::Arc<AtomicU64>>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
@@ -16638,23 +16663,19 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
+        let at = *self.index.entry(key).or_insert_with(|| {
+            self.refreshes.push(Gathered {
+                shadow: shadow.clone(),
+                from: usize::MAX,
+                to: 0,
+                exact: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                members: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact_members: Vec::new(),
+            });
+            self.refreshes.len() - 1
+        });
         &mut self.refreshes[at]
     }
 
@@ -16759,13 +16780,13 @@ impl Batch {
         let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
+            self.watch_ranges.extend(self
                 .refreshes
                 .iter()
                 .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+                .map(|r| (r.from, r.to)));
+            crate::watch::ask_ahead(&self.watch_ranges);
+            self.watch_ranges.reuse();
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
@@ -21560,11 +21581,23 @@ mod lazy_touch_and_submit_tests {
         let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut seen = FastSet::default();
         for &(key, range) in &fixed {
-            push_declared_range(&mut fast, &mut by_key, key, || key, range);
+            push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
         assert_eq!(fast, linear);
+        assert!(seen.is_empty());
+        for i in (0..16).chain(0..16).chain(16..256).chain((0..256).rev()) {
+            for key in [7, 8] {
+                let r = (i, i + 1);
+                push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, r);
+                linear_push_declared(&mut linear, key, r);
+            }
+        }
+        assert_eq!(seen.len(), 512);
+        assert_eq!(fast, linear);
+        seen.reuse();
 
         let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
         let mut next = || -> usize {
@@ -21581,7 +21614,7 @@ mod lazy_touch_and_submit_tests {
             let addr = (next() % 12) * 64;
             let len = ((next() % 4) + 1) * 64;
             let range = (addr, addr + len);
-            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, key, || key, range);
+            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);

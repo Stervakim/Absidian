@@ -476,6 +476,9 @@ pub(super) fn build(
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    // Local Prep8 test build. Keep the saved launch profile unchanged.
+    child.env("LARP_THIN_THREADS", "8").env("LARP_LOG_HITCH_DETAIL", "1");
+
     if launch.subrender_workers == 0 {
         child.env_remove("LARP_SUBRENDER_WORKERS");
     } else {

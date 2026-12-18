@@ -46,6 +46,8 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         assert_eq!(dry.get_program(), live.get_program());
         assert!(dry.get_args().eq(live.get_args()));
         assert!(dry.get_envs().eq(live.get_envs()));
+        assert_eq!(child_env(&live, "LARP_THIN_THREADS"), Some(std::ffi::OsStr::new("8")));
+        assert_eq!(child_env(&live, "LARP_LOG_HITCH_DETAIL"), Some(std::ffi::OsStr::new("1")));
     }
 }
 
