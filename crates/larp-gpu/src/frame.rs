@@ -78,6 +78,12 @@ thread_local! {
 }
 
 fn wait_until(deadline: Instant, now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+    static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ADAPTIVE.get_or_init(|| std::env::var("LARP_ADAPTIVE_SPIN").is_ok_and(|v| v.trim() == "1")) {
+        // Preserve the original deadline and spin margin under CPU contention.
+        let mut fixed = WakeHistory::NEW;
+        return wait_with_history(deadline, now, sleep, &mut fixed);
+    }
     let mut history = WAKE.get();
     let result = wait_with_history(deadline, now, sleep, &mut history);
     WAKE.set(history);

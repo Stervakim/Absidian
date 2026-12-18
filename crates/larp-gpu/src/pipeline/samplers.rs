@@ -488,7 +488,7 @@ mod tests {
         assert!(!raises(&short, 16) && !raises(&comparing, 16));
         // A replacement shader's stay as written, whatever is asked.
         let all = TITLE.map(|w| sampler(&w));
-        assert_eq!(applied(&all, true), all);
+        assert_eq!(applied(&all, true).as_ref(), all.as_slice());
         // Every raised sampler has a listed place: no run's own number, nothing made.
         let mut made = LISTED.to_vec();
         for (i, w) in TITLE.iter().enumerate() {
