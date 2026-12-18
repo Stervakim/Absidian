@@ -114,7 +114,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
-        display_name: "Absidian 0.1.7 Graphics",
+        display_name: "Absidian 0.1.8 CPU & Memory",
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),

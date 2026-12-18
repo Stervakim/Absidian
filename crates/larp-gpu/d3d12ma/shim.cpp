@@ -79,6 +79,8 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_REUSE_GAPS = 4;
+static const UINT32 PLACED_IN_OTHER_POOL = 8;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -115,6 +117,7 @@ static const size_t INFO_KEPT = 16384;
 
 struct Heaps {
     bool cache = false;
+    bool reuse_gaps = false;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
     D3D12MA::Allocator* allocator;
@@ -252,6 +255,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     made->allocator = nullptr;
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
+    made->reuse_gaps = (flags & LARP_D3D12MA_REUSE_GAPS) != 0;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
@@ -362,6 +366,18 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     return hr;
 }
 
+// Only borrow across ordinary, non-target texture pools with the same heap flags.
+// Leave the 4 KiB pool segregated: tiny placements pin large blocks for a long time.
+// Try the neighbouring size class first. The allocator checks actual alignment and
+// owns the range until its Piece is released, just as on the primary path.
+static constexpr int alternate_pool(int pool, int attempt) {
+    return pool == 0 ? (attempt == 0 ? 3 : 4)
+         : pool == 3 ? (attempt == 0 ? 0 : 4)
+         : pool == 4 ? (attempt == 0 ? 3 : 0) : -1;
+}
+static_assert(alternate_pool(1, 0) == -1 && alternate_pool(2, 1) == -1);
+static_assert(alternate_pool(4, 0) == 3 && alternate_pool(0, 1) == 4);
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -390,6 +406,28 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
                    (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+        if (hr == E_OUTOFMEMORY && !grow && heaps->reuse_gaps &&
+            info->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+            // The first no-growth search missed. Probe at most two other existing
+            // pools before growing. Record the actual pool for accounting and moves.
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const int other = alternate_pool(pool, attempt);
+                if (other < 0) break;
+                if (info->SizeInBytes > heaps->sizes[other]) continue;
+                auto trial = in; // still NEVER_ALLOCATE
+                trial.CustomPool = heaps->pools[other];
+                D3D12MA::Allocation* candidate = nullptr;
+                const HRESULT probe = heaps->allocator->AllocateMemory(&trial, info, &candidate);
+                if (SUCCEEDED(probe)) {
+                    allocation = candidate;
+                    pool = other;
+                    *how = PLACED_IN_OTHER_POOL;
+                    hr = probe;
+                    break;
+                }
+                if (probe != E_OUTOFMEMORY) break;
+            }
+        }
         if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
@@ -406,7 +444,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
-// 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
+// 4 KiB or 8 for a placement in a different size pool. 'saved' counts the savings on 4 KiB. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,

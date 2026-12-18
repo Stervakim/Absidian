@@ -78,7 +78,7 @@ fn tune_allocator() {
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 // Public label for this core-only release; the launcher/helper pairing stamp stays unchanged.
-const CORE_RELEASE: &str = "0.1.7";
+const CORE_RELEASE: &str = "0.1.8";
 
 #[derive(Parser)]
 #[command(

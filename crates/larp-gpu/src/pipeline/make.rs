@@ -41,6 +41,7 @@ use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod memory_budget;
 mod online;
 mod prebind;
 
@@ -530,13 +531,13 @@ impl Pending {
             }
         };
         // Scope both the normal description and the lost-warm-release fallback.
-        let host = || {
+        let host = || memory_budget::observe(self, || {
             if super::pso_observer().is_some() {
                 super::host::compiler_guard::with_request(self.key(), startup_active(), &self.asked, build)
             } else {
                 build()
             }
-        };
+        });
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk` or `super::manifest`): at a
@@ -1517,6 +1518,7 @@ static HERE_STARTS: CompileStarts = CompileStarts(Mutex::new(Vec::new()));
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 fn make_here(p: &Pending) {
+    let _reservation = memory_budget::reserve(p);
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let active = drivercache::adaptive().then(|| HERE_STARTS.begin(Instant::now()));
     p.make_caught();
@@ -2889,7 +2891,12 @@ impl Queue {
         self.pop_any(worker).map(|(p, _)| p)
     }
 
+    #[cfg(test)]
     fn pop_any(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
+        self.pop_admitted(worker, u64::MAX)
+    }
+
+    fn pop_admitted(&mut self, worker: usize, room: u64) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -2899,40 +2906,38 @@ impl Queue {
         // lookahead to avoid compiling the same brand-new shader on two workers.
         let is_requested = requested.is_some();
         let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| Self::pop_from_graphics(&mut self.preload_drawn, &self.compiling))
-            .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
-            .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
-            .or_else(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))?;
+            .or_else(|| Self::pop_background(&mut self.compute_queued, &[], room))
+            .or_else(|| Self::pop_background(&mut self.preload_drawn, &self.compiling, room))
+            .or_else(|| Self::pop_background(&mut self.preload_shadows, &self.compiling, room))
+            .or_else(|| Self::pop_background(&mut self.preload_other, &self.compiling, room))
+            .or_else(|| Self::pop_background(&mut self.queued, &self.compiling, room))?;
         self.begin(worker, &p);
         Some((p, is_requested))
     }
 
-    /// The first queued graphics pipeline in `lane` none of whose shaders
-    /// another worker is compiling for the first time, within [`GRAPHICS_SCAN`]
-    /// of the front; else the front one (larpcity/larp#4434: -14% cold CPU).
-    fn pop_from_graphics(
+    /// Keep a denied job queued so an urgent draw can promote it. Within the
+    /// existing lookahead, prefer an eligible PSO without a stage conflict;
+    /// fall back to the first eligible job, never a denied one.
+    fn pop_background(
         lane: &mut VecDeque<Arc<Pending>>,
         compiling: &[(usize, usize)],
+        room: u64,
     ) -> Option<Arc<Pending>> {
         while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
             lane.pop_front();
         }
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            lane.iter()
-                .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|(k, _)| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
-        };
-        lane.remove(at)
+        let mut first = None;
+        for (i, p) in lane.iter().take(GRAPHICS_SCAN).enumerate() {
+            if p.queue_state.load(Ordering::Relaxed) != QUEUED || !memory_budget::fits(p, room) {
+                continue;
+            }
+            first.get_or_insert(i);
+            if compiling.is_empty() || !p.stage_keys().any(|(k, _)| compiling.iter().any(|&(_, c)| c == k)) {
+                first = Some(i);
+                break;
+            }
+        }
+        lane.remove(first?)
     }
 }
 
@@ -3078,6 +3083,7 @@ fn donate_priority(p: &Pending, slots: &[WorkerSlot], level: i32) {
 }
 
 struct PipelineOwnerGuard<'a> {
+    _reservation: Option<memory_budget::Reservation<'static>>,
     p: Arc<Pending>,
     slot: &'a WorkerSlot,
     token: u64,
@@ -3093,7 +3099,8 @@ impl<'a> PipelineOwnerGuard<'a> {
     ) -> Self {
         let token = pack_owner(index, slot.begin_recording());
         p.owner.store(token, Ordering::Release);
-        Self { p, slot, token, requested, bulk, current_bulk }
+        let reservation = memory_budget::reserve(&p);
+        Self { _reservation: reservation, p, slot, token, requested, bulk, current_bulk }
     }
 
     fn prepare(&mut self) {
@@ -3161,7 +3168,7 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
         if matches!(work, Work::Any) && crate::drivercache::pressure_check_pending()
             && PHASE_PRELOADS.enabled(bulk)
             && let Some(floor) = drawn_floor
-            && let Some(delay) = queue.preload_delay(floor, Instant::now(), sample)
+            && let Some(delay) = queue.preload_delay(floor, Instant::now(), &mut sample)
         {
             queue.done(worker);
             queue = work.signal().wait_timeout(queue, delay)
@@ -3169,7 +3176,10 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
             continue;
         }
         let popped = match work {
-            Work::Any => queue.pop_any(worker),
+            Work::Any => {
+                let room = if queue.has_jobs() { memory_budget::room(&mut sample) } else { u64::MAX };
+                queue.pop_admitted(worker, room)
+            }
             Work::Requested => queue.pop_requested(worker).map(|p| (p, true)),
             Work::Parked => {
                 queue.done(worker);
@@ -3182,7 +3192,16 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
             let slot = &PIPELINE_WORKER_SLOTS.get().unwrap()[worker];
             return Some(PipelineOwnerGuard::begin(p, slot, worker, requested, bulk, current_bulk));
         }
-        queue = work.signal().wait(queue).unwrap_or_else(|e| e.into_inner());
+        // The queue can remain nonempty only when every candidate was
+        // deferred. A reservation release or a draw wakes us; the bounded
+        // retry covers headroom changes and notifications racing the wait.
+        if work == Work::Any && queue.has_jobs() {
+            memory_budget::delayed();
+            queue = work.signal().wait_timeout(queue, Duration::from_millis(25))
+                .unwrap_or_else(|e| e.into_inner()).0;
+        } else {
+            queue = work.signal().wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -3781,6 +3800,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
+        memory_budget::report();
         super::shed_dxil();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
@@ -4459,6 +4479,34 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn memory_budget_keeps_denied_jobs_promotable_and_runs_light_work() {
+        let heavy = |stage| {
+            let mut s = test_shader(stage, "0123456789abcdef");
+            Arc::get_mut(&mut s).unwrap().container.resize(192 << 10, 0);
+            Arc::new(Pending::new(vec![s], None))
+        };
+        let compute = heavy("compute");
+        let graphics = heavy("pixel");
+        let small = Arc::new(Pending::new(vec![test_shader("pixel", "abcdef0123456789")], None));
+        let mut q = Queue::new();
+        for p in [&compute, &graphics, &small] {
+            assert_eq!(q.push(p, QUEUED), Some(true));
+        }
+        let (p, urgent) = q.pop_admitted(0, 0).unwrap();
+        assert!(!urgent && Arc::ptr_eq(&p, &small));
+        assert!(q.pop_admitted(0, 0).is_none());
+        assert_eq!(compute.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(q.push(&graphics, REQUESTED), Some(false));
+        let (p, urgent) = q.pop_admitted(0, 0).unwrap();
+        assert!(urgent && Arc::ptr_eq(&p, &graphics));
+        assert!(q.pop_admitted(0, 0).is_none());
+        let (p, urgent) = q.pop_admitted(0, u64::MAX).unwrap();
+        assert!(!urgent && Arc::ptr_eq(&p, &compute));
+        assert!(q.pop_admitted(0, u64::MAX).is_none());
+        assert!(!q.has_jobs());
     }
 
     #[test]

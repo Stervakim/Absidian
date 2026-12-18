@@ -1300,8 +1300,15 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`] / [`wide_for_each`]: pending batches in FIFO
 /// order, and the condvar that wakes sleeping workers.
 struct Workers {
-    batches: Mutex<std::collections::VecDeque<Arc<dyn WideTask>>>,
+    batches: Mutex<std::collections::VecDeque<QueuedBatch>>,
     more: std::sync::Condvar,
+    count: usize,
+}
+
+struct QueuedBatch {
+    task: Arc<dyn WideTask>,
+    // None keeps the original unbounded, caller-helping FIFO.
+    helpers: Option<usize>,
 }
 
 /// Type-erased batch whose items are claimed by the caller and the worker pool.
@@ -1416,25 +1423,76 @@ pub(crate) fn wide_behind() {
 /// calls of the submitting side and their wall time (microseconds), the
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
-/// run by a caller.
+/// run by a caller; batches redirected inline and actual returns from the
+/// worker sleep (including spurious wakes).
 #[cfg(feature = "diagnostics")]
-static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static WIDE_POOL: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// [`WIDE_POOL`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn wide_stats() -> [u64; 7] {
+pub(crate) fn wide_stats() -> [u64; 9] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// Peeks the first non-exhausted batch in `batches`, popping any exhausted head
-/// batches in O(1) amortized time.
-fn peek_batch(
-    batches: &mut std::collections::VecDeque<Arc<dyn WideTask>>,
+/// Claim under the queue lock so even workers finishing another batch
+/// cannot exceed the number of helpers requested. Once the last helper
+/// starts, expose the next batch without waiting for this one to finish.
+fn claim_batch(
+    batches: &mut std::collections::VecDeque<QueuedBatch>,
 ) -> Option<Arc<dyn WideTask>> {
-    while batches.front().is_some_and(|b| b.exhausted()) {
+    while batches.front().is_some_and(|b| b.task.exhausted()) {
         batches.pop_front();
     }
-    batches.front().cloned()
+    let head = batches.front_mut()?;
+    if let Some(left) = &mut head.helpers {
+        debug_assert!(*left > 0);
+        *left -= 1;
+        if *left == 0 {
+            return batches.pop_front().map(|b| b.task);
+        }
+    }
+    Some(head.task.clone())
+}
+
+fn adaptive_refresh() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ENABLED, "LARP_ADAPTIVE_REFRESH", "size refresh teams by touched pages")
+}
+
+const MAX_HELPERS: usize = 6;
+
+/// Plain refreshes ask for whole write-watched pages. Exact ranges are
+/// copied by byte instead. This is a work estimate, never a copy bound.
+pub(crate) fn refresh_bytes(from: usize, to: usize, exact: &[(usize, usize)]) -> usize {
+    let mut bytes = if from < to {
+        ((to - 1) / PAGE - from / PAGE + 1).saturating_mul(PAGE)
+    } else {
+        0
+    };
+    for &(start, end) in exact {
+        if bytes >= WIDE_JOB {
+            break;
+        }
+        bytes = bytes.saturating_add(end.saturating_sub(start));
+    }
+    bytes
+}
+
+/// Budget roughly half a MiB per participant, including the caller.
+/// Charge one page for the per-item lookup even on exact-only refreshes,
+/// and cap a single unsplittable item at one group. Stop scanning as soon
+/// as the team is full. Saturation is bounded even for bad range hints.
+fn refresh_helpers<T>(items: &[T], estimate: impl Fn(&T) -> usize) -> usize {
+    const PER_LANE: usize = WIDE_JOB / 2;
+    let limit = items.len().saturating_sub(1).min(MAX_HELPERS);
+    let mut bytes = 0;
+    for item in items {
+        bytes += estimate(item).clamp(PAGE, WIDE_JOB);
+        if bytes >= (limit + 1) * PER_LANE {
+            return limit;
+        }
+    }
+    (bytes / PER_LANE).saturating_sub(1)
 }
 
 fn workers() -> &'static Workers {
@@ -1443,10 +1501,10 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         batches: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
+        count: (crate::host::effective_frame_threads() / 4).clamp(2, MAX_HELPERS),
     });
     STARTED.call_once(|| {
-        let n = (crate::host::effective_frame_threads() / 4).clamp(2, 6);
-        for i in 0..n {
+        for i in 0..workers.count {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
@@ -1455,10 +1513,12 @@ fn workers() -> &'static Workers {
                         let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(batch) = peek_batch(&mut batches) {
+                            if let Some(batch) = claim_batch(&mut batches) {
                                 break batch;
                             }
                             batches = workers.more.wait(batches).unwrap_or_else(|e| e.into_inner());
+                            #[cfg(feature = "diagnostics")]
+                            WIDE_POOL[8].fetch_add(1, Ordering::Relaxed);
                         }
                     };
                     batch.run(None);
@@ -1476,6 +1536,14 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     items: Vec<T>,
     work: F,
 ) {
+    wide_refresh(items, |_| PAGE, work);
+}
+
+pub(crate) fn wide_refresh<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
+    items: Vec<T>,
+    estimate: impl Fn(&T) -> usize,
+    work: F,
+) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
     if items.len() < 2 {
         for item in items {
@@ -1488,22 +1556,60 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
 
+    let helpers = adaptive_refresh().then(|| refresh_helpers(&items, estimate));
+    if helpers == Some(0) {
+        // No pool, queue, batch allocation or wake for short refreshes.
+        // Match WideBatch: run every sibling even when one job panics.
+        let mut first = None;
+        for item in items {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item))) {
+                first.get_or_insert(payload);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let at = if behind { 3 } else { 0 };
+            WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+            WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            WIDE_POOL[7].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(payload) = first {
+            std::panic::resume_unwind(payload);
+        }
+        return;
+    }
     let workers = workers();
+    let helpers = helpers.map(|n| n.min(workers.count));
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
-    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
-    workers.more.notify_all();
-
-    while batch.remaining.load(Ordering::Acquire) > 0 {
-        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
-        let Some(head) = next else {
-            break;
-        };
-        let foreign = !Arc::ptr_eq(&head, &task);
-        let _ran = head.run(foreign.then_some(&batch.remaining));
-        #[cfg(feature = "diagnostics")]
-        if foreign && _ran > 0 {
-            WIDE_POOL[6].fetch_add(_ran as u64, Ordering::Relaxed);
+    {
+        let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
+        // A fast caller may finish before a worker wakes.
+        while batches.front().is_some_and(|b| b.task.exhausted()) {
+            batches.pop_front();
+        }
+        batches.push_back(QueuedBatch { task: task.clone(), helpers });
+    }
+    if let Some(count) = helpers {
+        for _ in 0..count {
+            workers.more.notify_one();
+        }
+        // Every adaptive batch owns its caller slot, so a busy pool or
+        // another submitter can never prevent us from claiming our work.
+        batch.run(None);
+    } else {
+        workers.more.notify_all();
+        while batch.remaining.load(Ordering::Acquire) > 0 {
+            let next = claim_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
+            let Some(head) = next else {
+                break;
+            };
+            let foreign = !Arc::ptr_eq(&head, &task);
+            let _ran = head.run(foreign.then_some(&batch.remaining));
+            #[cfg(feature = "diagnostics")]
+            if foreign && _ran > 0 {
+                WIDE_POOL[6].fetch_add(_ran as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1554,7 +1660,8 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide_for_each(copy_groups(snaps), |group| {
+    // Every non-final group spans WIDE_JOB bytes.
+    wide_refresh(copy_groups(snaps), |_| WIDE_JOB, |group| {
         for (src, dst, len) in group {
             // SAFETY: the caller's ranges: a host copy's mapping and
             // its snapshot, which do not overlap.
@@ -1720,7 +1827,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     }
     let found: Arc<Mutex<Found>> = Arc::default();
     let found_work = found.clone();
-    wide_for_each(groups, move |group| {
+    wide_refresh(groups, |_| WIDE_JOB, move |group| {
         let mut mine: Found = Vec::with_capacity(group.len());
         for (data, before, start, from, to, which, place) in group {
             let mut pieces = Vec::new();
@@ -7096,6 +7203,72 @@ mod wide_pool_tests {
     use crate::watch::PAGE;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn refresh_team_accounts_for_page_boundaries_exact_ranges_and_skew() {
+        use super::{MAX_HELPERS, WIDE_JOB, refresh_bytes, refresh_helpers};
+        assert_eq!(refresh_bytes(PAGE - 1, PAGE + 1, &[(10, 15)]), 2 * PAGE + 5);
+        assert_eq!(refresh_bytes(usize::MAX, 0, &[(4, 9), (8, 8)]), 5);
+        assert_eq!(refresh_bytes(0, usize::MAX, &[]), usize::MAX);
+        let helpers = |sizes: &[usize]| refresh_helpers(sizes, |size| *size);
+        assert_eq!(helpers(&[]), 0);
+        assert_eq!(helpers(&[usize::MAX]), 0);
+        assert_eq!(helpers(&[PAGE; 4]), 0);
+        assert_eq!(helpers(&[PAGE; 16]), 1);
+        assert_eq!(helpers(&[usize::MAX, 0, 0, 0]), 1);
+        assert_eq!(helpers(&[WIDE_JOB; 3]), 2);
+        assert_eq!(helpers(&[usize::MAX; 1024]), MAX_HELPERS);
+    }
+
+    #[test]
+    fn refresh_queue_exposes_another_batch_while_first_is_still_running() {
+        use super::{QueuedBatch, WideBatch, WideTask, claim_batch};
+        let make = || -> Arc<dyn WideTask> { Arc::new(WideBatch::new(vec![1, 2, 3], |_| {})) };
+        let (a, b) = (make(), make());
+        let mut queue = std::collections::VecDeque::from([
+            QueuedBatch { task: a.clone(), helpers: Some(1) },
+            QueuedBatch { task: b.clone(), helpers: Some(2) },
+        ]);
+        assert!(Arc::ptr_eq(&claim_batch(&mut queue).unwrap(), &a));
+        assert!(Arc::ptr_eq(&claim_batch(&mut queue).unwrap(), &b));
+        assert!(!a.exhausted());
+        assert_eq!(b.run(None), 3);
+        assert!(claim_batch(&mut queue).is_none());
+        assert_eq!(a.run(None), 3);
+    }
+
+    #[test]
+    fn concurrent_refresh_teams_and_inline_panics_complete_each_item_once() {
+        use super::{WIDE_JOB, wide_refresh};
+        use std::sync::atomic::AtomicUsize;
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let gate = &gate;
+                scope.spawn(move || {
+                    let caller = std::thread::current().id();
+                    let small = i % 2 == 0;
+                    let len = if small { 4 } else { 96 };
+                    let hits = Arc::new((0..len).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                    let seen = hits.clone();
+                    gate.wait();
+                    let failed = std::panic::catch_unwind(move || {
+                        wide_refresh((0..len).collect(), |_| if small { 1 } else { WIDE_JOB }, move |n: usize| {
+                            seen[n].fetch_add(1, Ordering::Relaxed);
+                            if small && super::adaptive_refresh() {
+                                assert_eq!(caller, std::thread::current().id());
+                            }
+                            if i == 0 && n == 1 {
+                                panic!("refresh test panic");
+                            }
+                        });
+                    });
+                    assert_eq!(failed.is_err(), i == 0);
+                    assert!(hits.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+                });
+            }
+        });
+    }
 
     #[test]
     fn wide_for_each_handles_empty_single_and_large_batches() {

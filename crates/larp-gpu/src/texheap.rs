@@ -75,6 +75,8 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const REUSE_GAPS: u32 = 4;
+const PLACED_IN_OTHER_POOL: u32 = 8;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -90,7 +92,11 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    static REUSE: OnceLock<bool> = OnceLock::new();
+    let reuse = crate::perf_flags::env_bool(&REUSE, "LARP_TEXHEAP_REUSE_GAPS", "reuse compatible texture gaps under pressure");
+    (u32::from(info_cache()) * INFO_CACHE)
+        | (u32::from(narrow_search()) * NARROW_SEARCH)
+        | (u32::from(reuse) * REUSE_GAPS)
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -222,6 +228,10 @@ pub(crate) fn texture(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if how & PLACED_IN_OTHER_POOL != 0 {
+        crate::cardmem::add(crate::cardmem::GAP_PLACEMENTS, 1);
+        crate::cardmem::add(crate::cardmem::GAP_BYTES, bytes);
+    }
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
@@ -451,6 +461,73 @@ mod tests {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
 
+    // The failure-injection counter is shared by all allocators in the process.
+    static SHIM_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_no_growth_miss_may_borrow_a_compatible_pool() {
+        let _test = SHIM_TEST.lock().unwrap();
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
+        // allocator made here, with pointers to live locals.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            for (enabled, grow, target, expected) in [(true, 0, false, 8), (false, 0, false, 1),
+                                                     (true, 1, false, 0), (true, 0, true, 1)] {
+                let mut heaps = std::ptr::null_mut();
+                let flags = (allocator_flags() & !REUSE_GAPS) | if enabled { REUSE_GAPS } else { 0 };
+                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, flags, &mut heaps).ok().unwrap();
+                let place = |width, height, allow, rt| {
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: width,
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: if rt { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
+                        ..Default::default()
+                    };
+                    let (mut resource, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                    larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0,
+                                        allow, &mut resource, &mut bytes, &mut how, &mut saved).ok().unwrap();
+                    let resource = ID3D12Resource::from_raw(resource);
+                    let (mut id, mut used, mut size) = (0, 0, 0);
+                    larp_d3d12ma_where(heaps, resource.as_raw(), &mut id, &mut used, &mut size);
+                    assert_ne!(id, 0);
+                    (resource, id, how, bytes, used)
+                };
+                // Place a large texture first, then a smaller one in an empty class.
+                let (large, first, _, large_bytes, _) = place(1024, 512, 1, false);
+                let (small, second, how, small_bytes, used) = place(512, 256, grow, target);
+                assert_eq!(how, expected);
+                assert_eq!(first == second, expected == PLACED_IN_OTHER_POOL);
+                assert_eq!(used, if first == second { large_bytes + small_bytes } else { small_bytes });
+                drop(small);
+                let (mut all, mut taken) = (0, 0);
+                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                assert_eq!(taken, large_bytes);
+                drop(large);
+                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                assert_eq!(taken, 0);
+            }
+        }
+    }
+
     /// The shim's counts of its heaps grow a map and a list, which throw where
     /// memory is short: the shim answers a failure and gives the allocator's
     /// piece back, and nothing is thrown across to Rust (which would end the
@@ -458,6 +535,7 @@ mod tests {
     /// (LarpCity PR #5691.)
     #[test]
     fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        let _test = SHIM_TEST.lock().unwrap();
         use windows::Win32::Foundation::E_OUTOFMEMORY;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;

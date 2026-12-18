@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.8 CPU & Memory
+
+- Schedule Thin translation using sampled block costs within each priority class.
+- Size refresh teams by touched pages and bytes, dispatching small batches inline.
+- Account for active heavy PSO compiles before admitting more background work.
+- Reuse compatible non-target texture pool gaps under pressure before requesting a new heap.
+
+## 0.1.7 Graphics
+
+- Add an optional graphics profile with AF 16x, Auto-Soft, RCAS 30% and device-aware point mip filtering.
+
 ## 0.1.6
 
 - Choose command handoff size from the Thin worker count. Prefer a shorter graphics list on the caller when a larger one can go to an idle worker.

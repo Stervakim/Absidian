@@ -82,6 +82,56 @@ fn balanced_inline() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_INLINE_BALANCE").ok().as_deref()))
 }
 
+fn cost_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        largest_first() && default_on_flag(std::env::var("LARP_THIN_COST").ok().as_deref())
+    })
+}
+
+// Time a representative block rather than instrumenting each command. A
+// translator's own moving ns/word reference avoids global writes and keeps
+// slow and fast cores comparable. The two queue priorities train separately.
+const COST_ONE: u32 = 256;
+const COST_MIN_WORDS: usize = 64;
+thread_local! {
+    static COST_REFERENCE: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn cost_sample(words: usize, elapsed: std::time::Duration) -> Option<u32> {
+    // Don't learn from tiny tails, timer noise, or long stalls such as a
+    // synchronous shader compile. Wall time is a hint, not CPU accounting.
+    if words < COST_MIN_WORDS || elapsed.is_zero() || elapsed > std::time::Duration::from_millis(2) {
+        return None;
+    }
+    // Keep four fractional bits so an unusually cheap first sample does
+    // not pin the 1/16 moving reference at one nanosecond per word.
+    Some(((elapsed.as_nanos() as u64 * 16 / words as u64) as u32).max(16))
+}
+
+fn smooth_cost(previous: u32, reference: &mut u32, sample: u32) -> u32 {
+    // Samples are bounded by 2 ms / 64 words. Follow the local rate slowly
+    // (1/16) and the recording's own recent work faster (1/4).
+    let base = if *reference == 0 { sample } else { *reference };
+    let clipped = sample.clamp((base / 4).max(1), base * 4);
+    *reference = (15 * base + clipped + 8) / 16;
+    let relative = (sample * COST_ONE / base).clamp(COST_ONE / 2, COST_ONE * 2);
+    let prior = if previous == 0 { COST_ONE } else { previous };
+    (3 * prior + relative + 2) / 4
+}
+
+fn weighted_words(words: u64, cost: u32) -> u64 {
+    if cost == 0 || cost == COST_ONE {
+        return words;
+    }
+    // Preserve a nonempty tail. Split the fixed-point multiply so even
+    // saturating boundary counters remain monotonic.
+    let scale = u64::from(COST_ONE);
+    let whole = (words / scale).saturating_mul(u64::from(cost));
+    let part = ((words % scale) * u64::from(cost) + scale / 2) / scale;
+    whole.saturating_add(part)
+}
+
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
@@ -334,11 +384,19 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        // Only this front knows its prior use. Don't retain a recording,
+        // index it by pointer, or wait for an unfinished previous epoch.
+        let prior = self.recording.as_ref()
+            .filter(|_| self.submitted)
+            .map_or(0, |r| r.next_cost(kind));
         self.leave();
         if self.words.capacity() == 0 {
             self.words = take_word_buf();
         }
         let recording = Arc::new(Recording::new(kind));
+        if prior != 0 {
+            recording.cost.store(prior, Relaxed);
+        }
         self.recording = Some(recording);
         self.handoff_words = chunk();
         self.unrecorded.clear();
@@ -1391,6 +1449,9 @@ pub(crate) struct Recording {
     /// Command words handed over, and translated (finer-grained LPT estimate).
     handed_words: AtomicU64,
     translated_words: AtomicU64,
+    /// Relative translation cost, Q8. One translator writes at a time.
+    /// Never used for ownership, progress, or GPU submission order.
+    cost: std::sync::atomic::AtomicU32,
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
@@ -1497,17 +1558,42 @@ impl Recording {
             translated: AtomicU64::new(0),
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
+            cost: std::sync::atomic::AtomicU32::new(0),
             owner: AtomicU64::new(0),
         }
     }
 
-    /// Remaining untranslated work for LPT (`largest_first`) scheduling:
-    /// prefers exact command word count when populated, falling back to chunk count.
+    fn next_cost(&self, kind: u32) -> u32 {
+        if self.kind == kind && self.done() && !self.abandoned.load(Relaxed)
+            && self.translated_words.load(Relaxed) >= COST_MIN_WORDS as u64
+        {
+            self.cost.load(Relaxed)
+        } else {
+            0
+        }
+    }
+
+    fn observe_cost(&self, words: usize, elapsed: std::time::Duration) {
+        let Some(sample) = cost_sample(words, elapsed) else { return };
+        if self.abandoned.load(Acquire) {
+            return;
+        }
+        COST_REFERENCE.with(|cell| {
+            let mut reference = cell.get();
+            let class = usize::from(self.kind != 0);
+            let weight = smooth_cost(self.cost.load(Relaxed), &mut reference[class], sample);
+            cell.set(reference);
+            self.cost.store(weight, Relaxed);
+        });
+    }
+
+    /// Remaining work in equivalent words. Untrained lists retain the
+    /// exact word (or chunk) counts used before cost sampling.
     #[inline]
     fn remaining_work(&self) -> u64 {
         let words = self.handed_words.load(Relaxed).saturating_sub(self.translated_words.load(Relaxed));
         if words != 0 {
-            words
+            weighted_words(words, self.cost.load(Relaxed))
         } else {
             self.handed.load(Relaxed).saturating_sub(self.translated.load(Relaxed))
         }
@@ -1640,6 +1726,7 @@ impl Recording {
         }
 
         let by_size = largest_first();
+        let measure_cost = cost_enabled();
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut tracing = false;
@@ -1777,9 +1864,15 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
+            let sample = (measure_cost && chunk.len() >= COST_MIN_WORDS && completed.is_multiple_of(4))
+                .then(std::time::Instant::now);
             let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let elapsed = sample.map(|s| s.elapsed());
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
+            }
+            if let Some(elapsed) = elapsed {
+                self.observe_cost(chunk.len(), elapsed);
             }
             prev = Some((chunk, closed));
         }
@@ -1975,6 +2068,7 @@ fn start() {
         boost = prio_mode.peak_priority(),
         early_priority = early_priority(),
         largest_first = by_size,
+        thin_cost = cost_enabled(),
         chunk_words = chunk(),
         inline_balance = by_size && balanced_inline(),
         priority = prio_mode.label(),
@@ -3847,6 +3941,94 @@ mod scheduler_tests {
             assert_eq!(chunk_for(pool, Some("1")), 64);
             assert_eq!(chunk_for(pool, Some("9000")), 1024);
         }
+    }
+
+    #[test]
+    fn translation_cost_skips_tails_and_stalls_and_limits_outliers() {
+        use std::time::Duration;
+        assert_eq!(cost_sample(0, Duration::ZERO), None);
+        assert_eq!(cost_sample(63, Duration::from_micros(20)), None);
+        assert_eq!(cost_sample(320, Duration::ZERO), None);
+        assert_eq!(cost_sample(320, Duration::from_millis(3)), None);
+        assert_eq!(cost_sample(320, Duration::from_micros(32)), Some(1_600));
+        let mut cheap_start = cost_sample(320, Duration::from_nanos(10)).unwrap();
+        smooth_cost(0, &mut cheap_start, 1_600);
+        assert!(cheap_start > 16);
+        let mut baseline = 0;
+        let cold = smooth_cost(0, &mut baseline, 100);
+        assert_eq!((cold, baseline), (COST_ONE, 100));
+        let slow = smooth_cost(cold, &mut baseline, 1_000);
+        assert_eq!(slow, 320);
+        assert_eq!(baseline, 119);
+        let cheap = smooth_cost(slow, &mut baseline, 1);
+        assert!(cheap < slow && cheap > COST_ONE / 2);
+        assert_eq!(weighted_words(0, slow), 0);
+        assert_eq!(weighted_words(1, COST_ONE / 2), 1);
+        assert_eq!(weighted_words(512, 0), 512);
+        assert_eq!(weighted_words(u64::MAX, COST_ONE * 2), u64::MAX);
+    }
+
+    #[test]
+    fn only_a_completed_matching_use_passes_cost_to_the_next_recording() {
+        let rec = Recording::new(0);
+        rec.translated_words.store(320, Relaxed);
+        rec.cost.store(320, Relaxed);
+        assert_eq!(rec.next_cost(0), 0);
+        rec.done.store(true, Release);
+        assert_eq!(rec.next_cost(2), 0);
+        assert_eq!(rec.next_cost(0), 320);
+        rec.abandoned.store(true, Release);
+        rec.observe_cost(320, std::time::Duration::from_micros(50));
+        assert_eq!(rec.cost.load(Relaxed), 320);
+        assert_eq!(rec.next_cost(0), 0);
+    }
+
+    #[test]
+    fn front_reset_inherits_only_the_submitted_recordings_weight() {
+        let mut front = Front::default();
+        for submitted in [true, false] {
+            let previous = Arc::new(Recording::new(0));
+            previous.translated_words.store(320, Relaxed);
+            previous.cost.store(320, Relaxed);
+            previous.done.store(true, Release);
+            front.recording = Some(previous);
+            front.submitted = submitted;
+            front.begin(0, std::ptr::null());
+            let next = front.recording.as_ref().unwrap();
+            assert_eq!(next.cost.load(Relaxed), if submitted { 320 } else { 0 });
+            assert!(!next.done());
+            assert_eq!(next.translated_words.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn measured_cost_changes_translation_priority_only_within_a_class() {
+        let make = |kind, words| {
+            let r = Arc::new(Recording::new(kind));
+            r.required.store(true, Release);
+            r.handed_words.store(words, Release);
+            r
+        };
+        let [small, big, copy] = [make(0, 400), make(0, 450), make(3, 10)];
+        let cold = work_key(&small, true);
+        assert!(cold < work_key(&big, true));
+        let saved = COST_REFERENCE.replace([1_600, 0]);
+        small.observe_cost(320, std::time::Duration::from_micros(100));
+        COST_REFERENCE.set(saved);
+        assert_eq!(small.remaining_work(), 500);
+        assert_eq!(work_key(&small, false), work_key(&big, false));
+        let mut queue = VecDeque::from([big.clone(), small.clone(), copy.clone()]);
+        assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &copy));
+        assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &small));
+        let mut pending = [big.clone(), small.clone()];
+        let ready = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 1 });
+        let (first, wake) = promote_pending(&mut pending, &ready, true, None);
+        assert!(Arc::ptr_eq(&first.unwrap(), &small));
+        assert_eq!(wake, 1);
+        assert!(Arc::ptr_eq(&held(&ready).queue[0], &big));
+        small.translated_words.store(320, Relaxed);
+        assert_eq!(small.remaining_work(), 100);
+        assert!(work_key(&small, true) < work_key(&big, true));
     }
 
     #[test]

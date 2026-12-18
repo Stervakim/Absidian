@@ -9402,7 +9402,7 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "  the threads kept for work spread over threads, per frame: calls from the submitting side {:.1}, {:.1} ms \
              of wall time, {:.1} ms of it waiting for the kept threads after its own jobs; calls from the thread that \
-             lands flights {:.1}, {:.1} ms, {:.1} ms waiting; jobs of another call run by a caller {:.1}; the stall \
+             lands flights {:.1}, {:.1} ms, {:.1} ms waiting; jobs of another call run by a caller {:.1}, inline batches {:.1}, worker wakes {:.1}; the stall \
              diagnostic's notes {:.0} and lock takers noted {:.0}",
             p[0] / frames,
             p[1] / 1e3 / frames,
@@ -9411,6 +9411,8 @@ fn late_line(frames: f64) {
             p[4] / 1e3 / frames,
             p[5] / 1e3 / frames,
             p[6] / frames,
+            p[7] / frames,
+            p[8] / frames,
             notes[0] as f64 / frames,
             notes[1] as f64 / frames,
         );
@@ -16878,6 +16880,7 @@ impl Batch {
             // the batch must not attribute worker bytes to an earlier frame.
             let bytes = self.wide_bytes.get_or_insert_with(Default::default);
             let worker_bytes = bytes.clone();
+            let estimate = |g: &Gathered| crate::shadow::refresh_bytes(g.from, g.to, &g.exact);
             let copy = move |gathered| Self::update::<true>(gathered, &worker_bytes);
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
@@ -16889,7 +16892,7 @@ impl Batch {
                 let n = self.refreshes.len() as u64;
                 let items: Vec<_> = self.refreshes.drain(..).collect();
                 let times_work = times.clone();
-                crate::shadow::wide_for_each(items, move |gathered| {
+                crate::shadow::wide_refresh(items, estimate, move |gathered| {
                     let at = std::time::Instant::now();
                     copy(gathered);
                     let us = at.elapsed().as_micros() as u64;
@@ -16910,7 +16913,7 @@ impl Batch {
             #[cfg(not(feature = "diagnostics"))]
             {
                 let items: Vec<_> = self.refreshes.drain(..).collect();
-                crate::shadow::wide_for_each(items, copy);
+                crate::shadow::wide_refresh(items, estimate, copy);
             }
             let copied = bytes.swap(0, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
