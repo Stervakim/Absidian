@@ -135,7 +135,8 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 #[test]
 fn pipeline_keys() {
     // The new abs-warm-v3 namespace and receipt/adapter guards are intentionally not v0.7.2 keys.
-    // All subsequent pipeline, blob, shader and sampler encoding snapshots stay pinned.
+    // #4136 adds an optional 16x identity, sampler placement and append-only sampler entries.
+    // Auto keeps the original title indices. All other encoding snapshots stay pinned.
     pin(
         "warm identity",
         [
@@ -146,7 +147,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "b1cafae403a2972bee517a4ba5241c382b19d78c0e9911fac256e07078cf22d4",
+        "75a0f89cf01a405b81d45b4cb72828f8e667c7325a7bd66c3382043dde2e92c9",
     );
     pin(
         "pipeline keys",
@@ -178,7 +179,7 @@ fn pipeline_keys() {
     pin(
         "root parameters and sampler placement",
         [part],
-        "3119c9d4d3c78b845067af373b19acaac42ed62a05d9f8d78ac76c89b43af8ff",
+        "1e9257d6b4f83c54da33e70cfca90c58c418241a003b65ffcccfdf7f413992e4",
     );
     let (part, build) = build.split_at(build.find("name: format!(\"{shaders:?}\").into(),").unwrap());
     pin(
@@ -217,7 +218,7 @@ fn pipeline_keys() {
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
+        "c75f08cf0748d89107c1411ea5a0bb3c1c610d67d190bf27110d1a10a29c78ce",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(

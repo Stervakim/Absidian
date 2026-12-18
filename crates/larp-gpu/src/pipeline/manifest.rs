@@ -187,6 +187,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
+    "LARP_FRAME_CATCH_UP",
     "LARP_MEM_LOG",
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_NR_DIRECT_LEGACY",
@@ -821,6 +822,10 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
+    /// The run's anisotropy (`super::samplers::anisotropy`): a raised sampler
+    /// is another root signature, so another name. Given by the settings
+    /// file, as [`Parts::postfx`].
+    anisotropy: u32,
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -844,6 +849,11 @@ impl Parts {
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
+        // Only a raised level is part of it, so auto keeps the identity of
+        // runs before the option.
+        if self.anisotropy != 0 {
+            part(&self.anisotropy.to_le_bytes());
+        }
         for module in &self.modules {
             part(module);
         }
@@ -880,6 +890,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         replacements: crate::shader_replace::identity(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
+        anisotropy: super::samplers::anisotropy(),
         modules: [module("d3d12.dll", true)?, module("D3D12Core.dll", false)?],
         env: blob_env(std::env::vars_os()),
     };
@@ -1012,6 +1023,7 @@ mod tests {
             diagnostics: false,
             replacements: [3; 32],
             samplers: b"title places",
+            anisotropy: 0,
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -1033,7 +1045,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 17] = [
+        let flips: [(&str, Flip); 18] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("adapter or driver", |p| p.adapter.push(6)),
@@ -1046,6 +1058,7 @@ mod tests {
             ("replacements", |p| p.replacements[5] ^= 1),
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
+            ("anisotropy raised", |p| p.anisotropy = 16),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -1135,7 +1148,7 @@ mod tests {
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
-            "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
+            "LARP_FRAME_RATE", "LARP_FRAME_CATCH_UP", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",

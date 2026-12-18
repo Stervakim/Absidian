@@ -3363,6 +3363,10 @@ pub(crate) struct HostList {
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     close_state: Mutex<closing::State>,
+    /// True once `clear()` has run (or the list was created closed) and no
+    /// recording or repeat-mark has touched it since, so `HostList::reset` on
+    /// a recycled idle list can skip the redundant `clear()` pass.
+    clean: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -3454,9 +3458,25 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+fn parse_defer_close(defer_val: Option<&str>, async_close_val: Option<&str>) -> bool {
+    if let Some(v) = defer_val {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+        }
+    }
+    // Preserve opt-in `LARP_ASYNC_CLOSE=1` without requiring `LARP_DEFER_CLOSE=1`.
+    async_close_val.is_some_and(|v| v.trim() == "1")
+}
+
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| default_enabled("LARP_DEFER_CLOSE"))
+    *DEFER.get_or_init(|| {
+        parse_defer_close(
+            std::env::var("LARP_DEFER_CLOSE").ok().as_deref(),
+            std::env::var("LARP_ASYNC_CLOSE").ok().as_deref(),
+        )
+    })
 }
 
 // A parked list stays appendable until the submitter has recorded its last
@@ -9968,6 +9988,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 close_state: Mutex::new(if open { closing::State::Open } else { closing::State::Closed }),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -12650,6 +12671,12 @@ impl Host {
         Ok((marks, last))
     }
 
+    /// Latest fence value completed by the card on host queue `of`.
+    pub(crate) fn completed_fence(&self, of: usize) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fences[of].GetCompletedValue() }
+    }
+
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
@@ -14409,10 +14436,10 @@ impl HostList {
         self.close_native();
     }
 
-    /// Finish the title's recording work on its worker. Keep a bounded
-    /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command unless `LARP_DEFER_CLOSE=0`
-    /// forces eager worker close.
+    /// Finish the title's recording work on its worker. Closes eagerly on the
+    /// recording worker by default so `Host::submit` does not serialize
+    /// `ID3D12GraphicsCommandList::Close()` on the submitting thread; opt in to
+    /// deferred submitter close with `LARP_DEFER_CLOSE=1` (or `LARP_ASYNC_CLOSE=1`).
     pub(crate) fn close_title(&self) {
         self.prepare_close();
         let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
@@ -14533,8 +14560,10 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if !self.clean.load(Ordering::Acquire) {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -14585,6 +14614,7 @@ impl HostList {
         if side == LEASE_LIST {
             *self.close_state() = closing::State::Open;
         }
+        self.clean.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -14678,6 +14708,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(&mut scratch.chunks);
         }
+        self.clean.store(true, Ordering::Release);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -15320,6 +15351,7 @@ impl HostList {
 
     /// A submission takes this host list for a title list holding `repeat`.
     pub(crate) fn mark(&self, repeat: Repeat) {
+        self.clean.store(false, Ordering::Relaxed);
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
     }
@@ -21235,6 +21267,24 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn defer_close_defaults_to_eager_worker_close_and_preserves_async_close_opt_in() {
+        assert!(!parse_defer_close(None, None));
+        assert!(!parse_defer_close(Some("0"), None));
+        assert!(!parse_defer_close(Some("false"), None));
+        assert!(!parse_defer_close(Some("off"), None));
+        assert!(parse_defer_close(Some("1"), None));
+        assert!(parse_defer_close(Some("true"), None));
+        assert!(parse_defer_close(Some("ON"), None));
+        assert!(parse_defer_close(Some("yes"), None));
+        // Opt-in `LARP_ASYNC_CLOSE=1` enables parking when `LARP_DEFER_CLOSE` is unset,
+        // while an explicit `LARP_DEFER_CLOSE=0` still wins.
+        assert!(parse_defer_close(None, Some("1")));
+        assert!(parse_defer_close(Some(""), Some("1")));
+        assert!(!parse_defer_close(Some("0"), Some("1")));
+        assert!(!parse_defer_close(None, Some("0")));
+    }
 
     #[test]
     fn completed_leases_detach_once_and_leave_in_flight_entries() {

@@ -268,6 +268,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // 16, `16x`, or the title's own (`0`, `default`: none).
+        Target::Anisotropy => match text.trim().trim_end_matches(['x', 'X']) {
+            "16" => Some(16.0),
+            _ => None,
+        },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -348,6 +353,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        // Read once, when the first pipeline is made.
+        Target::Anisotropy => larp_gpu::ask_anisotropy(value.map(|v| v as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -421,6 +428,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::Anisotropy
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -493,7 +501,7 @@ pub fn prepare_screen_effects(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_)) {
+        if matches!(o.def.target, Target::ScreenEffect(_) | Target::Anisotropy) {
             ours(o.def.target, o.written());
         }
     }
@@ -831,6 +839,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Anisotropy
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -877,6 +886,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Anisotropy
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)

@@ -208,14 +208,41 @@ struct Plan {
     planned: Duration,
 }
 
-fn plan(elapsed: Duration, interval: Duration, first: u64, last: u64, limit: Duration, replay: bool) -> Option<Plan> {
+/// `LARP_FRAME_CATCH_UP=1` (opt-in, off by default): a wait that finds a
+/// tick already passed since the last one handed out ends on it at once,
+/// even when the title's time-out is shorter than the wait to the next tick
+/// (polls included). Without it, such a wait sleeps the time-out and the
+/// frame loses a whole extra tick. See #4056.
+fn catch_up() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let active = std::env::var("LARP_FRAME_CATCH_UP").is_ok_and(|v| v.trim() == "1");
+        if active {
+            tracing::info!("frame pacing: LARP_FRAME_CATCH_UP=1, missed ticks end waits regardless of the time-out");
+        }
+        active
+    })
+}
+
+fn plan(
+    elapsed: Duration,
+    interval: Duration,
+    first: u64,
+    last: u64,
+    limit: Duration,
+    replay: bool,
+    catch_up: bool,
+) -> Option<Plan> {
     let period = interval.as_nanos().max(1);
     let poll = limit < interval;
     let after = last.checked_add(1)?;
     let next = first.checked_add(u64::try_from(elapsed.as_nanos() / period).ok()?)?.checked_add(1)?.max(after);
     let at = u128::from(next - first).checked_mul(period)?;
     let remaining = at.saturating_sub(elapsed.as_nanos());
-    let (tick, hr, planned) = if limit.as_nanos() >= remaining && next > after {
+    // A tick has passed since the last one handed out (`next > after`): end
+    // on it now if the time-out covers the wait to the next tick, or always
+    // with catch-up on.
+    let (tick, hr, planned) = if (catch_up || limit.as_nanos() >= remaining) && next > after {
         (next - 1, S_OK, Duration::ZERO)
     } else if replay && !poll {
         (next, S_OK, Duration::ZERO)
@@ -256,7 +283,7 @@ pub(crate) extern "system" fn wait(
     let replay = unpaced();
     #[cfg(not(feature = "replay"))]
     let replay = false;
-    let Plan { tick, poll, mut hr, target, planned } = plan(elapsed, interval, first, previous, limit, replay)
+    let Plan { tick, poll, mut hr, target, planned } = plan(elapsed, interval, first, previous, limit, replay, catch_up())
         .unwrap_or(Plan { tick: previous, poll: limit < interval, hr: TIMEOUT, target: elapsed, planned: Duration::ZERO });
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
@@ -343,7 +370,7 @@ mod tests {
             (16000, 10000, 0, S_OK), (3000, 1000, 2000, TIMEOUT), (3000, 9000, 0, TIMEOUT),
             (8000, 0, 8000, S_OK),
         ] {
-            let p = plan(us(8000), us(16000), 0, 0, us(limit), false).unwrap();
+            let p = plan(us(8000), us(16000), 0, 0, us(limit), false, false).unwrap();
             assert_eq!(p.hr, hr);
             let now = std::cell::Cell::new(epoch + us(8000 + delay));
             let (actual, late) = wait_until(epoch + p.target, || {
@@ -363,7 +390,7 @@ mod tests {
     fn polls_catch_up_replay_and_tokens() {
         let ms = Duration::from_millis;
         let check = |t, last, limit, replay| {
-            let p = plan(ms(t), ms(10), 0, last, ms(limit), replay).unwrap();
+            let p = plan(ms(t), ms(10), 0, last, ms(limit), replay, false).unwrap();
             (p.tick, p.hr, p.poll, p.planned)
         };
         assert_eq!(check(19, 0, 0, true), (2, TIMEOUT, true, ms(0)));
@@ -376,8 +403,45 @@ mod tests {
         assert!(!issues_token(ORIGIN, TIMEOUT, 0));
         assert!(issues_token(ORIGIN, TIMEOUT, TOKEN_ON_TIMEOUT));
         assert!(!issues_token(1, S_OK, TOKEN_ON_TIMEOUT));
-        assert!(plan(ms(1), ms(1), u64::MAX, 0, ms(1), false).is_none());
-        assert!(plan(ms(1), ms(1), 0, u64::MAX, ms(1), false).is_none());
+        assert!(plan(ms(1), ms(1), u64::MAX, 0, ms(1), false, false).is_none());
+        assert!(plan(ms(1), ms(1), 0, u64::MAX, ms(1), false, false).is_none());
+    }
+
+    #[test]
+    fn catch_up_ends_on_a_missed_tick_whatever_the_time_out() {
+        let ms = Duration::from_millis;
+        let check = |t, last, limit, replay, catch_up| {
+            let p = plan(ms(t), ms(10), 0, last, ms(limit), replay, catch_up).unwrap();
+            (p.tick, p.hr, p.poll, p.planned)
+        };
+        // Tick 1 passed at 10 ms, unconsumed: off, a short time-out sleeps it
+        // and times out (the frame loses a tick); on, it ends on tick 1 now.
+        assert_eq!(check(19, 0, 0, false, false), (2, TIMEOUT, true, ms(0)));
+        assert_eq!(check(19, 0, 0, false, true), (1, S_OK, true, ms(0)));
+        assert_eq!(check(19, 0, 0, true, true), (1, S_OK, true, ms(0)));
+        assert_eq!(check(12, 0, 5, false, false), (2, TIMEOUT, true, ms(5)));
+        assert_eq!(check(12, 0, 5, false, true), (1, S_OK, true, ms(0)));
+        // Several missed ticks: the latest passed one, as stock does.
+        assert_eq!(check(97, 3, 5, false, true), (9, S_OK, true, ms(0)));
+        // Nothing missed: catch-up changes nothing.
+        for (t, last, limit, replay) in [(1, 2, 10, false), (1, 2, 10, true), (1, 2, 29, false), (5, 0, 3, false), (5, 0, 10, false)] {
+            assert_eq!(check(t, last, limit, replay, true), check(t, last, limit, replay, false));
+        }
+        // A long enough time-out already caught up without the switch.
+        assert_eq!(check(19, 0, 1, false, true), check(19, 0, 1, false, false));
+        assert!(plan(ms(1), ms(1), u64::MAX, 0, ms(1), false, true).is_none());
+        assert!(plan(ms(1), ms(1), 0, u64::MAX, ms(1), false, true).is_none());
+    }
+
+    #[test]
+    fn catch_up_keeps_caps_on_the_original_phase() {
+        let interval = Duration::from_micros(33_333);
+        // A frame finishing 5 ms past tick 13 with a 1 ms poll ends on it
+        // at once with catch-up, and the next wait is again on the grid.
+        let late = plan(interval + Duration::from_millis(5), interval, 12, 12, Duration::from_millis(1), false, true).unwrap();
+        assert_eq!((late.tick, late.hr, late.planned), (13, S_OK, Duration::ZERO));
+        let next = plan(interval + Duration::from_millis(6), interval, 12, late.tick, interval, false, true).unwrap();
+        assert_eq!((next.tick, next.hr, next.target), (14, S_OK, interval * 2));
     }
 
     #[test]
@@ -385,7 +449,7 @@ mod tests {
         for hz in [30, 40, 60, 120, 240] {
             let interval = Duration::from_micros((1_000_000 + hz / 2) / hz);
             for i in 0..500 {
-                let p = plan(interval * i + Duration::from_micros(300), interval, 12, 12 + u64::from(i), interval, false).unwrap();
+                let p = plan(interval * i + Duration::from_micros(300), interval, 12, 12 + u64::from(i), interval, false, false).unwrap();
                 assert_eq!((p.hr, p.target, p.tick), (S_OK, interval * (i + 1), 13 + u64::from(i)));
             }
         }

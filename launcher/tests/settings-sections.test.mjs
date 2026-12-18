@@ -282,3 +282,16 @@ test('section reset requires confirmation, cannot run through filters and only r
   assert.deepEqual(changed(), ['bindings', 'bvh_quality', 'draw_scale', 'invertY'])
   assert.equal(state.config.launch.console, 'series-s')
 })
+
+test('Advanced offers anisotropic filtering, applied at the next start and explained in every language', async () => {
+  const advanced = settingsSections(definitions).find(s => s.id === 'advanced').keys
+  assert.ok(advanced.includes('anisotropic_filtering') && startOnly.has('anisotropic_filtering'))
+  const locales = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => code !== 'auto' && code !== 'en')
+  assert.equal(locales.length, 13)
+  for (const code of locales) {
+    await setLanguage(code, null)
+    assert.notEqual(t(friendlyDescriptions.anisotropic_filtering), friendlyDescriptions.anisotropic_filtering, code)
+    assert.notEqual(t('Anisotropic filtering'), 'Anisotropic filtering', code)
+  }
+  await setLanguage('en', null)
+})
