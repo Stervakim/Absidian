@@ -1,6 +1,8 @@
 export default {
   "NTC collection counter": "عداد جمع خامات NTC",
   "Shows texture coverage and the number left in game when NTC or collection is enabled.": "يعرض داخل اللعبة عدد الخامات التي تم جمعها والمتبقية عند تشغيل NTC أو وضع الجمع.",
+  "Graphics 0.1.7": "الرسومات 0.1.7",
+  "Overrides texture filtering and sharpening on next launch. AF 16x, Auto-Soft, RCAS 30% and hardware-supported point mip filtering. Turn off to restore manual settings.": "AF 16×, Auto-Soft, RCAS 30%. يُطبّق عند التشغيل التالي مع اختيار MIP النقطي إذا كان مدعومًا. عطّله لاستعادة إعداداتك.",
   "Texture Cache v2 (experimental)": "ذاكرة التخزين المؤقت للأنسجة v2 (تجريبي)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "يحفظ أنسجة BCn المعالجة على القرص لإعادة استخدامها دون تغيير جودتها. يعمل مع NTC أو بدونه.",
   "Neural texture compression (NTC, experimental)": "ضغط الأنسجة العصبي (NTC، تجريبي)",

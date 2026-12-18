@@ -57,6 +57,7 @@ export interface LaunchOptions {
   ntcMode?: 'off' | 'collect' | 'on'
   ntcHud?: boolean
   textureCacheV2?: boolean
+  graphics017?: boolean
   performanceProfile?: 'balanced' | 'smooth' | 'adaptive' | 'stock'
   dsEffects?: boolean
   perfOverlay: boolean

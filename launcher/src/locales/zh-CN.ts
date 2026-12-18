@@ -2,6 +2,8 @@
 export default {
   "NTC collection counter": "NTC 收集计数器",
   "Shows texture coverage and the number left in game when NTC or collection is enabled.": "启用 NTC 或收集模式后，在游戏中显示已收集和剩余的纹理数量。",
+  "Graphics 0.1.7": "画质 0.1.7",
+  "Overrides texture filtering and sharpening on next launch. AF 16x, Auto-Soft, RCAS 30% and hardware-supported point mip filtering. Turn off to restore manual settings.": "AF 16×, Auto-Soft, RCAS 30%. 下次启动时生效，支持时使用 MIP 点过滤。关闭可恢复手动设置。",
   "Texture Cache v2 (experimental)": "纹理缓存 v2（实验性）",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "将处理后的 BCn 纹理保存在磁盘上，以便无损复用。无论是否启用 NTC 均可使用。",
   "Neural texture compression (NTC, experimental)": "神经网络纹理压缩（NTC，实验性）",

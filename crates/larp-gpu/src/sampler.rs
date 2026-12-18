@@ -5,6 +5,39 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+pub(crate) fn graphics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_GRAPHICS_017").as_deref() == Ok("1"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MipPolicy {
+    Legacy,
+    LinearFallback,
+    PointSupported,
+}
+
+impl MipPolicy {
+    /// Query once during host creation, never during descriptor writes.
+    pub(crate) fn for_device(device: &ID3D12Device) -> Self {
+        if !graphics_enabled() {
+            return Self::Legacy;
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature, buffer type and size match. Old runtimes can reject OPTIONS19.
+        let query = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        let supported = query.is_ok() && options.AnisoFilterWithPointMipSupported.as_bool();
+        tracing::info!(supported, queried = query.is_ok(), "Graphics 0.1.7: anisotropic point mip");
+        if supported { Self::PointSupported } else { Self::LinearFallback }
+    }
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -27,7 +60,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    fn host(&self, policy: MipPolicy) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         // Two anisotropic-point axes at one tap reduce to point min/mag.
         // Leave mip selection and comparison/min/max reduction to their normal paths.
@@ -48,9 +81,20 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            0x54 | u32::from(self.mip == 2 || policy != MipPolicy::PointSupported)
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
+        };
+        let finite_lod = |value: f32, fallback| {
+            if policy == MipPolicy::Legacy || value.is_finite() { value } else { fallback }
+        };
+        let min_lod = finite_lod(self.min_lod, 0.0);
+        let max_lod = if self.mip == 0 {
+            min_lod
+        } else if policy == MipPolicy::Legacy {
+            self.max_lod
+        } else {
+            finite_lod(self.max_lod, f32::MAX).max(min_lod)
         };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
@@ -66,13 +110,8 @@ impl Fields {
             },
             ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
             BorderColor: self.border,
-            MinLOD: self.min_lod,
-            // Without a mip filter the console samples mip 0 only.
-            MaxLOD: if self.mip == 0 {
-                self.min_lod
-            } else {
-                self.max_lod
-            },
+            MinLOD: min_lod,
+            MaxLOD: max_lod,
         }
     }
 }
@@ -103,7 +142,7 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+pub(crate) fn console_with_policy(words: &[u32; 27], policy: MipPolicy) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -118,12 +157,57 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host(policy)
+}
+
+#[cfg(test)]
+pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    console_with_policy(words, MipPolicy::Legacy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_mip_requires_device_support_and_preserves_reduction() {
+        let mut words = [0; 27];
+        words[1..=3].copy_from_slice(&[3, 3, 1]);
+        words[13] = 8;
+        for (mode, compare, reduction) in [(0, 1, 0), (0, 4, 1), (1, 4, 2), (2, 4, 3)] {
+            words[5] = mode;
+            words[16] = compare;
+            for policy in [MipPolicy::Legacy, MipPolicy::LinearFallback, MipPolicy::PointSupported] {
+                for mip in 0..=2 {
+                    words[3] = mip;
+                    let desc = console_with_policy(&words, policy);
+                    let point = mip != 2 && policy == MipPolicy::PointSupported;
+                    assert_eq!(desc.Filter.0, reduction * 128 + if point { 0x54 } else { 0x55 });
+                    assert_eq!(desc.MaxAnisotropy, 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graphics_lod_bounds_are_finite_and_ordered() {
+        let mut words = [0; 27];
+        words[3] = 1;
+        words[9] = f32::NAN.to_bits();
+        words[10] = f32::INFINITY.to_bits();
+        assert!(console(&words).MinLOD.is_nan());
+        for policy in [MipPolicy::LinearFallback, MipPolicy::PointSupported] {
+            let desc = console_with_policy(&words, policy);
+            assert_eq!((desc.MinLOD, desc.MaxLOD), (0.0, f32::MAX));
+            let mut reversed = words;
+            reversed[9] = 5.0f32.to_bits();
+            reversed[10] = 1.0f32.to_bits();
+            assert_eq!(console_with_policy(&reversed, policy).MaxLOD, 5.0);
+            reversed[3] = 0;
+            reversed[10] = 9.0f32.to_bits();
+            assert_eq!(console_with_policy(&reversed, policy).MaxLOD, 5.0);
+        }
+    }
 
     #[test]
     fn combine_bias_words_before_host_policy() {

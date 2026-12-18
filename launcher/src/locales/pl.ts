@@ -1,6 +1,8 @@
 export default {
   "NTC collection counter": "Licznik zbierania tekstur NTC",
   "Shows texture coverage and the number left in game when NTC or collection is enabled.": "Wyświetla w grze liczbę zebranych i pozostałych tekstur, gdy jest włączone NTC lub zbieranie.",
+  "Graphics 0.1.7": "Grafika 0.1.7",
+  "Overrides texture filtering and sharpening on next launch. AF 16x, Auto-Soft, RCAS 30% and hardware-supported point mip filtering. Turn off to restore manual settings.": "AF 16×, Auto-Soft, RCAS 30%. Przy następnym uruchomieniu włącza punktowe filtrowanie MIP, jeśli dostępne. Wyłącz, aby przywrócić własne ustawienia.",
   "Texture Cache v2 (experimental)": "Pamięć podręczna tekstur v2 (eksperymentalna)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Zapisuje przetworzone tekstury BCn na dysku do ponownego użycia bez utraty jakości. Działa zarówno z włączonym, jak i wyłączonym NTC.",
   "Neural texture compression (NTC, experimental)": "Neuronowa kompresja tekstur (NTC, eksperymentalna)",

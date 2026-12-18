@@ -256,6 +256,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'graphics017',
+    label: 'Graphics 0.1.7',
+    description: 'Overrides texture filtering and sharpening on next launch. AF 16x, Auto-Soft, RCAS 30% and hardware-supported point mip filtering. Turn off to restore manual settings.',
+    control: 'toggle',
+  },
+  {
     key: 'textureCacheV2',
     label: 'Texture Cache v2 (experimental)',
     description: 'Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.',
@@ -595,6 +601,7 @@ export const advancedEngineFields: string[] = [
   'asyncCompute',
   'ntcMode',
   'ntcHud',
+  'graphics017',
   'textureCacheV2',
   'prepareMode',
   'lazyPipelines',

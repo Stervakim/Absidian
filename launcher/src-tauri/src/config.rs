@@ -108,6 +108,8 @@ pub struct LaunchOptions {
     #[cfg(windows)]
     pub texture_cache_v2: bool,
     #[cfg(windows)]
+    pub graphics017: bool,
+    #[cfg(windows)]
     pub performance_profile: String,
     #[cfg(windows)]
     pub ds_effects: bool,
@@ -198,6 +200,8 @@ impl Default for LaunchOptions {
             ntc_hud: true,
             #[cfg(windows)]
             texture_cache_v2: false,
+            #[cfg(windows)]
+            graphics017: false,
             #[cfg(windows)]
             performance_profile: "balanced".into(),
             #[cfg(windows)]

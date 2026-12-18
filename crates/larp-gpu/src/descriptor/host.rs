@@ -4830,7 +4830,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
             Some((None, 0, 0, None))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words);
+            let desc = crate::mip_bias::adjust_console(words, host.mip_policy);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))

@@ -74,7 +74,13 @@ pub(crate) fn parse(value: &str) -> Mode {
 /// The mode configured by `LARP_MIP_BIAS` at startup.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| {
+        if crate::sampler::graphics_enabled() {
+            Mode::AutoSoft
+        } else {
+            std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v))
+        }
+    })
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
@@ -208,8 +214,8 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+pub(crate) fn adjust_console(words: &[u32; 27], policy: crate::sampler::MipPolicy) -> D3D12_SAMPLER_DESC {
+    adjust(crate::sampler::console_with_policy(words, policy))
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the

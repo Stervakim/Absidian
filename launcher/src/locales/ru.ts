@@ -14,6 +14,8 @@ export default {
   "HID disables USB radio audio and the previous engine vibration module.": "С HID не работают звук рации по USB и прежний модуль вибрации двигателя.",
   "NTC collection counter": "Счётчик сбора текстур NTC",
   "Shows texture coverage and the number left in game when NTC or collection is enabled.": "Показывает в игре, сколько текстур уже собрано и сколько осталось. Работает при включённом NTC или в режиме сбора.",
+  "Graphics 0.1.7": "Графика 0.1.7",
+  "Overrides texture filtering and sharpening on next launch. AF 16x, Auto-Soft, RCAS 30% and hardware-supported point mip filtering. Turn off to restore manual settings.": "Со следующего запуска включит AF 16×, Auto-Soft, RCAS 30% и точечный выбор MIP при поддержке видеокарты. Выключи профиль, чтобы вернуть свои настройки.",
   "Texture Cache v2 (experimental)": "Кэш текстур v2 (экспериментально)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "Сохраняет обработанные текстуры BCn на диске для повторной загрузки без потери качества. Работает и с NTC, и без него.",
   "Neural texture compression (NTC, experimental)": "Нейросетевое сжатие текстур (NTC, экспериментально)",

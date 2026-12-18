@@ -408,7 +408,7 @@ fn portable_bootstrap_advertises_the_local_engine_and_on_demand_updates() {
     assert!(boot.notice.is_none());
     assert!(!boot.first_run);
     let response = serde_json::to_value(boot).unwrap();
-    assert_eq!(response["displayName"], "Absidian 0.1.6");
+    assert_eq!(response["displayName"], "Absidian 0.1.7 Graphics");
     assert_eq!(response["appVersion"], updater::CURRENT_VERSION);
     let platform = &response["platform"];
     assert_eq!(platform["updateMode"], "on-demand");

@@ -219,6 +219,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
+    pub(crate) mip_policy: crate::sampler::MipPolicy,
     pub(crate) device: ID3D12Device,
     #[cfg(feature = "v8-ntc-stable620-engineering")]
     pub(crate) is_private_off_title: bool,
@@ -3046,6 +3047,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             crate::pipeline::samplers::prime(&device);
         }
         Ok(Host {
+            mip_policy: crate::sampler::MipPolicy::for_device(&device),
             device,
             #[cfg(feature = "v8-ntc-stable620-engineering")]
             is_private_off_title: usage.is_stable620_lab(),

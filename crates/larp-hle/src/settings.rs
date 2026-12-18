@@ -68,6 +68,15 @@ struct Opt {
 }
 
 impl Opt {
+    fn fixed_by(&self) -> Option<&'static str> {
+        self.env.as_ref()?;
+        if graphics017_active(self.def.target).is_some() {
+            Some("Graphics 0.1.7")
+        } else {
+            self.def.env
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -216,8 +225,30 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+// Use the existing fixed-setting path for both shader preparation and gameplay.
+// The file's choices remain intact and become effective again on the next normal run.
+fn graphics017(target: Target, enabled: bool) -> Option<(&'static str, f64)> {
+    if !enabled {
+        return None;
+    }
+    match target {
+        Target::Anisotropy => Some(("16x", 16.0)),
+        Target::Sharpener => Some(("rcas", 0.0)),
+        Target::Sharpening => Some(("0.30", 0.30)),
+        _ => None,
+    }
+}
+
+fn graphics017_active(target: Target) -> Option<(&'static str, f64)> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    graphics017(target, *ENABLED.get_or_init(|| std::env::var("LARP_GRAPHICS_017").as_deref() == Ok("1")))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
+    if let Some((text, value)) = graphics017_active(s.target) {
+        return Some((text.to_owned(), value));
+    }
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
@@ -619,7 +650,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.fixed_by().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -1574,6 +1605,27 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics017_only_overrides_profile_settings_for_this_run() {
+        let file = file::File::parse("upscaler_sharpener = cas\nupscaler_sharpening = 0.2\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        for (target, saved, active) in [
+            (Target::Sharpener, Some(1.0), 0.0),
+            (Target::Sharpening, Some(0.2), 0.30),
+            (Target::Anisotropy, None, 16.0),
+        ] {
+            let opt = opts.iter_mut().find(|o| o.def.target == target).unwrap();
+            let wanted = opt.wanted;
+            opt.env = graphics017(target, true).map(|(t, v)| (t.to_owned(), v));
+            assert_eq!(opt.written(), Some(active));
+            assert_eq!(opt.wanted, wanted);
+            assert_eq!(graphics017(target, false), None);
+            opt.env = None;
+            assert_eq!(opt.written(), saved);
+        }
+        assert_eq!(graphics017(Target::TextureDetail, true), None);
+    }
 
     #[test]
     fn upscaler_mode_keeps_auto_distinct_from_every_explicit_choice() {

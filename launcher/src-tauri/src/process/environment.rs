@@ -113,6 +113,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
+    "LARP_GRAPHICS_017",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
 ];
@@ -439,6 +440,11 @@ pub(super) fn build(
     }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
+    }
+    // Use the same sampler policy for warmup and play. Keep manual settings intact.
+    #[cfg(windows)]
+    if launch.graphics017 {
+        child.env("LARP_GRAPHICS_017", "1").env("LARP_MIP_BIAS", "auto-soft");
     }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand

@@ -802,3 +802,25 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn graphics017_warmup_and_play_share_profile_without_losing_manual_bias() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = shader_config(temp.path());
+    fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+    cfg.launch.mip_bias = Some(-0.5);
+    for enabled in [true, false] {
+        cfg.launch.graphics017 = enabled;
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["launch"]["graphics017"], enabled);
+        for kind in [Kind::Shaders, Kind::Play] {
+            let cmd = playtest_command(cfg.clone(), kind, 0x10de).unwrap();
+            let read = |key: &str| {
+                cmd.get_envs().find(|(k, _)| *k == key).unwrap().1.map(|v| v.to_str().unwrap())
+            };
+            assert_eq!(read("LARP_GRAPHICS_017"), enabled.then_some("1"));
+            assert_eq!(read("LARP_MIP_BIAS"), Some(if enabled { "auto-soft" } else { "-0.5" }));
+        }
+    }
+}

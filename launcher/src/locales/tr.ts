@@ -1,6 +1,8 @@
 export default {
   "NTC collection counter": "NTC toplama sayacı",
   "Shows texture coverage and the number left in game when NTC or collection is enabled.": "NTC veya toplama açıkken toplanan ve kalan doku sayısını oyunda gösterir.",
+  "Graphics 0.1.7": "Grafik 0.1.7",
+  "Overrides texture filtering and sharpening on next launch. AF 16x, Auto-Soft, RCAS 30% and hardware-supported point mip filtering. Turn off to restore manual settings.": "AF 16×, Auto-Soft, RCAS 30%. Sonraki açılışta destekleniyorsa noktasal MIP filtreleme kullanılır. Elle yapılan ayarlara dönmek için kapatın.",
   "Texture Cache v2 (experimental)": "Doku önbelleği v2 (deneysel)",
   "Saves processed BCn textures on disk for reuse without changing their quality. Works with or without NTC.": "İşlenen BCn dokularını kalite kaybı olmadan yeniden kullanmak üzere diske kaydeder. NTC açıkken de kapalıyken de çalışır.",
   "Neural texture compression (NTC, experimental)": "Sinir ağıyla doku sıkıştırma (NTC, deneysel)",
