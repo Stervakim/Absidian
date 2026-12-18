@@ -3878,7 +3878,8 @@ mod staged_tests {
     fn retain_normal_metadata_but_release_burst_capacity() {
         let normal = Vec::<u32>::with_capacity(256);
         let ptr = normal.as_ptr();
-        assert_eq!(super::reusable_metadata(normal).as_ptr(), ptr);
+        let retained = super::reusable_metadata(normal);
+        assert_eq!(retained.as_ptr(), ptr);
         let burst = Vec::<u32>::with_capacity(262145);
         assert_eq!(super::reusable_metadata(burst).capacity(), 0);
         let mut seen = Vec::new();
