@@ -273,6 +273,11 @@ pub(super) fn build(
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    // Full preparation returns early before the ordinary game options.
+    #[cfg(windows)]
+    if launch.graphics017 {
+        child.env("LARP_GRAPHICS_017", "1").env("LARP_MIP_BIAS", "auto-soft");
+    }
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
         if paths.data_dir.is_absolute() {
@@ -438,13 +443,12 @@ pub(super) fn build(
             child.env("LARP_MODS_DIR", dir);
         }
     }
-    if let Some(bias) = launch.mip_bias {
-        child.env("LARP_MIP_BIAS", bias.to_string());
-    }
-    // Use the same sampler policy for warmup and play. Keep manual settings intact.
     #[cfg(windows)]
-    if launch.graphics017 {
-        child.env("LARP_GRAPHICS_017", "1").env("LARP_MIP_BIAS", "auto-soft");
+    let use_manual_bias = !launch.graphics017;
+    #[cfg(not(windows))]
+    let use_manual_bias = true;
+    if let Some(bias) = launch.mip_bias.filter(|_| use_manual_bias) {
+        child.env("LARP_MIP_BIAS", bias.to_string());
     }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand

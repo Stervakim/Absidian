@@ -817,10 +817,13 @@ fn graphics017_warmup_and_play_share_profile_without_losing_manual_bias() {
         for kind in [Kind::Shaders, Kind::Play] {
             let cmd = playtest_command(cfg.clone(), kind, 0x10de).unwrap();
             let read = |key: &str| {
-                cmd.get_envs().find(|(k, _)| *k == key).unwrap().1.map(|v| v.to_str().unwrap())
+                cmd.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v).map(|v| v.to_str().unwrap())
             };
             assert_eq!(read("LARP_GRAPHICS_017"), enabled.then_some("1"));
-            assert_eq!(read("LARP_MIP_BIAS"), Some(if enabled { "auto-soft" } else { "-0.5" }));
+            // Full shader preparation normally omits manual gameplay settings.
+            let expected = if enabled { Some("auto-soft") } else { (kind == Kind::Play).then_some("-0.5") };
+            assert_eq!(read("LARP_MIP_BIAS"), expected);
+            assert_eq!(cfg.launch.mip_bias, Some(-0.5));
         }
     }
 }

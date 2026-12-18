@@ -83,7 +83,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
-            "subrenderWorkers": 0, "lazyPipelines": false, "forecastPipelines": false, "texturePageDecommit": false, "prepareMode": "full", "ntcMode": "off", "ntcHud": true, "textureCacheV2": false,
+            "subrenderWorkers": 0, "lazyPipelines": false, "forecastPipelines": false, "texturePageDecommit": false, "prepareMode": "full", "ntcMode": "off", "ntcHud": true, "textureCacheV2": false, "graphics017": false,
             "performanceProfile": "balanced", "dsEffects": false,
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true,
             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
