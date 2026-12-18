@@ -222,7 +222,7 @@ pub(super) fn build(
     }
     #[cfg(windows)]
     if kind == Kind::Play {
-        // Local Prep8 test build. Keep the saved launch profile unchanged.
+        // Send8 gameplay defaults. Keep the saved launch profile unchanged.
         child.env("LARP_THIN_THREADS", "8").env("LARP_LOG_HITCH_DETAIL", "1");
         child.env("ABSIDIAN_NTC", &config.launch.ntc_mode);
         child.env("ABSIDIAN_PERF_PROFILE", &config.launch.performance_profile);
