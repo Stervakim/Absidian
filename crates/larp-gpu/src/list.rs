@@ -951,20 +951,8 @@ fn take_recording(this: This) -> Option<TakenRecording> {
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
-    let mut order = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        if let Some(places) = seen.get(&this) {
-            order.extend(places.clone());
-            continue;
-        }
-        let Some((host, earlier, _, uploads, state)) = take_recording(this) else {
-            continue;
-        };
+    let order = detach_order(lists, |this| {
+        let (host, earlier, _, uploads, state) = take_recording(this)?;
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -978,11 +966,47 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             _uploads: uploads,
             _state: Some(state),
         });
-        let places = start..taken.len();
-        order.extend(places.clone());
-        seen.insert(this, places);
-    }
+        Some(start..taken.len())
+    });
     (taken, order)
+}
+
+/// Only a successful detach owns slots. In particular a cut list can own
+/// several slots, and a repeated list reuses all of them in the same order.
+#[inline]
+fn detach_order(lists: &[This], mut take: impl FnMut(This) -> Option<std::ops::Range<usize>>) -> Vec<usize> {
+    let mut order = Vec::new();
+    if lists.len() <= 8 {
+        // At most eight keys: avoid allocating a hash table on the hot path.
+        let mut seen = smallvec::SmallVec::<[(This, std::ops::Range<usize>); 8]>::new();
+        for (i, &this) in lists.iter().enumerate() {
+            if this.is_null() {
+                continue;
+            }
+            if let Some((_, places)) = seen.iter().find(|(key, _)| *key == this) {
+                order.extend(places.clone());
+            } else if let Some(places) = take(this) {
+                order.extend(places.clone());
+                if i + 1 < lists.len() {
+                    seen.push((this, places));
+                }
+            }
+        }
+    } else {
+        let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
+        for &this in lists {
+            if this.is_null() {
+                continue;
+            }
+            if let Some(places) = seen.get(&this) {
+                order.extend(places.clone());
+            } else if let Some(places) = take(this) {
+                order.extend(places.clone());
+                seen.insert(this, places);
+            }
+        }
+    }
+    order
 }
 
 pub(crate) extern "system" fn create_allocator(
@@ -3615,6 +3639,38 @@ mod wait_tests;
 mod lease_tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn detach_order_reuses_all_cut_slots_and_retries_failed_takes() {
+        let a = 1usize as This;
+        let b = 2usize as This;
+        let nil = std::ptr::null();
+        // Exercise both sides of the inline boundary with the same keys.
+        for n in [8, 9] {
+            let lists = [nil, b, a, a, b, nil, b, a, nil];
+            let mut calls = Vec::new();
+            let order = detach_order(&lists[..n], |key| {
+                calls.push(key);
+                match calls.len() {
+                    1 => None,
+                    2 => Some(0..3),
+                    3 => Some(3..4),
+                    _ => panic!("a successful take must never be repeated"),
+                }
+            });
+            assert_eq!(calls, [b, a, b]);
+            assert_eq!(order, [0, 1, 2, 0, 1, 2, 3, 3, 0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn detach_order_preserves_distinct_lists_across_inline_boundary() {
+        for n in [0, 1, 8, 9, 64] {
+            let lists: Vec<_> = (1..=n).map(|key| key as This).collect();
+            let order = detach_order(&lists, |key| Some((key as usize - 1)..key as usize));
+            assert_eq!(order, (0..n).collect::<Vec<_>>());
+        }
+    }
 
     pub(super) fn stub() -> Arc<HostLease> {
         Arc::new(HostLease { host: None, sent: false.into(), ran: false.into(), reclaimable: false.into() })

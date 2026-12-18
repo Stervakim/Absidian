@@ -1678,7 +1678,7 @@ impl HostPipeline {
             // The player's anisotropic filtering raises the title's samplers,
             // not a replacement shader's (as #1578).
             let static_samplers = super::samplers::applied(&t.static_samplers, translated.replaced);
-            places.extend(super::samplers::places(&host.device, &static_samplers));
+            super::samplers::places(&host.device, &static_samplers, &mut places);
             for (n, s) in static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),

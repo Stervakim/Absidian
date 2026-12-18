@@ -1092,8 +1092,8 @@ struct Registry {
 }
 
 /// Lock-free counting filter over live slot handles in `Registry::by_handle`
-/// and `Registry::lingering` for the singleton `REGISTRY`. Every insert or
-/// remove updates its bucket under the `REGISTRY` mutex so a zero bucket
+/// and `Registry::lingering` for the singleton `REGISTRY`. Adding or dropping
+/// a handle updates its bucket under the `REGISTRY` mutex so a zero bucket
 /// guarantees the handle is absent from both maps without taking `REGISTRY`.
 const SHOWN_BUCKETS: usize = 2048;
 static SHOWN_COUNTS: [std::sync::atomic::AtomicU32; SHOWN_BUCKETS] =
@@ -1131,32 +1131,41 @@ impl Registry {
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
         let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved };
-        // A mip change often rebinds the same slot at the same address.
-        // Preserve the reverse index and its allocation in this common case.
-        if let Some(old) = self.by_handle.get_mut(&handle)
-            && old.address == at
-            && let Some(slots) = self.by_address.get_mut(&at)
-            && let Some(at) = position
-        {
-            // Found by hold under this same registry lock.
-            debug_assert_eq!(slots[at].0, handle);
+        // A handle keeps its filter count across rebinds, even when it
+        // changes addresses or comes back from lingering. No zero window
+        // for unshown(), and only genuinely new slots need an atomic add.
+        if let Some(old) = self.by_handle.get_mut(&handle) {
+            let previous = old.address;
             *old = shown;
-            let texture = &mut slots[at].1;
-            if !Arc::ptr_eq(texture, hosted) {
-                *texture = hosted.clone();
+            if let Some(slots) = self.by_address.get_mut(&previous) {
+                // hold found the index under this same registry lock. A
+                // caller without an index can still replace an existing slot.
+                if let Some(index) = position.or_else(|| slots.iter().position(|(h, _)| *h == handle)) {
+                    debug_assert_eq!(slots[index].0, handle);
+                    if previous == at {
+                        let texture = &mut slots[index].1;
+                        if !Arc::ptr_eq(texture, hosted) {
+                            *texture = hosted.clone();
+                        }
+                        // Preserve the order of forget_slot followed by push.
+                        if index + 1 < slots.len() {
+                            slots[index..].rotate_left(1);
+                        }
+                        return;
+                    }
+                    // A move must also preserve the other slots' drain order.
+                    slots.remove(index);
+                    if slots.is_empty() {
+                        self.by_address.remove(&previous);
+                    }
+                }
             }
-            // Match forget_slot followed by push, including the order in
-            // which the next drain will remake the other copied slots.
-            if at + 1 < slots.len() {
-                slots[at..].rotate_left(1);
+        } else {
+            if self.lingering.remove(&handle).is_none() {
+                shown_inc(self.tracked, handle);
             }
-            return;
+            self.by_handle.insert(handle, shown);
         }
-        // Reserve before forgetting the old binding. A concurrent negative
-        // lookup must never see an empty bucket halfway through a rebind.
-        shown_inc(self.tracked, handle);
-        self.forget_slot(handle);
-        self.by_handle.insert(handle, shown);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -6888,17 +6897,35 @@ mod registry_tests {
             r.show(other, &view, &found, None);
             r.show(handle, &view, &found, None);
             assert_eq!(count(), before + 2);
+            let address = r.by_handle[&handle].address;
+            let slots = &r.by_address[&address];
+            assert_eq!(slots.last().unwrap().0, handle);
+            assert_eq!(slots.iter().filter(|(h, _)| *h == handle).count(), 1);
             r.forget_slot(other);
             r.forget_slot(other);
             assert_eq!(count(), before + 1);
-            let shown = r.by_handle.remove(&handle).unwrap();
-            let address = shown.address;
-            let slots = r.by_address.get_mut(&address).unwrap();
-            slots.retain(|(h, _)| *h != handle);
-            if slots.is_empty() {
-                r.by_address.remove(&address);
-            }
-            r.lingering.insert(handle, (shown, hosted.clone()));
+            let linger = |r: &mut Registry| {
+                let shown = r.by_handle.remove(&handle).unwrap();
+                let address = shown.address;
+                let slots = r.by_address.get_mut(&address).unwrap();
+                slots.retain(|(h, _)| *h != handle);
+                if slots.is_empty() {
+                    r.by_address.remove(&address);
+                }
+                r.lingering.insert(handle, (shown, hosted.clone()));
+            };
+            linger(r);
+            r.show(handle, &view, &found, None);
+            assert!(!r.lingering.contains_key(&handle));
+            assert_eq!(count(), before + 1);
+            let mut desc = [0; 16];
+            desc[10] = 8192;
+            let position = r.by_address[&address].iter().position(|(h, _)| *h == handle);
+            assert!(position.is_some());
+            r.show(handle, &View::Placed(false, [0; 14], desc), &found, position);
+            assert_eq!(r.by_handle[&handle].address, 8192);
+            assert_eq!(count(), before + 1);
+            linger(r);
             r.forget_slot(handle);
             assert_eq!(count(), before);
         });

@@ -577,7 +577,7 @@ fn drain_held(all: bool) {
                             let kind = unsafe { (*(q as *const Queue)).kind };
                             let host_q = crate::queues::for_kind(kind);
                             let other_q = crate::queues::other(host_q);
-                            let other_done = (!held.is_empty()).then(|| host.completed_fence(other_q));
+                            let mut other_done = None;
                             // Coalesce immediately following ready `Held::Run` parts
                             // on this queue whenever their cross-queue fence requirement
                             // is already satisfied (`<= after[other_q].max(other_done)`),
@@ -607,9 +607,9 @@ fn drain_held(all: bool) {
                                         },
                                         Held::Run(_, _, next_after) => {
                                             let req_other = extra_after[other_q].max(next_after[other_q]);
-                                            if merge_ready(req_other, after[other_q], other_done.unwrap_or(0)) {
-                                                can_merge = true;
-                                            }
+                                            can_merge = merge_ready(req_other, after[other_q], &mut other_done, || {
+                                                host.completed_fence(other_q)
+                                            });
                                             break;
                                         }
                                         Held::Signal(..) => break,
@@ -738,9 +738,19 @@ pub(crate) fn held_report() -> Vec<String> {
     lines
 }
 
-// A removed D3D12 device reports MAX, which is not a completion.
-fn merge_ready(required: u64, pending: u64, completed: u64) -> bool {
-    completed != u64::MAX && required <= pending.max(completed)
+// A completion query is only needed to cover a *new* cross-queue wait.
+// Reuse that snapshot until this batch is sent. A stale snapshot can only
+// decline a merge. D3D12 reports MAX for a removed device, never completion.
+#[inline]
+fn merge_ready(required: u64, pending: u64, cached: &mut Option<u64>, read: impl FnOnce() -> u64) -> bool {
+    if required == u64::MAX || pending == u64::MAX || *cached == Some(u64::MAX) {
+        return false;
+    }
+    if required <= pending {
+        return true;
+    }
+    let completed = *cached.get_or_insert_with(read);
+    completed != u64::MAX && required <= completed
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with
@@ -1389,10 +1399,21 @@ mod tests {
 
     #[test]
     fn held_merge_never_adds_a_cross_queue_wait() {
-        assert!(merge_ready(5, 5, 3));
-        assert!(merge_ready(8, 5, 8));
-        assert!(!merge_ready(9, 5, 8));
-        assert!(!merge_ready(9, 5, u64::MAX));
+        let mut done = None;
+        assert!(merge_ready(0, 0, &mut done, || panic!("no wait")));
+        assert!(merge_ready(5, 5, &mut done, || panic!("already covered")));
+        assert!(merge_ready(8, 5, &mut done, || 8));
+        assert!(merge_ready(7, 5, &mut done, || panic!("already queried")));
+        assert!(!merge_ready(9, 5, &mut done, || panic!("already queried")));
+    }
+
+    #[test]
+    fn held_merge_rejects_removed_device_and_reserved_values() {
+        let mut done = None;
+        assert!(!merge_ready(u64::MAX, 5, &mut done, || panic!("invalid requirement")));
+        assert!(!merge_ready(9, u64::MAX, &mut done, || panic!("invalid wait")));
+        assert!(!merge_ready(9, 5, &mut done, || u64::MAX));
+        assert!(!merge_ready(5, 5, &mut done, || panic!("device removed")));
     }
 
     /// A held wait and a held signal keep a reference of their own to their

@@ -179,7 +179,7 @@ fn pipeline_keys() {
     pin(
         "root parameters and sampler placement",
         [part],
-        "1e9257d6b4f83c54da33e70cfca90c58c418241a003b65ffcccfdf7f413992e4",
+        "b7b354f17424be71d527287848dfa60dde29d380ea575fcf41ed18babef2b318",
     );
     let (part, build) = build.split_at(build.find("name: format!(\"{shaders:?}\").into(),").unwrap());
     pin(
@@ -218,7 +218,7 @@ fn pipeline_keys() {
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        "c75f08cf0748d89107c1411ea5a0bb3c1c610d67d190bf27110d1a10a29c78ce",
+        "0a9324d1f6c34ebaf1e03fa2d9cecaadc4570f004820b6146ff1396f1d22e454",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(

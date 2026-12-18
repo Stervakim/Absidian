@@ -44,16 +44,69 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
+// Keep the full safety margin on coarse timers. On precise timers reduce
+// spinning only after a full window of wakeups, and back off immediately
+// on a near miss. A jump in scheduling latency must not change tick math.
+#[derive(Clone, Copy)]
+struct WakeHistory {
+    margin: Duration,
+    worst: Duration,
+    count: u8,
+}
+
+impl WakeHistory {
+    const NEW: Self = Self { margin: SPIN_MARGIN, worst: Duration::ZERO, count: 0 };
+
+    fn observe(&mut self, oversleep: Duration) {
+        let needed = oversleep.saturating_add(Duration::from_micros(250));
+        if needed > self.margin {
+            *self = Self::NEW;
+            return;
+        }
+        self.worst = self.worst.max(needed);
+        self.count += 1;
+        if self.count == 32 {
+            self.margin = self.worst.max(Duration::from_micros(500));
+            self.count = 0;
+            self.worst = Duration::ZERO;
+        }
+    }
+}
+
+thread_local! {
+    static WAKE: std::cell::Cell<WakeHistory> = const { std::cell::Cell::new(WakeHistory::NEW) };
+}
+
+fn wait_until(deadline: Instant, now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+    let mut history = WAKE.get();
+    let result = wait_with_history(deadline, now, sleep, &mut history);
+    WAKE.set(history);
+    result
+}
+
 /// Measure actual blocking against the original target, including coarse overshoot.
-fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+fn wait_with_history(
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    sleep: impl FnOnce(Duration),
+    history: &mut WakeHistory,
+) -> (Duration, Duration) {
     let began = now();
-    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began));
+    let wait = deadline.saturating_duration_since(began);
+    let coarse = if history.margin == SPIN_MARGIN {
+        sleep_spin_split(wait).0
+    } else {
+        wait.saturating_sub(history.margin)
+    };
     if !coarse.is_zero() {
         sleep(coarse);
     }
     let mut end = began;
     if end < deadline {
         end = now();
+        if !coarse.is_zero() {
+            history.observe(end.saturating_duration_since(began).saturating_sub(coarse));
+        }
         while end < deadline {
             std::hint::spin_loop();
             end = now();
@@ -360,6 +413,34 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_margin_requires_stable_wakes_and_recovers_on_jitter() {
+        let us = Duration::from_micros;
+        let mut h = WakeHistory::NEW;
+        for _ in 0..31 {
+            h.observe(us(50));
+        }
+        assert_eq!(h.margin, SPIN_MARGIN);
+        h.observe(us(540));
+        assert_eq!(h.margin, us(790));
+        for _ in 0..32 {
+            h.observe(us(50));
+        }
+        assert_eq!(h.margin, us(500));
+        let epoch = Instant::now();
+        let now = std::cell::Cell::new(epoch);
+        let got = wait_with_history(epoch + us(8000), || now.get(), |d| {
+            assert_eq!(d, us(7500));
+            now.set(epoch + d + us(700));
+        }, &mut h);
+        assert_eq!(got, (us(8200), us(200)));
+        assert_eq!(h.margin, SPIN_MARGIN);
+        for _ in 0..64 {
+            h.observe(us(1400));
+        }
+        assert_eq!(h.margin, SPIN_MARGIN);
+    }
 
     #[test]
     fn deadlines_survive_preemption_and_coarse_overshoot() {

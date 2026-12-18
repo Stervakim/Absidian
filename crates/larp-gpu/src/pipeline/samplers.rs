@@ -117,9 +117,12 @@ pub(crate) fn anisotropy() -> u32 {
 
 /// The static samplers of a stage as pipelines are made with them this run
 /// ([`raised`]). A replacement shader's (`shaders/replace`) stay as written.
-pub(crate) fn applied(samplers: &[StaticSampler], replaced: bool) -> Vec<StaticSampler> {
+pub(crate) fn applied(samplers: &[StaticSampler], replaced: bool) -> std::borrow::Cow<'_, [StaticSampler]> {
     let most = if replaced { 0 } else { anisotropy() };
-    samplers.iter().map(|s| raised(*s, most)).collect()
+    if most == 0 || !samplers.iter().any(|s| raises(s, most)) {
+        return std::borrow::Cow::Borrowed(samplers);
+    }
+    std::borrow::Cow::Owned(samplers.iter().map(|s| raised(*s, most)).collect())
 }
 
 /// Whether `most` raises `s` ([`raised`]): an anisotropic sampler (filter
@@ -169,7 +172,12 @@ struct Made {
 unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
-static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+struct Registry {
+    // Immutable after prime. The mutable table can only append new entries.
+    listed: bool,
+    state: Mutex<Made>,
+}
+static MADE: OnceLock<Registry> = OnceLock::new();
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
@@ -183,13 +191,13 @@ pub(crate) fn prime(device: &ID3D12Device) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Registry { listed: false, state: Mutex::new(Made { samplers: Vec::new(), _roots: roots }) });
                 return;
             }
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: LISTED.to_vec(), _roots: roots }));
+    let _ = MADE.set(Registry { listed: true, state: Mutex::new(Made { samplers: LISTED.to_vec(), _roots: roots }) });
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -197,13 +205,16 @@ pub(crate) fn prime(device: &ID3D12Device) {
 /// For a sampler not in [`LISTED`] the place is this run's own, and so is the
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
-pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler], out: &mut Vec<u8>) {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
-        return Vec::new();
+        return;
     };
-    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    if made.listed && append_listed(out, samplers) {
+        return;
+    }
+    let mut made = made.state.lock().unwrap_or_else(|e| e.into_inner());
     let Made { samplers: list, _roots: roots } = &mut *made;
-    places_in(
+    out.extend(places_in(
         list,
         samplers,
         || {
@@ -214,7 +225,28 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
             Ok(root) => roots.push(root),
             Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
         },
-    )
+    ));
+}
+
+// The known prefix never changes. Emit directly into the pipeline's key.
+// Roll back this entire stage if even one sampler requires a run-specific id.
+fn append_listed(out: &mut Vec<u8>, samplers: &[StaticSampler]) -> bool {
+    if samplers.is_empty() {
+        return true;
+    }
+    let start = out.len();
+    out.reserve(b"sampler places".len() + 4 + 4 * samplers.len());
+    out.extend_from_slice(b"sampler places");
+    out.extend(GENERATION.to_le_bytes());
+    for s in samplers {
+        let w = words(s);
+        let Some(place) = LISTED.iter().position(|m| *m == w) else {
+            out.truncate(start);
+            return false;
+        };
+        out.extend((place as u32).to_le_bytes());
+    }
+    true
 }
 
 thread_local! {
@@ -238,7 +270,7 @@ pub(crate) fn identity() -> &'static [u8] {
     let Some(made) = MADE.get() else {
         return b"unordered";
     };
-    let made = made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = made.state.lock().unwrap_or_else(|e| e.into_inner());
     if made.samplers.starts_with(&LISTED) {
         b"title places"
     } else {
@@ -361,6 +393,24 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    #[test]
+    fn listed_fast_path_matches_legacy_and_rolls_back_unknown_stages() {
+        let stage: Vec<_> = LISTED.iter().map(sampler).collect();
+        let mut table = LISTED.to_vec();
+        let mut expected = vec![42];
+        let mut actual = expected.clone();
+        assert!(matches!(applied(&stage, true), std::borrow::Cow::Borrowed(_)));
+        for slice in [&stage[..0], &stage[..1], &stage[..], &stage[2..6]] {
+            expected.extend(places_in(&mut table, slice, || unreachable!(), |_| unreachable!()));
+            assert!(append_listed(&mut actual, slice));
+            assert_eq!(actual, expected);
+        }
+        let mut other = stage[0];
+        other.mip_lod_bias = 123.25;
+        assert!(!append_listed(&mut actual, &[stage[0], other]));
+        assert_eq!(actual, expected);
     }
 
     #[test]
