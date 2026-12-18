@@ -15,6 +15,7 @@ async function open(startupStatus, duringLoad = []) {
   const listeners = new Map(), notices = [], chrome = []
   let mounted = false
   const state = {
+    setGameSession() {},
     selectAbsidianBrand, document: {}, getLanguage: () => 'en',
     async listen(name, handler) { listeners.set(name, handler) },
     async invoke(name) {

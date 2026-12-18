@@ -2,8 +2,9 @@ import { copyDiagnostics, reportIssue, type DiagnosticLogLine, type DiagnosticSt
 import { backendText } from '../backend-text'
 import { defaultUpscalerMode, icons, launchFields } from '../controls'
 import { flashCopied, setNotice } from '../feedback'
-import { t } from '../i18n'
-import { el, isBulkSetupFix, settingValue, tx } from '../render'
+import { getLanguage, t } from '../i18n'
+import { SessionStats } from '../sessionStats'
+import { el, formatDuration, isBulkSetupFix, settingValue, tx } from '../render'
 import { state, type NoticeAction } from '../state'
 import { type ProcessStatus } from '../types'
 import { esc, renderChoices, renderSwitch } from '../ui'
@@ -182,9 +183,46 @@ function renderLogActions(): string {
   </div>`
 }
 
+const session = new SessionStats()
+
+function sessionMarkup(): string {
+  const stats = session.summary()
+  if (!stats) return ''
+  const ru = getLanguage() === 'ru'
+  const ms = (n: number | null) => n === null ? '—' : n.toFixed(2) + (ru ? ' мс' : ' ms')
+  const labels = ru
+    ? [session.running ? 'Текущая сессия' : 'Последняя сессия', 'FPS движка', 'Подготовка', 'Статтеры', 'Макс. статтер', 'Отправка при статтерах']
+    : [session.running ? 'Current session' : 'Last session', 'Engine FPS', 'Frame prep', 'Hitches', 'Longest hitch', 'Send during hitches']
+  const values = [formatDuration(stats.duration), stats.fps?.toFixed(2) ?? '—', ms(stats.prep),
+    String(stats.hitches), ms(stats.longest), ms(stats.send)]
+  const note = ru
+    ? 'Включая загрузки и меню. FPS без генерации кадров. Подготовка усреднена по отчётам. Отправка усреднена по подробным записям статтеров (' + stats.samples + ').'
+    : 'Includes loading and menus. FPS excludes frame generation. Prep averages the reports. Send averages detailed hitch samples (' + stats.samples + ').'
+  return `<dl title="${esc(note)}">${labels.map((label, i) =>
+    `<div><dt>${esc(label)}</dt><dd>${esc(values[i])}</dd></div>`).join('')}</dl>`
+}
+
+function paintSession(): void {
+  const output = el('session-summary')
+  if (!output) return
+  const markup = sessionMarkup()
+  if (output.dataset.content !== markup) {
+    output.dataset.content = markup
+    output.innerHTML = markup
+  }
+}
+
+export function setGameSession(active: boolean): void {
+  if (active === session.running) return
+  if (active) session.start()
+  else session.finish()
+  if (state.tab === 'Logs') paintSession()
+}
+
 function renderLogs(): string {
   return `
     <div class="console-shell">
+      <div class="session-summary" id="session-summary">${sessionMarkup()}</div>
       <div class="console-toolbar">
         ${renderChoices('log-filter', 'logs', 'Log filter', state.logFilter,
           filters.map(option => ({ ...option, count: logBuffer.counts[option.value] })))}
@@ -262,6 +300,7 @@ function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivE
 }
 
 function appendLogs(batch: DiagnosticLogLine[], timestamp: string): void {
+  if (session.running) for (const line of batch) session.ingest(line.text)
   logBuffer.append(batch, timestamp)
   if (state.tab !== 'Logs' || pendingFrame !== undefined) return
   pendingFrame = requestAnimationFrame(() => {
@@ -275,6 +314,7 @@ function refreshLogs(): void {
 }
 
 function paintLogs(reset: boolean): void {
+  paintSession()
   const output = el('log-console')
   const rows = el('log-rows')
   const placeholder = el('log-empty')

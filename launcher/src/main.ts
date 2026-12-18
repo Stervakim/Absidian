@@ -17,7 +17,7 @@ import {
   mouseButtonToToken,
   refreshBindings,
 } from './pages/keybinds'
-import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
+import { appendLogs, setGameSession, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
@@ -488,6 +488,7 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
   const wasPreparingNtc = !!ntcPhase(state.process)
   state.process = payload
   const preparingNtc = !!ntcPhase(payload)
+  setGameSession(payload.active && payload.kind === 'play' && !preparingNtc)
   const gameStarted = wasPreparingNtc && !preparingNtc && payload.active && payload.kind === 'play'
   if (payload.active && payload.kind === 'play' && payload.message === 'NTC: fallback') {
     setNotice(getLanguage() === 'ru'
