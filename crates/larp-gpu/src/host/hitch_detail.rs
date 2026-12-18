@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Totals {
     phases: [AtomicU64; 5],
-    send_ns: [AtomicU64; 8],
+    send_ns: [AtomicU64; 10],
     synchronous_us: AtomicU64,
     relay_us: [AtomicU64; 11],
 }
@@ -16,6 +16,7 @@ pub(super) struct Totals {
 pub(super) struct Sample {
     pub phases: [f64; 5],
     pub send_ms: [f64; 8],
+    pub upload_ms: [f64; 3],
     pub synchronous_ms: f64,
     pub relay_ms: f64,
     pub largest_reason: &'static str,
@@ -57,7 +58,7 @@ impl Totals {
         self.add(4, elapsed);
     }
 
-    pub(super) fn send_breakdown(&self, checkpoints: [Instant; 9]) {
+    pub(super) fn send_breakdown(&self, checkpoints: [Instant; 11]) {
         for (total, times) in self.send_ns.iter().zip(checkpoints.windows(2)) {
             total.fetch_add((times[1] - times[0]).as_nanos() as u64, Ordering::Relaxed);
         }
@@ -91,8 +92,11 @@ impl Totals {
             super::WHY_FENCE => "fence",
             _ => "other",
         };
+        let [textures, objects, pieces, small, heap, flush, maps, writes, card, close] =
+            self.send_ns.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6);
         Sample {
-            send_ms: self.send_ns.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
+            send_ms: [textures, objects, pieces, small + heap + flush, maps, writes, card, close],
+            upload_ms: [small, heap, flush],
             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
             relay_ms: waits.iter().map(|&v| v as f64).sum::<f64>() / 1e3,
@@ -129,7 +133,10 @@ mod tests {
         for _ in 0..2 {
             totals.send_breakdown(std::array::from_fn(|i| start + Duration::from_millis((i * i) as u64)));
         }
-        assert_eq!(totals.take().send_ms, [2., 6., 10., 14., 18., 22., 26., 30.]);
+        let sample = totals.take();
+        assert_eq!(sample.upload_ms, [14., 18., 22.]);
+        assert_eq!(sample.send_ms, [2., 6., 10., 54., 26., 30., 34., 38.]);
+        assert_eq!(totals.take().upload_ms, [0.; 3]);
         assert_eq!(totals.take().send_ms, [0.; 8]);
     }
 

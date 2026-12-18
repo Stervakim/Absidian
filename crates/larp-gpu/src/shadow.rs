@@ -4621,6 +4621,18 @@ struct Sends {
     staging: crate::staging::Staging,
 }
 
+thread_local! {
+    static SPARE_SENDS: std::cell::RefCell<Vec<OwnedSend>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Only recycle empty backing storage. Never retain D3D objects between drains.
+pub(crate) fn recycle_owned_sends(empty: Vec<OwnedSend>) {
+    debug_assert!(empty.is_empty());
+    if empty.is_empty() && (1..=1024).contains(&empty.capacity()) {
+        SPARE_SENDS.set(empty);
+    }
+}
+
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
@@ -4826,9 +4838,12 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+    // Exchange an empty allocation before releasing the producer lock.
+    // Taking the spare outside the lock also permits a nested submission.
+    let spare = SPARE_SENDS.take();
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    let sends = std::mem::replace(&mut s.sends, spare);
     for send in &sends {
         s.staging.taken(send.arena, number);
         objdirect::taken(&send.copy, number);

@@ -664,8 +664,30 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     spans
 }
 
+// Keep the producer allocation for ordinary uploads. Extract only graphics
+// readbacks and keep both queues stable when writes overlap.
+fn split_readbacks<T>(uploads: &mut Vec<T>, mut readback: impl FnMut(&T) -> bool) -> Vec<T> {
+    uploads.extract_if(.., |item| readback(item)).collect()
+}
+
 #[cfg(test)]
 mod copy_span_tests {
+    #[test]
+    fn upload_partition_reuses_storage_and_preserves_both_orders() {
+        for mask in 0u32..256 {
+            let mut up: Vec<_> = (0..8).collect();
+            let original = up.as_ptr();
+            let selected = |i: &u32| mask & (1u32 << *i) != 0;
+            let read = super::split_readbacks(&mut up, selected);
+            assert_eq!(up.as_ptr(), original);
+            assert!(up.iter().copied().eq((0..8).filter(|i| !selected(i))));
+            assert!(read.iter().copied().eq((0..8).filter(selected)));
+            if mask == 0 {
+                assert_eq!(read.capacity(), 0);
+            }
+        }
+    }
+
     use super::{CopyBatch, CopyClass, copy_spans, copy_stream};
 
     #[test]
@@ -10271,7 +10293,8 @@ impl Host {
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(number, batch);
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let mut up = owned;
+        let readbacks = split_readbacks(&mut up, |send| send.copy.readback().is_some());
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
@@ -10281,7 +10304,7 @@ impl Host {
         }
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: Vec<_> = up
+            let copies: smallvec::SmallVec<[CopyUp<&ID3D12Resource>; 16]> = up
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -10293,18 +10316,20 @@ impl Host {
                 })
                 .collect();
             batch.record(self, &copies, true);
+            drop(copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
-            for send in up {
+            for send in up.drain(..) {
                 if send.own_buffer() {
                     retire(send.upload);
                 }
                 retire(send.copy);
             }
         }
-        self.readback_up_send(number, owned, coalesce);
+        crate::shadow::recycle_owned_sends(up);
+        self.readback_up_send(number, readbacks, coalesce);
     }
 
     fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
@@ -13730,11 +13755,13 @@ impl Host {
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
+        let after_small = detail.map(|_| std::time::Instant::now());
         // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
+        let after_heap = detail.map(|_| std::time::Instant::now());
         copy_batch.flush(self, this_submission);
         let after_uploads = detail.map(|_| std::time::Instant::now());
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
@@ -13784,10 +13811,10 @@ impl Host {
         let prepared = std::time::Instant::now();
         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
             t.preparation(started, initial, refreshed, prepared, late);
-            if let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)] =
-                [after_textures, after_objects, after_pieces, after_uploads, after_maps, after_writes, after_card]
+            if let [Some(a), Some(b), Some(c), Some(small), Some(heap), Some(d), Some(e), Some(f), Some(g)] =
+                [after_textures, after_objects, after_pieces, after_small, after_heap, after_uploads, after_maps, after_writes, after_card]
             {
-                t.send_breakdown([refreshed.0, a, b, c, d, e, f, g, prepared]);
+                t.send_breakdown([refreshed.0, a, b, c, small, heap, d, e, f, g, prepared]);
             }
         }
         // What the lists touch, kept with the flight for the other queue's
@@ -17871,6 +17898,9 @@ impl Meter {
                         send_objects_ms = format_args!("{:.2}", sample.send_ms[1]),
                         send_pieces_ms = format_args!("{:.2}", sample.send_ms[2]),
                         send_uploads_ms = format_args!("{:.2}", sample.send_ms[3]),
+                        upload_small_ms = format_args!("{:.2}", sample.upload_ms[0]),
+                        upload_heap_ms = format_args!("{:.2}", sample.upload_ms[1]),
+                        upload_flush_ms = format_args!("{:.2}", sample.upload_ms[2]),
                         send_maps_ms = format_args!("{:.2}", sample.send_ms[4]),
                         send_writes_ms = format_args!("{:.2}", sample.send_ms[5]),
                         send_card_ms = format_args!("{:.2}", sample.send_ms[6]),

@@ -2099,6 +2099,16 @@ fn claim_pending(ready: &mut VecDeque<Arc<Recording>>, pending: &[Arc<Recording>
     None
 }
 
+// Only after a search missed: a required recording stays on its worker
+// through CLOSE. No amount of rescanning READY can steal an active job.
+// An owner token is a hint, not a completion signal. Re-evaluate on every
+// timeout so a racing handoff/unowned job still takes the normal retry path.
+fn needs_queue_retry(pending: &[Arc<Recording>]) -> bool {
+    pending.iter().any(|r| {
+        !r.done() && (!r.required.load(Acquire) || r.owner.load(Acquire) == 0)
+    })
+}
+
 /// A submission keeps direct lists and deferred recordings in one ordered
 /// sequence. Resolve the host pointers only after the wait.
 enum SubmissionSlot {
@@ -2250,7 +2260,10 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
                 check_ready = false;
             }
             if demand_boost {
-                for rec in &pending {
+                // wait_for_change registers the first list's waiter and
+                // donates with blocked=true, including the reserved boost.
+                // Don't compete for a speculative slot for that same list.
+                for rec in &pending[1..] {
                     boost_owner(rec, false);
                 }
             }
@@ -2261,12 +2274,12 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
             if !target.done() {
                 let start = measure.then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if !notified {
-                    check_ready = true;
-                }
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
+                }
+                if !notified {
+                    check_ready = needs_queue_retry(&pending);
                 }
             }
         }
@@ -3821,6 +3834,27 @@ mod scheduler_tests {
             assert!(Arc::ptr_eq(&ready.queue[1], expected[2]));
             assert!(Arc::ptr_eq(&ready.queue[2], &other));
         }
+    }
+
+    #[test]
+    fn timeout_skips_queue_only_for_owned_required_work() {
+        let a = job(true);
+        let b = job(true);
+        let pending = [a.clone(), b.clone()];
+        assert!(needs_queue_retry(&pending));
+        a.owner.store(pack_owner(0, 1), Release);
+        assert!(needs_queue_retry(&pending));
+        b.owner.store(pack_owner(1, 3), Release);
+        assert!(!needs_queue_retry(&pending));
+        b.required.store(false, Release);
+        assert!(needs_queue_retry(&pending));
+        b.required.store(true, Release);
+        b.owner.store(0, Release);
+        assert!(needs_queue_retry(&pending));
+        b.done.store(true, Release);
+        assert!(!needs_queue_retry(&pending));
+        a.owner.store(0, Release);
+        assert!(needs_queue_retry(&pending));
     }
 
     #[test]
