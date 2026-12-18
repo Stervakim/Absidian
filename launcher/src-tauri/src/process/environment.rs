@@ -222,8 +222,9 @@ pub(super) fn build(
     }
     #[cfg(windows)]
     if kind == Kind::Play {
-        // Send8 gameplay defaults. Keep the saved launch profile unchanged.
-        child.env("LARP_THIN_THREADS", "8").env("LARP_LOG_HITCH_DETAIL", "1");
+        // Let the selected profile size the worker pool. Export explicit
+        // removals so replaying this plan cannot inherit old benchmark flags.
+        child.env_remove("LARP_THIN_THREADS").env_remove("LARP_LOG_HITCH_DETAIL");
         child.env("ABSIDIAN_NTC", &config.launch.ntc_mode);
         child.env("ABSIDIAN_PERF_PROFILE", &config.launch.performance_profile);
         child.env("ABSIDIAN_DS_EFFECTS", if config.launch.ds_effects { "1" } else { "0" });
