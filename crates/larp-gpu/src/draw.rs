@@ -6459,6 +6459,7 @@ impl State {
         }
         list.flush_pending_barriers();
         let list_id = list.id();
+        let _copy_memo = crate::shadow::copy_memo::scope(list_id);
         self.begin_raw_list(list_id);
         let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
         let sent_epochs = epochs();

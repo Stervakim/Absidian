@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- Choose command handoff size from the Thin worker count. Prefer a shorter graphics list on the caller when a larger one can go to an idle worker.
+- Reuse descriptor copy lookup results within the same recording with invalidation on source changes.
+
 ## 0.1.5
 
 - Restore profile-based worker sizing and make detailed hitch sampling optional. Record worker IDs on long waits.

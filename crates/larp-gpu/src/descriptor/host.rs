@@ -3977,7 +3977,7 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> MakeResult<MadeView> {
-    let Some(shadow) = crate::shadow::try_found(address, len)? else {
+    let Some(shadow) = crate::shadow::try_found_srv(address, len)? else {
         null_buffer(buffer_null::NO_COPY);
         return Ok(None);
     };

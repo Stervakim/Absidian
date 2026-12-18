@@ -13,7 +13,7 @@
 //! they point at) to a stream of words; threads of ours run the stream, call
 //! by call and in order, through the list methods there were before, on a
 //! list of ours ([`Recording::back`]) the title never sees. They begin while
-//! the title still records (every [`CHUNK`] words are handed over), many
+//! the title still records (every [`chunk`] words are handed over), many
 //! lists at a time. A submission waits until its lists are translated
 //! (`crate::queue` takes the lists of ours in their place).
 //!
@@ -58,8 +58,28 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
 
+// Smaller pools amortize hand-off overhead over more words. Larger
+// pools can start translating earlier. An explicit size wins for A/B runs.
+fn chunk_for(workers: usize, setting: Option<&str>) -> usize {
+    match setting.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) if n != 0 => n.clamp(64, 1024),
+        _ => match workers {
+            0..=2 => 512,
+            3..=4 => CHUNK,
+            5..=6 => 320,
+            _ => 256,
+        },
+    }
+}
+
 fn chunk() -> usize {
-    CHUNK
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| chunk_for(threads(), std::env::var("LARP_THIN_CHUNK").ok().as_deref()))
+}
+
+fn balanced_inline() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_INLINE_BALANCE").ok().as_deref()))
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -243,6 +263,7 @@ impl Retained {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    handoff_words: usize,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -319,6 +340,7 @@ impl Front {
         }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
+        self.handoff_words = chunk();
         self.unrecorded.clear();
         self.has_work = false;
         self.handed_any = false;
@@ -338,7 +360,7 @@ impl Front {
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.handoff_words {
             self.hand_over();
         }
     }
@@ -362,7 +384,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.handoff_words {
             self.hand_over();
         }
     }
@@ -1953,6 +1975,8 @@ fn start() {
         boost = prio_mode.peak_priority(),
         early_priority = early_priority(),
         largest_first = by_size,
+        chunk_words = chunk(),
+        inline_balance = by_size && balanced_inline(),
         priority = prio_mode.label(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
@@ -2029,11 +2053,39 @@ type PromotionBuffer = smallvec::SmallVec<[Arc<Recording>; RANKED_PROMOTION]>;
 
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
+// Keep the largest graphics recording at the head for an idle translator
+// when another job can keep the caller productive. Never defer the only
+// runnable job, change queue classes or split ownership of a recording.
+fn dispatch_promoted(
+    mut jobs: impl DoubleEndedIterator<Item = Arc<Recording>>,
+    ready: &mut ReadyQueue,
+    threshold: Option<u64>,
+) -> (Option<Arc<Recording>>, usize) {
+    let Some(mut first) = jobs.next() else { return (None, 0) };
+    let mut second = None;
+    if ready.idle > 0 && first.kind == 0 && let Some(limit) = threshold {
+        let work = first.remaining_work();
+        if work >= limit && let Some(mut next) = jobs.next() {
+            if next.kind == 0 && next.remaining_work() <= work / 2 {
+                std::mem::swap(&mut first, &mut next);
+            }
+            second = Some(next);
+        }
+    }
+    let before = ready.queue.len();
+    for rec in jobs.rev().chain(second) {
+        ready.queue.push_front(rec);
+    }
+    (Some(first), (ready.queue.len() - before).min(ready.idle))
+}
+
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
+    threshold: Option<u64>,
 ) -> (Option<Arc<Recording>>, usize) {
+    let threshold = threshold.filter(|_| by_size);
     if let [only] = pending {
         let mut ready = held(queue);
         let first = if only.done() {
@@ -2081,14 +2133,7 @@ fn promote_pending(
                 ready.queue.push_back(rec);
             }
         }
-        let mut ordered = slots.iter_mut().filter_map(Option::take);
-        let first = ordered.next();
-        let mut remaining = 0;
-        for rec in ordered.rev() {
-            ready.queue.push_front(rec);
-            remaining += 1;
-        }
-        return (first, remaining.min(ready.idle));
+        return dispatch_promoted(slots.iter_mut().filter_map(Option::take), &mut ready, threshold);
     }
     let mut promoted = PromotionBuffer::new();
     let mut ready = held(queue);
@@ -2103,14 +2148,7 @@ fn promote_pending(
             promoted.push(r);
         }
     }
-    let mut ordered = promoted.into_iter();
-    let first = ordered.next();
-    let remaining = ordered.len();
-    for r in ordered.rev() {
-        ready.queue.push_front(r);
-    }
-    let wake = remaining.min(ready.idle);
-    (first, wake)
+    dispatch_promoted(promoted.into_iter(), &mut ready, threshold)
 }
 
 // Promotion left this batch's unclaimed jobs at the head. Other
@@ -2259,9 +2297,8 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
                 inline_lists += 1;
             }
         };
-        // Claim the first (largest) queued recording and leave the rest at the
-        // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        let threshold = (by_size && balanced_inline()).then(|| 2 * chunk() as u64);
+        let (first, wake) = promote_pending(&mut pending, &READY, by_size, threshold);
         wake_workers(wake);
         if let Some(rec) = first {
             run_inline(rec);
@@ -3801,6 +3838,46 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn handoff_tracks_pool_and_respects_override() {
+        for (pool, words) in [(1, 512), (3, 384), (6, 320), (8, 256), (32, 256)] {
+            for setting in [None, Some("0"), Some("auto"), Some("-1")] {
+                assert_eq!(chunk_for(pool, setting), words);
+            }
+            assert_eq!(chunk_for(pool, Some(" 384 ")), CHUNK);
+            assert_eq!(chunk_for(pool, Some("1")), 64);
+            assert_eq!(chunk_for(pool, Some("9000")), 1024);
+        }
+    }
+
+    #[test]
+    fn inline_balancing_keeps_every_recording_and_only_swaps_skewed_graphics() {
+        for count in [1, 2, 5, RANKED_PROMOTION, RANKED_PROMOTION + 1] {
+            for (idle, kind, size, rank, swap) in [
+                (1, 0, 2048, true, true), (0, 0, 2048, true, false),
+                (1, 2, 2048, true, false), (1, 0, 2048, false, false),
+                (1, 0, 640, true, false), (1, 0, 800, true, false),
+            ] {
+                let mut pending = (0..count).map(|i| {
+                    let r = Arc::new(Recording::new(if i == 0 { kind } else { 0 }));
+                    r.handed_words.store(if i == 0 { size } else { 512 }, Release);
+                    r
+                }).collect::<Vec<_>>();
+                let queue = Mutex::new(ReadyQueue { queue: pending.iter().cloned().collect(), idle });
+                let mut expected = pending.clone();
+                if count > 1 && swap { expected.swap(0, 1); }
+                let (inline, wake) = promote_pending(&mut pending, &queue, rank, Some(768));
+                assert!(Arc::ptr_eq(&inline.unwrap(), &expected[0]));
+                assert_eq!(wake, idle.min(count - 1));
+                let ready = held(&queue);
+                assert_eq!(ready.queue.len(), count - 1);
+                for (got, want) in ready.queue.iter().zip(&expected[1..]) {
+                    assert!(Arc::ptr_eq(got, want));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn copies_and_compute_precede_graphics_without_reordering_equal_work() {
         let make = |kind, words| {
             let r = Arc::new(Recording::new(kind));
@@ -3817,7 +3894,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -3883,7 +3960,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -3926,7 +4003,7 @@ mod scheduler_tests {
             queue: pending.iter().rev().cloned().collect(),
             idle: RANKED_PROMOTION,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None);
         assert!(Arc::ptr_eq(&first.unwrap(), &expected[0]));
         assert_eq!(wake, expected.len() - 1);
         assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(expected[1..].iter().map(Arc::as_ptr)));
@@ -3960,7 +4037,7 @@ mod scheduler_tests {
                             hits.push_back(expected.remove(i).unwrap());
                         }
                     }
-                    let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
@@ -3979,7 +4056,7 @@ mod scheduler_tests {
             let submit = || {
                 let mut pending = jobs.clone();
                 gate.wait();
-                promote_pending(&mut pending, &queue, true).0.unwrap()
+                promote_pending(&mut pending, &queue, true, None).0.unwrap()
             };
             let a = scope.spawn(submit);
             let b = scope.spawn(submit);
@@ -4008,7 +4085,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);

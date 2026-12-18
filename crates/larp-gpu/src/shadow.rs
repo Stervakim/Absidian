@@ -54,6 +54,7 @@ use crate::host::{HostList, host};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
+pub(crate) mod copy_memo;
 
 /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn object_direct_line(frames: f64) {
@@ -4998,7 +4999,7 @@ pub(crate) fn try_find_with_span(
             kept.retain(|k| k.opened == opened);
         }
     });
-    Ok(lookup(address, len, end)?.map(|s| (s, address, address.saturating_add(1), end)))
+    Ok(lookup(address, len, end, None)?.map(|s| (s, address, address.saturating_add(1), end)))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -5011,6 +5012,16 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
 /// Like [`found`], preserving a transient refusal of the first upload.
 #[track_caller]
 pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadUnavailable> {
+    try_found_inner::<false>(address, len)
+}
+
+#[track_caller]
+pub(crate) fn try_found_srv(address: u64, len: u64) -> Result<Option<Found>, UploadUnavailable> {
+    try_found_inner::<true>(address, len)
+}
+
+#[track_caller]
+fn try_found_inner<const MEMO: bool>(address: u64, len: u64) -> Result<Option<Found>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
@@ -5037,7 +5048,12 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
             kept.retain(|k| k.opened == opened);
         }
     });
-    Ok(lookup(address, len, end)?.map(Found::Shared))
+    let memo = if MEMO { copy_memo::Key::current(address, len, opened) } else { None };
+    if let Some(copy) = memo.and_then(copy_memo::Key::get) {
+        note_small(&copy);
+        return Ok(Some(Found::Shared(copy)));
+    }
+    Ok(lookup(address, len, end, memo)?.map(Found::Shared))
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5458,7 +5474,7 @@ pub(crate) mod first_upload_tests;
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
+fn lookup(address: u64, len: u64, end: u64, memo: Option<copy_memo::Key>) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5495,6 +5511,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
+                        // Only registered, non-object buffers. Object class can change
+                        // independently of OPENED, and fed buffers already use kept().
+                        if !shadow.fed && entry.object.is_none() && let Some(key) = memo {
+                            key.remember(shadow);
+                        }
                         note_small(shadow);
                         return Ok(Some(shadow.clone()));
                     }
