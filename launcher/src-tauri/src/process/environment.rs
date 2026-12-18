@@ -84,6 +84,8 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
     "LARP_RT",
+    "LARP_THIN_THREADS",
+    "LARP_LOG_HITCH_DETAIL",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_FORECAST_PIPELINES",
@@ -220,6 +222,8 @@ pub(super) fn build(
     }
     #[cfg(windows)]
     if kind == Kind::Play {
+        // Local Prep8 test build. Keep the saved launch profile unchanged.
+        child.env("LARP_THIN_THREADS", "8").env("LARP_LOG_HITCH_DETAIL", "1");
         child.env("ABSIDIAN_NTC", &config.launch.ntc_mode);
         child.env("ABSIDIAN_PERF_PROFILE", &config.launch.performance_profile);
         child.env("ABSIDIAN_DS_EFFECTS", if config.launch.ds_effects { "1" } else { "0" });
@@ -475,9 +479,6 @@ pub(super) fn build(
     if !owned.is_empty() {
         child.env("LARP_OWNED", owned.join(","));
     }
-
-    // Local Prep8 test build. Keep the saved launch profile unchanged.
-    child.env("LARP_THIN_THREADS", "8").env("LARP_LOG_HITCH_DETAIL", "1");
 
     if launch.subrender_workers == 0 {
         child.env_remove("LARP_SUBRENDER_WORKERS");
