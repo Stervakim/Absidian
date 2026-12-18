@@ -748,7 +748,9 @@ impl StreamPressure {
 
 #[inline]
 fn stream_pressure() -> Pressure {
-    stream().pressure()
+    // Don't read shared I/O counters or query the clock per chunk when
+    // stream shedding is off. The switch is immutable for this process.
+    if stream_enabled() { stream().pressure() } else { Pressure::Calm }
 }
 
 /// Called with the DirectStorage scheduler locked. Never acquire READY or
@@ -1997,8 +1999,33 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize) {
+    if let [only] = pending {
+        let mut ready = held(queue);
+        let first = if only.done() {
+            None
+        } else {
+            ready.queue.iter().position(|r| Arc::ptr_eq(r, only)).and_then(|i| ready.queue.remove(i))
+        };
+        return (first, 0);
+    }
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        if pending.len() <= INLINE_LISTS {
+            // Stable insertion sort on a single snapshot. Don't allocate
+            // sort_by_cached_key's index array for short submissions.
+            let mut keys = [(false, 0u64); INLINE_LISTS];
+            for i in 0..pending.len() {
+                let key = work_key(&pending[i], by_size);
+                let mut at = i;
+                while at > 0 && keys[at - 1] < key {
+                    keys[at] = keys[at - 1];
+                    pending.swap(at - 1, at);
+                    at -= 1;
+                }
+                keys[at] = key;
+            }
+        } else {
+            pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        }
     }
     if pending.len() >= 16 {
         // Pending holds the pointers live. Rank duplicates by their first slot.
@@ -2049,6 +2076,22 @@ fn promote_pending(
     }
     let wake = remaining.min(ready.idle);
     (first, wake)
+}
+
+// Promotion left this batch's unclaimed jobs at the head. Other
+// submissions may interleave, so verify membership before taking the head
+// and retain a full fallback for a displaced batch.
+fn claim_pending(ready: &mut VecDeque<Arc<Recording>>, pending: &[Arc<Recording>]) -> Option<Arc<Recording>> {
+    let head = ready.front()?;
+    if pending.iter().any(|r| Arc::ptr_eq(r, head)) {
+        return ready.pop_front();
+    }
+    for rec in pending {
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            return ready.remove(pos);
+        }
+    }
+    None
 }
 
 /// A submission keeps direct lists and deferred recordings in one ordered
@@ -2102,39 +2145,55 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
     let mut waits = 0usize;
     let mut slots = SubmissionSlots::with_capacity(lists.len());
     let mut pending = smallvec::SmallVec::<[Arc<Recording>; INLINE_LISTS]>::new();
-    // Pre-mark every incomplete recording in this batch before closing any list
-    // so workers waking or hitting a chunk boundary immediately see the full
-    // batch (including large recordings near the end of `lists`).
+    let mut collect = |front: &mut Front, slots: &mut SubmissionSlots| {
+        front.submitted = true;
+        if let Some(recording) = &front.recording {
+            if !recording.done() {
+                pending.push(recording.clone());
+            }
+            slots.push(SubmissionSlot::Deferred(recording.clone()));
+        }
+    };
+    // Mark the whole batch before any implicit close can run work inline.
+    // Already closed lists need no second lock. Stop collecting at the
+    // first open list so mixed batches, duplicates and gaps stay ordered.
+    let mut collected = 0;
     if prioritize && lists.len() > 1 {
-        for &l in lists {
-            if is_front(l)
-                && let Some(r) = &locked_front(l).recording
-                && !r.done()
-            {
+        for (i, &l) in lists.iter().enumerate() {
+            if !is_front(l) {
+                if i == collected {
+                    slots.push(SubmissionSlot::Direct(l));
+                    collected += 1;
+                }
+                continue;
+            }
+            let mut front = locked_front(l);
+            if let Some(r) = &front.recording && !r.done() {
                 priority.get_or_insert_with(Submission::begin);
                 r.required.store(true, Release);
             }
+            if i == collected && front.closed {
+                collect(&mut front, &mut slots);
+                collected += 1;
+            }
         }
     }
-    for &l in lists {
+    for &l in &lists[collected..] {
         if !is_front(l) {
             slots.push(SubmissionSlot::Direct(l));
             continue;
         }
         let mut front = locked_front(l);
-        // Workers may take work while this loop closes the rest of the batch.
         if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
         front.close();
-        front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
-            }
-            slots.push(SubmissionSlot::Deferred(recording));
-        }
+        collect(&mut front, &mut slots);
+    }
+    // Workers may have completed a prefix while the remaining lists closed.
+    if collected != 0 {
+        pending.retain(|r| !r.done());
     }
     let closed_us = if measure { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
@@ -2163,7 +2222,9 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
-        let mut check_ready = true;
+        // A single closed, required job was already searched under READY.
+        // On a miss its owner is active. Recheck on timeout as before.
+        let mut check_ready = pending.len() != 1 || !prioritize;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -2172,14 +2233,7 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
             if check_ready {
                 let claimed = {
                     let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
-                        }
-                    }
-                    found
+                    claim_pending(&mut ready.queue, &pending)
                 };
                 if let Some(rec) = claimed {
                     run_inline(rec);
@@ -2225,6 +2279,11 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
     let out = resolve_slots(slots);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+    // Subsets of THIN_WAIT. Keep the existing trace allocation policy.
+    if measure {
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_SLEEP, sleep_us);
+    }
     if timing.slow(total_us) {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
@@ -3443,15 +3502,21 @@ mod scheduler_tests {
             list.thin.get_mut().unwrap().recording = Some(recording);
             list
         };
-        let mut missing = finished(std::ptr::null());
-        let mut translated = finished(back_ptr);
-        let gap: This = (&raw mut *missing).cast_const().cast();
-        let front: This = (&raw mut *translated).cast_const().cast();
-        assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]).as_slice(),
-            [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
-        );
-        assert!(submitted(&[gap]).is_empty());
+        for (closed_gap, closed_front) in [(false, false), (true, false), (true, true)] {
+            let mut missing = finished(std::ptr::null());
+            let mut translated = finished(back_ptr);
+            missing.thin.get_mut().unwrap().closed = closed_gap;
+            translated.thin.get_mut().unwrap().closed = closed_front;
+            let gap: This = (&raw mut *missing).cast_const().cast();
+            let front: This = (&raw mut *translated).cast_const().cast();
+            assert_eq!(
+                submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]).as_slice(),
+                [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
+            );
+            assert!(locked_front(front).submitted);
+            assert!(locked_front(gap).submitted);
+            assert!(submitted(&[gap]).is_empty());
+        }
     }
 
     #[test]
@@ -3710,6 +3775,21 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn claiming_promoted_work_never_takes_another_batch() {
+        let a = job(true);
+        let b = job(true);
+        let foreign = job(true);
+        let mut q = VecDeque::from([a.clone(), foreign.clone(), b.clone()]);
+        let batch = [a.clone(), b.clone(), b.clone()];
+        assert!(Arc::ptr_eq(&claim_pending(&mut q, &batch).unwrap(), &a));
+        assert!(Arc::ptr_eq(&claim_pending(&mut q, &batch).unwrap(), &b));
+        assert!(claim_pending(&mut q, &batch).is_none());
+        assert_eq!(q.len(), 1);
+        assert!(Arc::ptr_eq(&q[0], &foreign));
+        assert!(claim_pending(&mut q, &[]).is_none());
+    }
+
+    #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
         small.handed.store(10, Release);
@@ -3745,7 +3825,7 @@ mod scheduler_tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed >> 12
         };
-        for n in [0, 1, 15, 16, 17, 64] {
+        for n in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 64] {
             for by_size in [false, true] {
                 for idle in 0..=6 {
                     let jobs: Vec<_> = (0..70).map(|i| {
