@@ -4704,10 +4704,29 @@ mod pool_tests {
     }
 
     #[test]
+    fn configured_streams_respect_both_pool_limits() {
+        for words in [chunk(), 64, 256, 320, 384, 512, 1024] {
+            let mut pool = Pool::new();
+            let capacity = words + 256;
+            let bytes = capacity * std::mem::size_of::<u64>();
+            let count = (POOL_BYTES / bytes).min(1024);
+            for _ in 0..count {
+                pool.keep(&mut Vec::with_capacity(capacity));
+            }
+            assert_eq!(pool.streams.len(), count);
+            assert_eq!(pool.bytes, count * bytes);
+            let mut extra = vec![1; capacity];
+            pool.keep(&mut extra);
+            assert_eq!(extra.len(), capacity);
+            assert!(pool.bytes <= POOL_BYTES);
+        }
+    }
+
+    #[test]
     fn streams_of_the_usual_size_are_kept_as_before() {
         let mut pool = Pool::new();
         for _ in 0..2000 {
-            pool.keep(&mut Vec::with_capacity(chunk() + 256));
+            pool.keep(&mut Vec::with_capacity(CHUNK + 256));
         }
         // The count, not the bytes, is what stops them (5 MiB < 8 MiB).
         assert_eq!(pool.streams.len(), 1024);
@@ -5059,6 +5078,9 @@ mod chunk_tests {
         front.put([CLOSE]);
         assert!(front.words.is_empty());
         front.begin(0, std::ptr::null());
+        // Observe all chunks locally, including those handed off before CLOSE.
+        let recording = front.recording.clone().unwrap();
+        held(&recording.inner).scheduled = true;
         front.words.shrink_to_fit();
         let mut reference = vec![RESET | (1 << 16), 0];
         let mut emit = |op: u64, args: &[u64]| {
@@ -5075,8 +5097,11 @@ mod chunk_tests {
         }
         front.put([CLOSE]);
         emit(CLOSE, &[]);
-        assert_eq!(front.words, reference);
-        assert!(commands(&front.words).eq(commands(&reference)));
+        let inner = held(&recording.inner);
+        let chunks = inner.chunks.iter().chain(std::iter::once(&front.words));
+        let words: Vec<_> = chunks.clone().flatten().copied().collect();
+        assert_eq!(words, reference);
+        assert!(chunks.flat_map(|part| commands(part)).eq(commands(&reference)));
     }
 
     #[test]
