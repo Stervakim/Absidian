@@ -75,15 +75,40 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
+/// How long a mapped chunk stands with no user before it is unmapped under
+/// normal VRAM headroom, in microseconds.
 const NORMAL_IDLE_US: u64 = 2_000_000;
-const PRESSURE_IDLE_US: u64 = 500_000;
+/// Shortened idle grace period under moderate VRAM pressure (`pressure_level 1..=2`).
+const MODERATE_IDLE_US: u64 = 750_000;
+/// Shortened idle grace period during Cutscene Prestream or shortly after a
+/// `>300m` camera cut / shot transition so dead prior-shot Geometry & RT tiles
+/// vacate VRAM proactively before pressure builds.
+const CUTSCENE_IDLE_US: u64 = 500_000;
+/// Shortened idle grace period under severe VRAM pressure (`pressure_level >= 3` or over budget).
+const SEVERE_IDLE_US: u64 = 250_000;
 
-fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
-    if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool, cutscene_cut: bool) -> u64 {
+    if level >= 3 || over_budget() {
+        SEVERE_IDLE_US
+    } else if cutscene_cut {
+        CUTSCENE_IDLE_US
+    } else if level >= 1 {
+        MODERATE_IDLE_US
+    } else {
+        NORMAL_IDLE_US
+    }
 }
 
 fn idle_timeout_us() -> u64 {
-    idle_timeout_for(crate::cardmem::pressure_level(), || {
+    const TIGHT_HEADROOM: u64 = 1 << 30;
+    let level = crate::cardmem::pressure_level();
+    if level >= 3 {
+        return SEVERE_IDLE_US;
+    }
+    let now_ms = crate::host::now_ms();
+    let recent_cut = crate::cutscene::recent_camera_cut(now_ms);
+    let active_cut = recent_cut || crate::cutscene::active_or_recent_cut(now_ms);
+    let (over, tight) = {
         // Avoid taking the card figures lock on every calm submission.
         // Like cardmem's frame sample, expire the hint even if frames stop.
         thread_local! {
@@ -91,21 +116,29 @@ fn idle_timeout_us() -> u64 {
         }
         let frame = crate::frame::current();
         let now = crate::host::now_us();
-        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
-            return false;
+        if !active_cut
+            && level == 0
+            && CALM.get().is_some_and(|(last, until)| frame == last && now < until)
+        {
+            (false, false)
+        } else {
+            let figs = crate::cardmem::figures();
+            let over = figs.is_some_and(|f| f.over_budget());
+            let tight = level >= 1
+                || figs.is_some_and(|f| f.target().saturating_sub(f.used) < TIGHT_HEADROOM);
+            if !over && !tight && !active_cut {
+                CALM.set(Some((frame, now + 50_000)));
+            }
+            (over, tight)
         }
-        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
-        if !over {
-            CALM.set(Some((frame, now + 50_000)));
-        }
-        over
-    })
+    };
+    idle_timeout_for(level, || over, recent_cut || (tight && active_cut))
 }
 
 /// Last idle start eligible this submission. Sample pressure only once
 /// the oldest chunk could expire, before taking the registry lock.
 fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
-    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+    if now.saturating_sub(oldest) < SEVERE_IDLE_US {
         return None;
     }
     now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
@@ -747,28 +780,34 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+    use super::{
+        CUTSCENE_IDLE_US, MODERATE_IDLE_US, NORMAL_IDLE_US, SEVERE_IDLE_US, TileRun, coalesce_runs,
+        idle_cutoff, idle_timeout_for,
+    };
 
     #[test]
-    fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
-        assert_eq!(idle_timeout_for(0, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(2, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(0, || true), 500_000);
-        assert_eq!(idle_timeout_for(3, || unreachable!()), 500_000);
-        assert_eq!(idle_timeout_for(4, || unreachable!()), 500_000);
+    fn sparse_idle_timeout_shortens_under_pressure_and_cutscene_cuts() {
+        assert_eq!(idle_timeout_for(0, || false, false), NORMAL_IDLE_US);
+        assert_eq!(idle_timeout_for(1, || false, false), MODERATE_IDLE_US);
+        assert_eq!(idle_timeout_for(2, || false, false), MODERATE_IDLE_US);
+        assert_eq!(idle_timeout_for(0, || false, true), CUTSCENE_IDLE_US);
+        assert_eq!(idle_timeout_for(1, || false, true), CUTSCENE_IDLE_US);
+        assert_eq!(idle_timeout_for(0, || true, false), SEVERE_IDLE_US);
+        assert_eq!(idle_timeout_for(3, || unreachable!(), false), SEVERE_IDLE_US);
+        assert_eq!(idle_timeout_for(4, || unreachable!(), true), SEVERE_IDLE_US);
     }
 
     #[test]
     fn pending_idle_wake_tracks_pressure_without_requeueing() {
         let at = 100;
-        assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
+        assert_eq!(idle_cutoff(at + 249_999, at, || unreachable!()), None);
         assert_eq!(idle_cutoff(at + 2_000_000, u64::MAX, || unreachable!()), None);
-        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
-        assert_eq!(cutoff(500_000, false), None);
-        assert_eq!(cutoff(500_000, true), Some(at));
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(0, || over, false));
+        assert_eq!(cutoff(250_000, false), None);
+        assert_eq!(cutoff(250_000, true), Some(at));
         assert_eq!(cutoff(1_999_999, false), None);
         assert_eq!(cutoff(2_000_000, false), Some(at));
-        assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
+        assert_eq!(cutoff(2_000_000, true), Some(at + 1_750_000));
     }
 
     #[test]

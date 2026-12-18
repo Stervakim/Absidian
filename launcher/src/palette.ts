@@ -1,6 +1,6 @@
 import type { BackendPresetId, PresetId, Theme, Values } from './types'
 
-export const ABSIDIAN_BUILD_NAME = 'Absidian 0.1.3'
+export const ABSIDIAN_BUILD_NAME = 'Absidian 0.1.4'
 let absidian = false
 
 export function selectAbsidianBrand(displayName: unknown): void {

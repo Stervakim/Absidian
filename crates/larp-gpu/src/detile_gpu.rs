@@ -187,14 +187,41 @@ fn output_buffer_in<T: Clone>(
     None
 }
 
+/// Computes `(keep_idle_arenas, idle_ms)` for GPU detile scratch trimming.
+/// Under normal headroom keeps 1 warm 16 MiB scratch arena; under over-budget,
+/// `pressure >= 2`, or a post-cut/load transition with `< 1 GiB` free VRAM,
+/// drops all idle scratch arenas to return VRAM with zero visual impact.
+fn trim_policy(
+    figures: Option<crate::cardmem::Figures>,
+    pressure: u32,
+    recent_transition: bool,
+) -> (usize, u64) {
+    const FAST_IDLE_MS: u64 = 2_000;
+    const TIGHT_HEADROOM: u64 = 1 << 30;
+    if figures.is_some_and(|f| f.over_budget()) {
+        return (0, FAST_IDLE_MS);
+    }
+    if pressure >= 2 {
+        return (0, if recent_transition { FAST_IDLE_MS } else { SCRATCH_IDLE_MS });
+    }
+    let tight = figures.is_some_and(|f| f.budget != 0 && f.target().saturating_sub(f.used) < TIGHT_HEADROOM);
+    if recent_transition && tight {
+        return (0, FAST_IDLE_MS);
+    }
+    (1, SCRATCH_IDLE_MS)
+}
+
 /// Releases idle scratch arenas beyond the warm reserve (or all idle arenas
-/// when VRAM is over budget). Called periodically off the hot streaming path.
+/// when VRAM is over budget, at `pressure >= 2`, or after a scene cut under
+/// tight VRAM). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
+    let now = crate::host::now_ms();
     let figures = crate::cardmem::figures();
-    let over_budget = figures.is_some_and(|f| f.over_budget());
+    let pressure = crate::cardmem::pressure_level();
+    let recent_transition = crate::cutscene::recent_camera_cut(now);
     let limit = current_arena_limit();
-    let keep = if over_budget { 0 } else { 1 };
-    let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
+    let (keep, idle_ms) = trim_policy(figures, pressure, recent_transition);
+    let dropped = trim_idle_in(&SCRATCH, now, limit, keep, idle_ms);
     drop(dropped);
 }
 
@@ -575,6 +602,24 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
 mod tests {
     use super::*;
     use larp_formats::texture::Desc;
+
+    #[test]
+    fn trim_policy_keeps_warm_arena_when_roomy_and_reclaims_under_pressure() {
+        use crate::cardmem::Figures;
+        const GIB: u64 = 1 << 30;
+        let roomy = Figures { budget: 12 * GIB, system: 12 * GIB, used: 7 * GIB };
+        let tight = Figures { budget: 12 * GIB, system: 12 * GIB, used: 11 * GIB };
+        let over = Figures { budget: 12 * GIB, system: 12 * GIB, used: 12 * GIB + 1 };
+
+        assert_eq!(trim_policy(None, 0, false), (1, SCRATCH_IDLE_MS));
+        assert_eq!(trim_policy(Some(roomy), 0, false), (1, SCRATCH_IDLE_MS));
+        assert_eq!(trim_policy(Some(roomy), 1, false), (1, SCRATCH_IDLE_MS));
+        assert_eq!(trim_policy(Some(roomy), 0, true), (1, SCRATCH_IDLE_MS));
+        assert_eq!(trim_policy(Some(tight), 0, true), (0, 2_000));
+        assert_eq!(trim_policy(Some(roomy), 2, false), (0, SCRATCH_IDLE_MS));
+        assert_eq!(trim_policy(Some(roomy), 2, true), (0, 2_000));
+        assert_eq!(trim_policy(Some(over), 0, false), (0, 2_000));
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Op {
