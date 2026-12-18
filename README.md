@@ -4,6 +4,8 @@
 
 Absidian is an unofficial Windows launcher and compatibility engine for GTA VI, based on [VODKA](https://github.com/skuza-oss/vodka). It has no affiliation with Rockstar Games. The download contains no game files.
 
+**Smoother driving, same look in our playtest.** On our test PC, driving in Absidian felt smoother than in stock VODKA, with no visible difference in image quality. We’ve reduced CPU overhead when preparing graphics commands, added Texture Cache v2 for processed textures, and are continuing to tune the engine.
+
 ## Install or update
 
 - **From 0.1.1, 0.1.0 or 0.0.9A** — Close the game, choose **Updates** in the launcher and confirm the restart.
