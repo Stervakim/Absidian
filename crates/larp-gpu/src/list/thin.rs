@@ -1300,6 +1300,36 @@ impl SubmissionTiming {
     }
 }
 
+// Attribute time blocked on the target, not CPU execution time. A token
+// includes both slot and recording epoch. A handoff, completion or missing
+// owner at either boundary leaves the entire wait unattributed.
+#[derive(Default)]
+struct WorkerWaits {
+    by_slot: [u64; MOST_THREADS],
+    unknown_us: u64,
+}
+
+impl WorkerWaits {
+    fn record(&mut self, before: u64, after: u64, us: u64) {
+        if before == after
+            && let Some((slot, _)) = unpack_owner(before)
+            && let Some(total) = self.by_slot.get_mut(slot)
+        {
+            *total += us;
+        } else {
+            self.unknown_us += us;
+        }
+    }
+
+    fn leader(&self) -> Option<(usize, u64)> {
+        let (slot, &us) = self.by_slot.iter().enumerate().max_by_key(|&(_, x)| *x)?;
+        // Don't name a leader if unknown time could change the ranking.
+        let second = self.by_slot.iter().enumerate()
+            .filter_map(|(i, &v)| (i != slot).then_some(v)).max().unwrap_or(0);
+        (us > second.saturating_add(self.unknown_us)).then_some((slot, us))
+    }
+}
+
 fn submission_timing() -> SubmissionTiming {
     static TIMING: OnceLock<SubmissionTiming> = OnceLock::new();
     *TIMING.get_or_init(|| {
@@ -2156,6 +2186,7 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
     let mut priority = None;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
+    let mut worker_waits = None;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut slots = SubmissionSlots::with_capacity(lists.len());
@@ -2272,10 +2303,13 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = measure.then(std::time::Instant::now);
+                let start = measure.then(|| (target.owner.load(Acquire), std::time::Instant::now()));
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
+                if let Some((before, start)) = start {
+                    let us = start.elapsed().as_micros() as u64;
+                    let after = target.owner.load(Acquire);
+                    worker_waits.get_or_insert_with(WorkerWaits::default).record(before, after, us);
+                    sleep_us += us;
                     waits += 1;
                 }
                 if !notified {
@@ -2303,8 +2337,13 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
         crate::host::note_hitch_us(crate::host::HITCH_THIN_SLEEP, sleep_us);
     }
     if timing.slow(total_us) {
+        let leader = worker_waits.as_ref().and_then(WorkerWaits::leader);
+        let worker_name = leader.map(|(slot, _)| format!("larp-list-{slot}"));
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
+            wait_worker = worker_name.as_deref().unwrap_or("unknown"),
+            worker_wait_us = leader.map_or(0, |(_, us)| us),
+            unattributed_wait_us = worker_waits.as_ref().map_or(0, |w| w.unknown_us),
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             frame = crate::frame::current(),
@@ -3385,6 +3424,27 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
+
+    #[test]
+    fn wait_attribution_requires_stable_epochs_and_unambiguous_leader() {
+        let mut waits = WorkerWaits::default();
+        let a = pack_owner(0, 1);
+        let b = pack_owner(1, 3);
+        let c = pack_owner(1, 5);
+        assert_eq!(waits.leader(), None);
+        waits.record(a, a, 10);
+        waits.record(b, b, 10);
+        assert_eq!(waits.leader(), None);
+        waits.record(a, b, 1);
+        waits.record(b, c, 2);
+        waits.record(c, 0, 3);
+        waits.record(0, 0, 4);
+        assert_eq!(waits.unknown_us, 10);
+        waits.record(c, c, 10);
+        assert_eq!(waits.leader(), None);
+        waits.record(c, c, 1);
+        assert_eq!(waits.leader(), Some((1, 21)));
+    }
 
     #[test]
     fn default_slow_submission_summary_does_not_trace_recordings() {

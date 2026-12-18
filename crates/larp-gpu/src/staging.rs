@@ -161,9 +161,18 @@ impl<B> Staging<B> {
     /// Submission `number` takes one piece of `arena`. Only the highest
     /// submission's completion, with no waiting pieces, permits a rewind.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    // A coalesced upload can represent many cuts from the same arena.
+    // Keep the latest submission fence even when a batch drains out of order.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
+        if pieces == 0 {
+            return;
+        }
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.waiting = usage.waiting.saturating_sub(pieces);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
@@ -379,6 +388,25 @@ mod tests {
         for (i, left) in [(2, 32), (3, 64), (4, 32)] {
             assert_eq!(staging.arenas[i].as_ref().unwrap().used, ARENA - left);
         }
+    }
+
+    #[test]
+    fn coalesced_cuts_preserve_fences_and_pending_count() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 0, 9, 12)],
+            current: None,
+            name: "coalesced cuts",
+            made: |_, _| {},
+        };
+        staging.taken_many(None, 91, 4);
+        staging.taken_many(Some(0), 90, 0);
+        staging.taken_many(Some(0), 18, 8);
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert_eq!((usage.waiting, usage.sent_in), (1, 18));
+        assert_eq!(staging.next_arena(32, 99, true), None);
+        staging.taken_many(Some(0), 14, 1);
+        assert_eq!(staging.next_arena(32, 17, true), None);
+        assert_eq!(staging.next_arena(32, 18, true), Some(0));
     }
 
     #[test]

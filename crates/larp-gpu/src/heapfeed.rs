@@ -1946,14 +1946,14 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             *slot = Some(shard.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let generation = next_generation();
-        let extra: usize = held[..shards.len()]
-            .iter()
-            .flatten()
-            .map(|s| s.queued.len())
-            .sum();
-        if extra != 0 {
-            feed_queued.reserve(extra);
-        }
+        // Reserve once while the queue lengths are stable. Avoid repeatedly
+        // growing and copying the destination while all producer locks are held.
+        let (extra, small) = held[..shards.len()].iter().flatten().fold(
+            (0usize, 0usize),
+            |(large, small), shard| (large + shard.queued.len(), small + shard.pending_small.len()),
+        );
+        feed_queued.reserve(extra);
+        sc.writes.reserve(small);
         for (idx, slot) in held[..shards.len()].iter_mut().enumerate() {
             let Some(guard) = slot.as_mut() else {
                 continue;
@@ -1968,8 +1968,8 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 ..
             } = &mut **guard;
             if !queued.is_empty() {
-                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
-                feed_queued.extend(queued.drain(..));
+                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena, count| staging.taken_many(arena, number, count));
+                feed_queued.append(queued);
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
                 }
@@ -1978,7 +1978,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                sc.writes.append(pending_small);
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -3624,18 +3624,28 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Account for all original staging cuts with one update per coalesced copy.
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
+        if pieces != 0 {
+            on_taken(arena, pieces);
         }
+    }
+}
+
+// Limit thread-local metadata after bursts. Never drop live staging
+// resources here: callers must already have retired or drained every entry.
+fn reusable_metadata<T>(items: Vec<T>) -> Vec<T> {
+    debug_assert!(items.is_empty());
+    if items.is_empty() && items.capacity().saturating_mul(std::mem::size_of::<T>()) > 1024 * 1024 {
+        Vec::new()
+    } else {
+        items
     }
 }
 
@@ -3673,7 +3683,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, count| guard.staging.taken_many(arena, number, count));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
@@ -3686,7 +3696,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         drop(sc);
         drop(made);
         writers_done(generation);
-        SPARE.set(queued);
+        SPARE.set(reusable_metadata(queued));
         return;
     };
     let mut chunks = CHUNKS.take();
@@ -3805,8 +3815,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     drop(made);
     writers_done(generation);
     if queued.is_empty() {
-        CHUNKS.set(chunks);
-        SPARE.set(queued);
+        CHUNKS.set(reusable_metadata(chunks));
+        SPARE.set(reusable_metadata(queued));
         return;
     }
     if crate::cardzones::times() {
@@ -3858,12 +3868,24 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             crate::host::retire(chunk.buffer);
         }
     }
-    CHUNKS.set(chunks);
-    SPARE.set(queued);
+    CHUNKS.set(reusable_metadata(chunks));
+    SPARE.set(reusable_metadata(queued));
 }
 
 #[cfg(test)]
 mod staged_tests {
+    #[test]
+    fn retain_normal_metadata_but_release_burst_capacity() {
+        let normal = Vec::<u32>::with_capacity(256);
+        let ptr = normal.as_ptr();
+        assert_eq!(super::reusable_metadata(normal).as_ptr(), ptr);
+        let burst = Vec::<u32>::with_capacity(262145);
+        assert_eq!(super::reusable_metadata(burst).capacity(), 0);
+        let mut seen = Vec::new();
+        super::take_queued_pieces(&[0, 1, 1024], |&n| (Some(7), n), |i, n| seen.push((i, n)));
+        assert_eq!(seen, [(Some(7), 1), (Some(7), 1024)]);
+    }
+
     use super::staged_offset;
 
     #[test]
@@ -4727,7 +4749,7 @@ mod tests {
     #[test]
     fn staging_taken_decremented_once_per_coalesced_cut() {
         // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
-        // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
+        // (-1 waiting per cut) across 2 arenas plus standalone (`arena: None`) cuts,
         // exercising the exact `take_queued_pieces` drain helper used by `send`.
         struct Entry {
             arena: Option<usize>,
@@ -4795,13 +4817,13 @@ mod tests {
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
+            |arena, count| match arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    assert!(count > 0 && waiting[i] >= count, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= count;
+                    taken_per_arena[i] += count;
                 }
-                None => taken_none += 1,
+                None => taken_none += count,
             },
         );
         assert_eq!(waiting, [0, 0]);
