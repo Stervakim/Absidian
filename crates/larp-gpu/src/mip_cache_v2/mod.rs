@@ -230,8 +230,13 @@ pub(super) fn render_with(
         return (origin(), Used::Original);
     };
     match c.ram.lookup(&p) {
-        Ok(Some(bytes)) if scatter(bytes) => (true, Used::Hit),
-        Ok(Some(_)) => (origin(), Used::Rejected(Stop::Corrupt)),
+        Ok(Some(bytes)) => {
+            if scatter(bytes) {
+                (true, Used::Hit)
+            } else {
+                (origin(), Used::Rejected(Stop::Corrupt))
+            }
+        }
         miss @ (Ok(None) | Err(Stop::Busy | Stop::Occupied | Stop::Pressure)) => {
             let bytes = prepared();
             if bytes.len() != p.len || !scatter(&bytes) {
