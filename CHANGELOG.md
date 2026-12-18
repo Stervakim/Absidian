@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+- Restore profile-based worker sizing and make detailed hitch sampling optional. Record worker IDs on long waits.
+- Reduce retries and transient allocations in deferred command processing and texture uploads. Bound scratch buffer retention.
+- Recover from copied texture caches without an owner marker by using a separate private directory.
+- Include session statistics in the launcher for users upgrading from 0.1.3.
+
 ## 0.1.0
 
 - Combined the public 0.0.9A VRAM policy with the R12 core and launcher on Vodka 0.7.7. Windows Play uses alias sharing, eligible placed render targets and fresh 4 MiB copy heaps. Explicit zero overrides remain available.
