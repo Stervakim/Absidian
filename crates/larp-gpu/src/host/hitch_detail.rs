@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Totals {
     phases: [AtomicU64; 5],
+    send_ns: [AtomicU64; 8],
     synchronous_us: AtomicU64,
     relay_us: [AtomicU64; 11],
 }
 
 pub(super) struct Sample {
     pub phases: [f64; 5],
+    pub send_ms: [f64; 8],
     pub synchronous_ms: f64,
     pub relay_ms: f64,
     pub largest_reason: &'static str,
@@ -55,6 +57,12 @@ impl Totals {
         self.add(4, elapsed);
     }
 
+    pub(super) fn send_breakdown(&self, checkpoints: [Instant; 9]) {
+        for (total, times) in self.send_ns.iter().zip(checkpoints.windows(2)) {
+            total.fetch_add((times[1] - times[0]).as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
     fn add(&self, slot: usize, elapsed: Duration) {
         self.phases[slot].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
@@ -84,6 +92,7 @@ impl Totals {
             _ => "other",
         };
         Sample {
+            send_ms: self.send_ns.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
             relay_ms: waits.iter().map(|&v| v as f64).sum::<f64>() / 1e3,
@@ -111,6 +120,17 @@ mod tests {
         assert_eq!((empty.synchronous_ms, empty.relay_ms, empty.largest_reason), (0., 0., "none"));
         totals.relay(usize::MAX, 1_000);
         assert_eq!(totals.take().largest_reason, "other");
+    }
+
+    #[test]
+    fn send_parts_accumulate_in_order_and_reset_on_sample() {
+        let totals = Totals::default();
+        let start = Instant::now();
+        for _ in 0..2 {
+            totals.send_breakdown(std::array::from_fn(|i| start + Duration::from_millis((i * i) as u64)));
+        }
+        assert_eq!(totals.take().send_ms, [2., 6., 10., 14., 18., 22., 26., 30.]);
+        assert_eq!(totals.take().send_ms, [0.; 8]);
     }
 
     #[test]

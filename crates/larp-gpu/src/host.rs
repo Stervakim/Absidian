@@ -11100,14 +11100,7 @@ impl Host {
         // The GPU detiles' scratch outputs, each arena once: the hold beside
         // each buffer keeps its arena alive until this
         // submission has finished, as the upload buffers above.
-        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-            gpu_holds,
-            |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
-        );
+        let gpu_holds = dedup_buffers_by_key(gpu_holds, |(buffer, _)| buffer.as_raw() as usize);
         for hold in gpu_holds {
             retire(hold);
         }
@@ -11521,10 +11514,10 @@ impl Host {
         // When any buffer overlaps, keep `copies` in its own ExecuteCommandLists
         // so D3D12 implicit decay returns every buffer to `COMMON` between them.
         let merge_copies = if !dirty.is_empty() && !copies.is_empty() {
-            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
-            let copy_keys: Vec<(usize, usize)> =
-                copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)).collect();
-            shadow_sets_disjoint(&dirty_keys, &copy_keys)
+            shadow_sets_disjoint(
+                dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize),
+                copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)),
+            )
         } else {
             false
         };
@@ -11670,8 +11663,8 @@ impl Host {
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
-        let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
         drop(order);
+        let held = copies.into_iter().flat_map(|c| [c.src, c.dst]);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -13477,6 +13470,8 @@ impl Host {
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
         let (fill_waits, has_plans) = PLANNED.with_borrow(replay_plans);
+        // Only close_title can park a list. Its policy is fixed for the process.
+        let deferred_closes = defer_close();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -13502,7 +13497,7 @@ impl Host {
                 }
             }
             // A repeated slot can name a list queued earlier in this loop.
-            if !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
+            if deferred_closes && !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
                 list.finish_pending_close();
             }
             let ends_at_write = list.run_deferred(&mut batch, has_plans);
@@ -13562,10 +13557,12 @@ impl Host {
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
             }
-            if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
-                title_tail = Some(*list);
-            } else {
-                list.close_parked_async();
+            if deferred_closes {
+                if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
+                    title_tail = Some(*list);
+                } else {
+                    list.close_parked_async();
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -13634,6 +13631,7 @@ impl Host {
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        let after_textures = detail.map(|_| std::time::Instant::now());
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -13676,12 +13674,14 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        let after_objects = detail.map(|_| std::time::Instant::now());
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(this_submission, &mut copy_batch);
         }
         self.pieces_send(this_submission, &mut copy_batch);
+        let after_pieces = detail.map(|_| std::time::Instant::now());
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -13694,6 +13694,7 @@ impl Host {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
         copy_batch.flush(self, this_submission);
+        let after_uploads = detail.map(|_| std::time::Instant::now());
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
@@ -13712,10 +13713,13 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let after_maps = detail.map(|_| std::time::Instant::now());
         let back = declared_writes(runs, &mut copies);
         copies.reset();
         SUBMIT_COPIES.set(copies);
+        let after_writes = detail.map(|_| std::time::Instant::now());
         let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        let after_card = detail.map(|_| std::time::Instant::now());
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -13730,12 +13734,19 @@ impl Host {
             false
         };
         // Steal from the back while the closer drains the front.
-        for list in runs.iter().rev() {
-            list.finish_pending_close();
+        if deferred_closes {
+            for list in runs.iter().rev() {
+                list.finish_pending_close();
+            }
         }
         let prepared = std::time::Instant::now();
         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
             t.preparation(started, initial, refreshed, prepared, late);
+            if let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)] =
+                [after_textures, after_objects, after_pieces, after_uploads, after_maps, after_writes, after_card]
+            {
+                t.send_breakdown([refreshed.0, a, b, c, d, e, f, g, prepared]);
+            }
         }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -17814,6 +17825,14 @@ impl Meter {
                         prep_setup_ms = format_args!("{setup:.2}"),
                         prep_refresh_ms = format_args!("{refresh:.2}"),
                         prep_send_ms = format_args!("{send:.2}"),
+                        send_textures_ms = format_args!("{:.2}", sample.send_ms[0]),
+                        send_objects_ms = format_args!("{:.2}", sample.send_ms[1]),
+                        send_pieces_ms = format_args!("{:.2}", sample.send_ms[2]),
+                        send_uploads_ms = format_args!("{:.2}", sample.send_ms[3]),
+                        send_maps_ms = format_args!("{:.2}", sample.send_ms[4]),
+                        send_writes_ms = format_args!("{:.2}", sample.send_ms[5]),
+                        send_card_ms = format_args!("{:.2}", sample.send_ms[6]),
+                        send_close_ms = format_args!("{:.2}", sample.send_ms[7]),
                         async_submit_ms = format_args!("{queue:.2}"),
                         sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
                         relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
@@ -21107,15 +21126,19 @@ mod group_plan_tests {
 /// Whether two sets of buffer identity keys (`dirty` shadow addresses vs `copies`
 /// `(src, dst)` shadow address pairs) are completely disjoint, allowing both to
 /// share one graphics command list without breaking D3D12 implicit `COMMON` decay.
-fn shadow_sets_disjoint(dirty: &[usize], copy_pairs: &[(usize, usize)]) -> bool {
-    if dirty.is_empty() || copy_pairs.is_empty() {
+fn shadow_sets_disjoint(
+    dirty: impl ExactSizeIterator<Item = usize>,
+    mut pairs: impl ExactSizeIterator<Item = (usize, usize)>,
+) -> bool {
+    if dirty.len() == 0 || pairs.len() == 0 {
         return true;
     }
     if dirty.len() <= 16 {
-        copy_pairs.iter().all(|&(src, dst)| !dirty.contains(&src) && !dirty.contains(&dst))
+        let keys: smallvec::SmallVec<[usize; 16]> = dirty.collect();
+        pairs.all(|(src, dst)| !keys.contains(&src) && !keys.contains(&dst))
     } else {
-        let set: FastSet<usize> = dirty.iter().copied().collect();
-        copy_pairs.iter().all(|&(src, dst)| !set.contains(&src) && !set.contains(&dst))
+        let keys: FastSet<usize> = dirty.collect();
+        pairs.all(|(src, dst)| !keys.contains(&src) && !keys.contains(&dst))
     }
 }
 
@@ -21276,6 +21299,14 @@ mod target_views_and_card_before_tests {
 
     #[test]
     fn shadow_sets_disjoint_detects_overlap_on_src_or_dst() {
+        let shadow_sets_disjoint = |dirty: &[usize], pairs: &[(usize, usize)]| {
+            shadow_sets_disjoint(dirty.iter().copied(), pairs.iter().copied())
+        };
+        for size in [16, 17] {
+            let keys: Vec<_> = (0..size).collect();
+            assert!(!shadow_sets_disjoint(&keys, &[(80, 90), (81, size - 1)]));
+            assert!(shadow_sets_disjoint(&keys, &[(size, size + 1)]));
+        }
         assert!(shadow_sets_disjoint(&[], &[(1, 2)]));
         assert!(shadow_sets_disjoint(&[1, 2], &[]));
         assert!(shadow_sets_disjoint(&[1, 2, 3], &[(4, 5), (6, 7)]));
@@ -21939,23 +21970,17 @@ mod borderless_tests {
     }
 }
 
-/// Deduplicates upload buffers by key and sums each unique buffer's width
-/// once (larpcity/larp#5399).
-fn dedup_buffers_by_key<T>(
-    buffers: impl IntoIterator<Item = T>,
-    mut key_of: impl FnMut(&T) -> usize,
-    mut bytes_of: impl FnMut(&T) -> usize,
-) -> (Vec<T>, usize) {
+/// Keep the first occurrence of each buffer in drain order. The reaper
+/// already measures resource widths, so avoid GetDesc on the submission path.
+fn dedup_buffers_by_key<T>(buffers: impl IntoIterator<Item = T>, mut key_of: impl FnMut(&T) -> usize) -> Vec<T> {
     let mut seen = FastSet::default();
     let mut unique = Vec::new();
-    let mut total_bytes = 0usize;
     for buffer in buffers {
         if seen.insert(key_of(&buffer)) {
-            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
             unique.push(buffer);
         }
     }
-    (unique, total_bytes)
+    unique
 }
 
 /// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
@@ -21965,14 +21990,7 @@ fn dedup_buffers_by_key<T>(
 /// one retirement each counts each unique buffer's width once. `retire`
 /// itself is unchanged (larpcity/larp#5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
-    let (unique, _bytes) = dedup_buffers_by_key(
-        buffers,
-        |b| b.as_raw() as usize,
-        |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
-        },
-    );
+    let unique = dedup_buffers_by_key(buffers, |b| b.as_raw() as usize);
     for buffer in unique {
         retire(buffer);
     }
@@ -22028,12 +22046,14 @@ mod mips_retire_batch_tests {
         let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
 
         let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+        let unique = dedup_buffers_by_key(input, |b| b.ptr);
+        let total_bytes: usize = unique.iter().map(|b| b.bytes).sum();
 
         assert_eq!(unique, vec![arena_a, own_b, arena_c]);
         assert_eq!(total_bytes, (32 + 12 + 32) << 20);
 
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        let empty = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr);
+        let empty_bytes: usize = empty.iter().map(|b| b.bytes).sum();
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
     }
