@@ -487,6 +487,8 @@ pub(crate) fn open_configured() -> Check<Disk> {
     }
 }
 
+const RECOVERED: &str = "Absidian-TextureCache-v2-recovered";
+
 fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
     let (_token, user) = token()?;
     let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -611,6 +613,22 @@ fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
             _ => return Err(Stop::Unsafe),
         },
     };
+    // A copied directory can inherit the parent's ACL and lose its ownership
+    // marker. Never claim it, import its contents or change its permissions.
+    // Only a confirmed missing name permits a single, fully checked sibling.
+    if !fresh && namespace == NAMESPACE {
+        identity(&root, true, volume, None)?;
+        exact(&root, &format!("{path}\\{namespace}"))?;
+        owned(&root, sid)?;
+        let missing = || matches!(relative(&root, ".owner", Mode::Read, None), Ok(None));
+        if missing() {
+            // Another process may still be creating its marker.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if missing() {
+                return open_scoped(Path::new(&path), RECOVERED);
+            }
+        }
+    }
     let root_id = identity(&root, true, volume, Some(sid))?;
     exact(&root, &format!("{path}\\{namespace}"))?;
     let mut marker = relative(
@@ -783,6 +801,53 @@ pub(super) fn scratch(name: &str) -> Check<Disk> {
 #[cfg(test)]
 mod override_tests {
     use super::*;
+
+    #[test]
+    fn copied_cache_uses_one_private_sibling_only_when_marker_is_absent() {
+        use std::fs;
+        let base = local_base().unwrap().join(format!(
+            "Absidian-CAV2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        let original = base.join(NAMESPACE);
+        let recovered = base.join(RECOVERED);
+        let marker = original.join(".owner");
+        let backup_marker = recovered.join(".owner");
+        let open = || open_scoped(&base, NAMESPACE);
+        let first = open().unwrap();
+        assert!(matches!(open(), Err(Stop::Busy)));
+        drop(first);
+        fs::write(&marker, b"wrong").unwrap();
+        assert!(open().is_err());
+        assert!(!recovered.exists());
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(open().is_err());
+        assert!(!recovered.exists());
+        fs::remove_dir(&marker).unwrap();
+        fs::remove_dir(&original).unwrap();
+        fs::create_dir(&original).unwrap();
+        let legacy = original.join("old.idx");
+        fs::write(&legacy, b"untouched").unwrap();
+        let disk = open().unwrap();
+        assert!(matches!(open(), Err(Stop::Busy)));
+        drop(disk);
+        assert_eq!(fs::read(&backup_marker).unwrap(), OWNER);
+        drop(open().unwrap());
+        fs::remove_file(&backup_marker).unwrap();
+        assert!(open().is_err());
+        assert!(!marker.exists() && !backup_marker.exists());
+        assert_eq!(fs::read(&legacy).unwrap(), b"untouched");
+        fs::remove_file(legacy).unwrap();
+        fs::remove_dir(original).unwrap();
+        fs::remove_dir(recovered).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
 
     #[test]
     fn override_accepts_an_exact_absolute_dos_parent_only() {
