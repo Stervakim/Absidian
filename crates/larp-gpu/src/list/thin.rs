@@ -1992,6 +1992,11 @@ fn largest_first() -> bool {
     })
 }
 
+// The scalar path must fit every promoted job inline: growing the buffer
+// under READY would stall all workers, including those taking unrelated work.
+const RANKED_PROMOTION: usize = 16;
+type PromotionBuffer = smallvec::SmallVec<[Arc<Recording>; RANKED_PROMOTION]>;
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -2009,10 +2014,10 @@ fn promote_pending(
         return (first, 0);
     }
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        if pending.len() <= INLINE_LISTS {
+        if pending.len() < RANKED_PROMOTION {
             // Stable insertion sort on a single snapshot. Don't allocate
             // sort_by_cached_key's index array for short submissions.
-            let mut keys = [(false, 0u64); INLINE_LISTS];
+            let mut keys = [(false, 0u64); RANKED_PROMOTION];
             for i in 0..pending.len() {
                 let key = work_key(&pending[i], by_size);
                 let mut at = i;
@@ -2027,7 +2032,7 @@ fn promote_pending(
             pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
         }
     }
-    if pending.len() >= 16 {
+    if pending.len() >= RANKED_PROMOTION {
         // Pending holds the pointers live. Rank duplicates by their first slot.
         let mut ranks = crate::host::FastMap::default();
         ranks.reserve(pending.len());
@@ -2055,7 +2060,7 @@ fn promote_pending(
         }
         return (first, remaining.min(ready.idle));
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    let mut promoted = PromotionBuffer::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return (None, 0);
@@ -3816,6 +3821,21 @@ mod scheduler_tests {
             assert!(Arc::ptr_eq(&ready.queue[1], expected[2]));
             assert!(Arc::ptr_eq(&ready.queue[2], &other));
         }
+    }
+
+    #[test]
+    fn full_scalar_promotion_stays_inline_and_preserves_fifo_ties() {
+        let mut pending: PromotionBuffer = (1..RANKED_PROMOTION).map(|_| job(true)).collect();
+        assert!(!pending.spilled());
+        let expected = pending.clone();
+        let queue = Mutex::new(ReadyQueue {
+            queue: pending.iter().rev().cloned().collect(),
+            idle: RANKED_PROMOTION,
+        });
+        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        assert!(Arc::ptr_eq(&first.unwrap(), &expected[0]));
+        assert_eq!(wake, expected.len() - 1);
+        assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(expected[1..].iter().map(Arc::as_ptr)));
     }
 
     #[test]

@@ -46,6 +46,33 @@ fn windows_storage_reopens_and_refuses_corruption() {
         assert!(matches!(os::scratch(&name), Err(Stop::Busy)));
         assert_eq!(s.lookup(&plan), Ok(None));
         s.put(&plan, &bytes).unwrap();
+        s.restore();
+        let mut other = plan;
+        other.key[1] ^= 1;
+        let fresh = vec![0x31; plan.len];
+        let mut upload = Vec::new();
+        let result = render_with(
+            Some(&s),
+            || Some(other),
+            |src| {
+                upload.extend_from_slice(src);
+                true
+            },
+            || panic!("duplicate detile on collision"),
+            || fresh.clone(),
+            |_, _, _| panic!("overwriting occupied slot"),
+        );
+        assert_eq!(result, (true, Used::Rejected(Stop::Occupied)));
+        assert_eq!(upload, fresh);
+        let invalid = render_with(
+            Some(&s),
+            || Some(other),
+            |_| panic!("short buffer reached upload"),
+            || true,
+            || vec![0; plan.len - 1],
+            |_, _, _| panic!("queued invalid rows"),
+        );
+        assert_eq!(invalid, (true, Used::Rejected(Stop::Corrupt)));
     }
     {
         let s = open();

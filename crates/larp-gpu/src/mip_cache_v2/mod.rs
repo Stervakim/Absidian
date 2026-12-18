@@ -213,14 +213,14 @@ impl Store {
     }
 }
 
-/// No path, plan, or cache access when OFF. A miss or refusal runs the
-/// original fill once. A hit means the caller really filled the live rows.
+/// No path, plan, or cache access when OFF. On a miss use the freshly
+/// detiled rows from key generation, never a conflicting resident payload.
 pub(super) fn render_with(
     cache: Option<&Store>,
     plan: impl FnOnce() -> Option<TexturePlan>,
     scatter: impl FnOnce(&[u8]) -> bool,
     origin: impl FnOnce() -> bool,
-    collect: impl FnOnce() -> Option<Vec<u8>>,
+    prepared: impl FnOnce() -> Vec<u8>,
     commit: impl FnOnce(&Store, TexturePlan, Vec<u8>) -> Result<Used, Stop>,
 ) -> (bool, Used) {
     let Some(c) = cache else {
@@ -232,17 +232,19 @@ pub(super) fn render_with(
     match c.ram.lookup(&p) {
         Ok(Some(bytes)) if scatter(bytes) => (true, Used::Hit),
         Ok(Some(_)) => (origin(), Used::Rejected(Stop::Corrupt)),
-        Err(why) => (origin(), Used::Rejected(why)),
-        Ok(None) => {
-            let ok = origin();
-            if !ok {
-                return (false, Used::Original);
+        miss @ (Ok(None) | Err(Stop::Busy | Stop::Occupied | Stop::Pressure)) => {
+            let bytes = prepared();
+            if bytes.len() != p.len || !scatter(&bytes) {
+                return (origin(), Used::Rejected(Stop::Corrupt));
             }
-            let result = collect()
-                .ok_or(Stop::Pressure)
-                .and_then(|bytes| commit(c, p, bytes));
-            (true, result.unwrap_or_else(Used::Rejected))
+            // The upload is complete even if the bounded writer is full.
+            let status = match miss {
+                Err(why) => Used::Rejected(why),
+                Ok(_) => commit(c, p, bytes).unwrap_or_else(Used::Rejected),
+            };
+            (true, status)
         }
+        Err(why) => (origin(), Used::Rejected(why)),
     }
 }
 

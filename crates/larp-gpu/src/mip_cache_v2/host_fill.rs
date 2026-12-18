@@ -120,12 +120,12 @@ struct Rows {
     active: usize,
 }
 
-fn layout_rows(layout: &Layout, format: u32, parts: &[Part], extent: usize) -> Option<Vec<Rows>> {
+fn layout_rows(layout: &Layout, format: u32, parts: &[Part], extent: usize) -> Option<smallvec::SmallVec<[Rows; 16]>> {
     if parts.len() != layout.mips.len() || parts.len() > 16 {
         return None;
     }
     let mut previous_end = 0;
-    let mut rows_out = Vec::with_capacity(parts.len());
+    let mut rows_out = smallvec::SmallVec::new();
     for (i, (part, m)) in parts.iter().zip(&layout.mips).enumerate() {
         let f = &part.footprint.Footprint;
         let active = (m.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
@@ -267,7 +267,7 @@ unsafe fn fill_with(
         original,
         // The key was built from the same tight detile as the original.
         // Never read back write-combined upload memory to queue a disk write.
-        || Some(packed),
+        || packed,
         |store, plan, out| store.ram.submit(&live.writer, plan, out),
     );
     if ok && layout.desc.mips == 1 {

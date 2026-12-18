@@ -9682,6 +9682,12 @@ fn coalesce_sends() -> bool {
     })
 }
 
+/// A state conflict starts the next wave at the conflicting op. Borrow the
+/// preceding range directly instead of copying each resolved op into a second Vec.
+fn take_mip_wave<'a, T>(ops: &'a [T], start: &mut usize, end: usize) -> &'a [T] {
+    &ops[std::mem::replace(start, end)..end]
+}
+
 /// Uploads can be followed by Shows for the same texture. Check the
 /// newest textures first and bound the scan even for a large drain.
 const MIP_SCAN: usize = 4;
@@ -10978,11 +10984,11 @@ impl Host {
                 let mut barriers = Vec::new();
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
                 let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut wave_start = 0;
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
+                                  wave_ops: &[ResolvedOp],
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
@@ -11052,26 +11058,26 @@ impl Host {
                             }
                         }
                     });
-                    wave_ops.clear();
                 };
-                for rop in resolved {
+                for (op_index, &rop) in resolved.iter().enumerate() {
                     match rop {
                         ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                let wave = take_mip_wave(&resolved, &mut wave_start, op_index);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, wave, &mut barriers);
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
-                            wave_ops.push(rop);
                         }
-                        ResolvedOp::Copy { op_idx, from, into } => {
+                        ResolvedOp::Copy { from, into, .. } => {
                             let conflict = from == into
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                let wave = take_mip_wave(&resolved, &mut wave_start, op_index);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, wave, &mut barriers);
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -11083,11 +11089,11 @@ impl Host {
                                     wave_touched.push(into);
                                 }
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                let wave = take_mip_wave(&resolved, &mut wave_start, resolved.len());
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, wave, &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -22034,7 +22040,19 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 
 #[cfg(test)]
 mod mip_texture_tests {
-    use super::{FastMap, MIP_SCAN, mip_texture_slot};
+    use super::{FastMap, MIP_SCAN, mip_texture_slot, take_mip_wave};
+
+    #[test]
+    fn mip_wave_borrows_each_operation_once_across_conflicts() {
+        let ops = [0, 1, 2, 3, 4];
+        let mut start = 0;
+        // Initial self-copy, consecutive conflicts and a final partial wave.
+        for (end, expected) in [(0, 0..0), (1, 0..1), (2, 1..2), (5, 2..5), (5, 5..5)] {
+            let wave = take_mip_wave(&ops, &mut start, end);
+            assert!(std::ptr::eq(wave, &ops[expected]));
+        }
+        assert_eq!(start, ops.len());
+    }
 
     #[test]
     fn mip_slots_survive_failed_resolutions_and_index_growth() {

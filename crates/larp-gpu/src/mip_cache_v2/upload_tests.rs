@@ -136,7 +136,9 @@ fn deferred_write_then_reopen_matches_original_with_padding() {
             })
         };
         assert!(ok);
-        assert_eq!(calls, usize::from(pass != 1));
+        // Both the cold fill and restored hit avoid a second detile.
+        // A corrupt index still takes the independent original route.
+        assert_eq!(calls, usize::from(pass == 2));
         assert!(
             upload == expected,
             "active blocks or padding changed on pass {pass}"

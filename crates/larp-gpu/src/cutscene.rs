@@ -188,7 +188,9 @@ pub(crate) fn poll(now_ms: u64) {
     // newer frame's state with an older frame's observation.
     let stamp = now_ms.max(crate::host::now_ms()).max(1);
     PRESTREAM_ACTIVE.store(ev.active, Relaxed);
-    if ev.camera_cut || ev.scene_load_done {
+    // Loading a batch can finish repeatedly without a change of viewpoint.
+    // Keep diagnostics, but reserve the eviction epoch for physical cuts.
+    if ev.camera_cut {
         LAST_CAMERA_CUT_MS.fetch_max(stamp, Relaxed);
         CAMERA_CUT_EPOCH.fetch_add(1, Relaxed);
     }
@@ -253,6 +255,19 @@ pub(crate) fn camera_cut_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_streaming_batches_do_not_signal_camera_motion() {
+        let mut tracker = Tracker::new();
+        for _ in 0..4 {
+            tracker.observe(0, 0, i32::MIN, 1);
+            let load = tracker.observe(0, 0, i32::MIN, 0);
+            assert!(load.scene_load_done && !load.camera_cut && !load.shot_cut);
+        }
+        tracker.observe(0, 0, i32::MIN, 1);
+        let both = tracker.observe(0, 0, 42, 0);
+        assert!(both.camera_cut && both.scene_load_done);
+    }
 
     #[test]
     fn tracker_detects_prestream_shot_transitions_and_300m_camera_cuts() {
