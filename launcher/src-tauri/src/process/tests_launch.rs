@@ -1143,3 +1143,45 @@ fn graphics017_warmup_and_play_share_profile_without_losing_manual_bias() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn graphics021_options_round_trip_and_reach_the_correct_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = shader_config(temp.path());
+    fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+    assert_eq!(cfg.launch.tree_lod, 2);
+    cfg.launch.detail_preset = "ps5-pro".into();
+    cfg.launch.light_rt_local_shadows = "medium".into();
+    cfg.launch.fov_third_person_vehicle = 110;
+    cfg.launch.ds_haptics_percent = 125;
+    cfg.launch.minimap_zoom = 7;
+    let json = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(json["launch"]["treeLod"], 2);
+    assert_eq!(json["launch"]["lightRtLocalShadows"], "medium");
+    let cfg: crate::config::Config = serde_json::from_value(json).unwrap();
+    for kind in [Kind::Shaders, Kind::Play] {
+        let cmd = playtest_command(cfg.clone(), kind, 0x10de).unwrap();
+        let value = |key: &str| cmd.get_envs().find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v).and_then(|v| v.to_str());
+        assert_eq!(value("LARP_TREE_LOD"), Some("2"));
+        assert_eq!(value("ABSIDIAN_DETAIL_PRESET"), Some("ps5-pro"));
+        assert_eq!(value("ABSIDIAN_GFX_RT_LOCAL_SHADOWS"), Some("medium"));
+        assert_eq!(value("LARP_MINIMAP_ZOOM"), (kind == Kind::Play).then_some("7"));
+        assert_eq!(value("LARP_FOV_THIRD_PERSON_VEHICLE"), (kind == Kind::Play).then_some("110"));
+        assert_eq!(value("ABSIDIAN_DS_HAPTICS_PERCENT"), (kind == Kind::Play).then_some("125"));
+    }
+    assert!(cfg.validate().is_ok());
+    let mut bad = cfg.clone();
+    bad.launch.fov_first_person_foot = 59;
+    assert!(bad.validate().is_err());
+    let mut bad = cfg.clone();
+    bad.launch.ds_haptics_percent = 151;
+    assert!(bad.validate().is_err());
+    let mut bad = cfg.clone();
+    bad.launch.tree_lod = 0;
+    assert!(bad.validate().is_err());
+    let mut bad = cfg;
+    bad.launch.light_rt_local_shadows = "bogus".into();
+    assert!(bad.validate().is_err());
+}

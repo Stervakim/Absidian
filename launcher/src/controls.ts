@@ -83,11 +83,137 @@ export interface LaunchFieldMeta {
   unit?: string
   min?: number
   max?: number
+  numeric?: boolean
+  windowsOnly?: boolean
 }
 
 const pairChoices = (...values: string[]): [string, string][] => values.map(v => [v, v])
 
+// Values below follow the public PengVIn 0.3.0 ranges, adapted to the
+// Windows DX12 launcher. Numeric selects keep numbers in launcher-config.
+const quality021: [string, string][] = [
+  ['default', 'Default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['ultra', 'Ultra'],
+]
+const fov021: [string, string][] = [
+  ['0', 'Default'], ...Array.from({ length: 71 }, (_, i): [string, string] => [String(i + 60), (i + 60) + '°']),
+]
+const levels021 = (max: number): [string, string][] =>
+  Array.from({ length: max + 1 }, (_, i) => [String(i), i + '%'])
+const graphics021: LaunchFieldMeta[] = [
+  {
+    key: 'detailPreset', label: "World detail preset",
+    description: "Applies 33 detail settings at launch. Manual keeps your existing settings. PS5 Pro increases ray tracing and memory use.",
+    control: 'select', choices: [['stock', 'Manual settings'], ['series-s', 'Series S'], ['series-x', 'Series X / PS5'], ['ps5-pro', 'PS5 Pro']],
+  },
+  {
+    key: 'treeLod', label: "3D tree distance",
+    description: "Only changes the distance of 3D trees. 1× restores the original range. Restart the game to apply.",
+    control: 'select', choices: [["1", "1×"], ["2", "2×"], ["3", "3×"], ["4", "4×"], ["5", "5×"], ["6", "6×"], ["7", "7×"], ["8", "8×"], ["9", "9×"], ["10", "10×"]], numeric: true,
+  },
+  {
+    key: 'lightAmbientLightingQuality', label: "Ambient lighting",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightLightingQuality', label: "Direct lighting",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightGlobalIlluminationQuality', label: "Indirect lighting",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightParticleLightingQuality', label: "Particle lighting",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightVolumetricsLightingQuality', label: "Volumetric lighting",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightWaterLightingQuality', label: "Water lighting",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightDirectionalShadowQuality', label: "Sun shadow detail",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightLocalShadowQuality', label: "Local shadow detail",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightRtDirectionalShadows', label: "RT sun shadows",
+    description: "Low disables this ray-traced shadow pass. Higher settings can increase VRAM use.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightRtLocalShadows', label: "RT local shadows",
+    description: "Low disables this ray-traced shadow pass. Higher settings can increase VRAM use.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'lightReflectionQuality', label: "Surface reflections",
+    description: "Overrides the world detail preset at launch. Default restores the profile or manual value.",
+    control: 'select', choices: quality021,
+  },
+  {
+    key: 'fovFirstPersonFoot', label: "First person on foot",
+    description: "Horizontal field of view in degrees. Default keeps the regular camera setting.",
+    control: 'select', choices: fov021, numeric: true,
+  },
+  {
+    key: 'fovFirstPersonVehicle', label: "First person in vehicles",
+    description: "Horizontal field of view in degrees. Default keeps the regular camera setting.",
+    control: 'select', choices: fov021, numeric: true,
+  },
+  {
+    key: 'fovThirdPersonFoot', label: "Third person on foot",
+    description: "Horizontal field of view in degrees. Default keeps the regular camera setting.",
+    control: 'select', choices: fov021, numeric: true,
+  },
+  {
+    key: 'fovThirdPersonVehicle', label: "Third person in vehicles",
+    description: "Horizontal field of view in degrees. Default keeps the regular camera setting.",
+    control: 'select', choices: fov021, numeric: true,
+  },
+  {
+    key: 'minimapZoom', label: "Minimap zoom",
+    description: "Changes the radar scale at launch. 1× keeps the original zoom.",
+    control: 'select', choices: [["1", "0.6×"], ["2", "0.7×"], ["3", "0.8×"], ["4", "0.9×"], ["5", "1×"], ["6", "1.1×"], ["7", "1.2×"], ["8", "1.3×"], ["9", "1.4×"], ["10", "1.5×"]], numeric: true,
+  },
+  {
+    key: 'dsTriggerPercent', label: "Trigger output",
+    description: "Scales adaptive triggers after the selected trigger strength.",
+    control: 'select', choices: levels021(100), numeric: true,
+  },
+  {
+    key: 'dsRumblePercent', label: "Motor vibration",
+    description: "Scales ordinary motor vibration over USB and Bluetooth.",
+    control: 'select', choices: levels021(100), numeric: true,
+  },
+  {
+    key: 'dsHapticsPercent', label: "USB haptic intensity",
+    description: "USB audio haptics only. 100% preserves the original signal.",
+    control: 'select', choices: levels021(150), numeric: true,
+  },
+  {
+    key: 'dsLightPercent', label: "Light bar brightness",
+    description: "Scales the selected light bar colour. Zero turns the light off.",
+    control: 'select', choices: levels021(100), numeric: true,
+  },
+]
+
 export const launchFields: LaunchFieldMeta[] = [
+  ...graphics021.map(field => ({ ...field, windowsOnly: true })),
   {
     key: 'console',
     label: 'Console profile',

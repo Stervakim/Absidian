@@ -586,6 +586,7 @@ function launchChoiceLabel(label: string): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): string {
+  if (field.windowsOnly && !(field.key in state.boot.defaultLaunch)) return ''
   if (['ntcMode', 'ntcHud', 'graphics017', 'textureCacheV2', 'performanceProfile', 'dsEffects', 'forecastPipelines', 'texturePageDecommit'].includes(field.key) && !(field.key in state.boot.defaultLaunch)) return ''
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]

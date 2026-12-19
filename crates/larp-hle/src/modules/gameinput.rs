@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod ds_levels;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
@@ -319,6 +320,7 @@ mod ds_profile_tests {
 pub fn install_dualsense_triggers(blake3_hex: &str, base: usize) {
     #[cfg(windows)]
     {
+        tracing::info!(percent = ?ds_levels::get(), "DualSense: output strength");
         if dualsense_through_sdl() {
             dualsense::install(blake3_hex, base);
         } else {

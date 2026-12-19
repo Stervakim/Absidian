@@ -120,6 +120,12 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
     "LARP_GRAPHICS_017",
+    "LARP_TREE_LOD",
+    "LARP_FOV_FIRST_PERSON_FOOT",
+    "LARP_FOV_FIRST_PERSON_VEHICLE",
+    "LARP_FOV_THIRD_PERSON_FOOT",
+    "LARP_FOV_THIRD_PERSON_VEHICLE",
+    "LARP_MINIMAP_ZOOM",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
 ];
@@ -339,6 +345,45 @@ fn build_for_adapter(
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    #[cfg(windows)]
+    {
+        // The title reads lighting and detail at startup. Warm the same
+        // profile, but never initialize controller or camera overrides there.
+        child.env("ABSIDIAN_DETAIL_PRESET", &launch.detail_preset);
+        child.env("LARP_TREE_LOD", launch.tree_lod.to_string());
+        child.env("ABSIDIAN_GFX_AMBIENT_LIGHTING_QUALITY", &launch.light_ambient_lighting_quality);
+        child.env("ABSIDIAN_GFX_LIGHTING_QUALITY", &launch.light_lighting_quality);
+        child.env("ABSIDIAN_GFX_GLOBAL_ILLUMINATION_QUALITY", &launch.light_global_illumination_quality);
+        child.env("ABSIDIAN_GFX_PARTICLE_LIGHTING_QUALITY", &launch.light_particle_lighting_quality);
+        child.env("ABSIDIAN_GFX_VOLUMETRICS_LIGHTING_QUALITY", &launch.light_volumetrics_lighting_quality);
+        child.env("ABSIDIAN_GFX_WATER_LIGHTING_QUALITY", &launch.light_water_lighting_quality);
+        child.env("ABSIDIAN_GFX_DIRECTIONAL_SHADOW_QUALITY", &launch.light_directional_shadow_quality);
+        child.env("ABSIDIAN_GFX_LOCAL_SHADOW_QUALITY", &launch.light_local_shadow_quality);
+        child.env("ABSIDIAN_GFX_RT_DIRECTIONAL_SHADOWS", &launch.light_rt_directional_shadows);
+        child.env("ABSIDIAN_GFX_RT_LOCAL_SHADOWS", &launch.light_rt_local_shadows);
+        child.env("ABSIDIAN_GFX_REFLECTION_QUALITY", &launch.light_reflection_quality);
+        if kind == Kind::Play {
+            child.env("LARP_FOV_FIRST_PERSON_FOOT", launch.fov_first_person_foot.to_string());
+            child.env("LARP_FOV_FIRST_PERSON_VEHICLE", launch.fov_first_person_vehicle.to_string());
+            child.env("LARP_FOV_THIRD_PERSON_FOOT", launch.fov_third_person_foot.to_string());
+            child.env("LARP_FOV_THIRD_PERSON_VEHICLE", launch.fov_third_person_vehicle.to_string());
+            child.env("LARP_MINIMAP_ZOOM", launch.minimap_zoom.to_string());
+            child.env("ABSIDIAN_DS_TRIGGER_PERCENT", launch.ds_trigger_percent.to_string());
+            child.env("ABSIDIAN_DS_LIGHT_PERCENT", launch.ds_light_percent.to_string());
+            child.env("ABSIDIAN_DS_RUMBLE_PERCENT", launch.ds_rumble_percent.to_string());
+            child.env("ABSIDIAN_DS_HAPTICS_PERCENT", launch.ds_haptics_percent.to_string());
+        } else {
+            child.env_remove("LARP_FOV_FIRST_PERSON_FOOT");
+            child.env_remove("LARP_FOV_FIRST_PERSON_VEHICLE");
+            child.env_remove("LARP_FOV_THIRD_PERSON_FOOT");
+            child.env_remove("LARP_FOV_THIRD_PERSON_VEHICLE");
+            child.env_remove("LARP_MINIMAP_ZOOM");
+            child.env_remove("ABSIDIAN_DS_TRIGGER_PERCENT");
+            child.env_remove("ABSIDIAN_DS_LIGHT_PERCENT");
+            child.env_remove("ABSIDIAN_DS_RUMBLE_PERCENT");
+            child.env_remove("ABSIDIAN_DS_HAPTICS_PERCENT");
+        }
+    }
     // Full preparation returns early before the ordinary game options.
     #[cfg(windows)]
     if launch.graphics017 {

@@ -110,6 +110,50 @@ pub struct LaunchOptions {
     #[cfg(windows)]
     pub graphics017: bool,
     #[cfg(windows)]
+    pub detail_preset: String,
+    #[cfg(windows)]
+    pub tree_lod: u8,
+    #[cfg(windows)]
+    pub light_ambient_lighting_quality: String,
+    #[cfg(windows)]
+    pub light_lighting_quality: String,
+    #[cfg(windows)]
+    pub light_global_illumination_quality: String,
+    #[cfg(windows)]
+    pub light_particle_lighting_quality: String,
+    #[cfg(windows)]
+    pub light_volumetrics_lighting_quality: String,
+    #[cfg(windows)]
+    pub light_water_lighting_quality: String,
+    #[cfg(windows)]
+    pub light_directional_shadow_quality: String,
+    #[cfg(windows)]
+    pub light_local_shadow_quality: String,
+    #[cfg(windows)]
+    pub light_rt_directional_shadows: String,
+    #[cfg(windows)]
+    pub light_rt_local_shadows: String,
+    #[cfg(windows)]
+    pub light_reflection_quality: String,
+    #[cfg(windows)]
+    pub fov_first_person_foot: u8,
+    #[cfg(windows)]
+    pub fov_first_person_vehicle: u8,
+    #[cfg(windows)]
+    pub fov_third_person_foot: u8,
+    #[cfg(windows)]
+    pub fov_third_person_vehicle: u8,
+    #[cfg(windows)]
+    pub minimap_zoom: u8,
+    #[cfg(windows)]
+    pub ds_trigger_percent: u8,
+    #[cfg(windows)]
+    pub ds_rumble_percent: u8,
+    #[cfg(windows)]
+    pub ds_haptics_percent: u8,
+    #[cfg(windows)]
+    pub ds_light_percent: u8,
+    #[cfg(windows)]
     pub performance_profile: String,
     #[cfg(windows)]
     pub ds_effects: bool,
@@ -205,6 +249,50 @@ impl Default for LaunchOptions {
             texture_cache_v2: false,
             #[cfg(windows)]
             graphics017: false,
+            #[cfg(windows)]
+            detail_preset: "stock".into(),
+            #[cfg(windows)]
+            tree_lod: 2,
+            #[cfg(windows)]
+            light_ambient_lighting_quality: "default".into(),
+            #[cfg(windows)]
+            light_lighting_quality: "default".into(),
+            #[cfg(windows)]
+            light_global_illumination_quality: "default".into(),
+            #[cfg(windows)]
+            light_particle_lighting_quality: "default".into(),
+            #[cfg(windows)]
+            light_volumetrics_lighting_quality: "default".into(),
+            #[cfg(windows)]
+            light_water_lighting_quality: "default".into(),
+            #[cfg(windows)]
+            light_directional_shadow_quality: "default".into(),
+            #[cfg(windows)]
+            light_local_shadow_quality: "default".into(),
+            #[cfg(windows)]
+            light_rt_directional_shadows: "default".into(),
+            #[cfg(windows)]
+            light_rt_local_shadows: "default".into(),
+            #[cfg(windows)]
+            light_reflection_quality: "default".into(),
+            #[cfg(windows)]
+            fov_first_person_foot: 0,
+            #[cfg(windows)]
+            fov_first_person_vehicle: 0,
+            #[cfg(windows)]
+            fov_third_person_foot: 0,
+            #[cfg(windows)]
+            fov_third_person_vehicle: 0,
+            #[cfg(windows)]
+            minimap_zoom: 5,
+            #[cfg(windows)]
+            ds_trigger_percent: 100,
+            #[cfg(windows)]
+            ds_rumble_percent: 100,
+            #[cfg(windows)]
+            ds_haptics_percent: 100,
+            #[cfg(windows)]
+            ds_light_percent: 100,
             #[cfg(windows)]
             performance_profile: "balanced".into(),
             #[cfg(windows)]
@@ -408,6 +496,33 @@ impl Config {
         #[cfg(target_os = "linux")]
         self.linux.overrides()?;
         let options = &self.launch;
+        #[cfg(windows)]
+        {
+            ensure!(matches!(options.detail_preset.as_str(), "stock" | "series-s" | "series-x" | "ps5-pro"), "Unknown world detail preset");
+            ensure!((1..=10).contains(&options.tree_lod), "Tree distance must be 1–10");
+            ensure!((1..=10).contains(&options.minimap_zoom), "Minimap zoom must be 1–10");
+            for fov in [options.fov_first_person_foot, options.fov_first_person_vehicle,
+                        options.fov_third_person_foot, options.fov_third_person_vehicle] {
+                ensure!(fov == 0 || (60..=130).contains(&fov), "Choose default or 60–130 degrees");
+            }
+            ensure!(options.ds_trigger_percent <= 100 && options.ds_rumble_percent <= 100
+                && options.ds_light_percent <= 100 && options.ds_haptics_percent <= 150, "Invalid DualSense level");
+            for quality in [
+                &options.light_ambient_lighting_quality,
+                &options.light_lighting_quality,
+                &options.light_global_illumination_quality,
+                &options.light_particle_lighting_quality,
+                &options.light_volumetrics_lighting_quality,
+                &options.light_water_lighting_quality,
+                &options.light_directional_shadow_quality,
+                &options.light_local_shadow_quality,
+                &options.light_rt_directional_shadows,
+                &options.light_rt_local_shadows,
+                &options.light_reflection_quality,
+            ] {
+                ensure!(matches!(quality.as_str(), "default" | "low" | "medium" | "high" | "ultra"), "Unknown lighting level");
+            }
+        }
         ensure!(
             CONSOLES.contains(&options.console.as_str()),
             "Choose a console"

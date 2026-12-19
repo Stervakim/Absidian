@@ -74,7 +74,7 @@ impl Settings {
         };
         Settings {
             triggers,
-            haptics: !off("LARP_DS_HAPTICS"),
+            haptics: !off("LARP_DS_HAPTICS") && super::super::ds_levels::get().usb_enabled(),
             lightbar,
         }
     }

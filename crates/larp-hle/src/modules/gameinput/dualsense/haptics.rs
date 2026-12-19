@@ -684,6 +684,8 @@ mod player {
             tracing::info!("DualSense: haptics: playing on \"{name}\" channels 3 and 4, nothing above 1.5 kHz (as the PS5 sends them)");
             let mut band = Band::new();
             let mut recorder = Recorder::create();
+            // The speaker shares this endpoint. Trim only the two coils.
+            let usb_gain = super::super::super::ds_levels::get().usb_gain();
             let (mut haptics, mut voice) = (Stream::default(), Stream::default());
             let mut input = vec![[0f32; 2]; size as usize];
             let mut spoken = vec![0f32; size as usize];
@@ -755,7 +757,7 @@ mod player {
                         continue;
                     }
                     let frame = input[i];
-                    let sent = band.push(frame);
+                    let sent = band.push(frame).map(|v| (v * usb_gain).clamp(-1.0, 1.0));
                     o[2] = sent[0];
                     o[3] = sent[1];
                     if let Some(r) = recorder.as_mut()

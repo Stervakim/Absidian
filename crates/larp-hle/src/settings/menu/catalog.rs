@@ -326,6 +326,8 @@ options! {
     LIGHTING("Lighting and fog") {
         "global_illumination_quality" => row("Global illumination", "Quality of light that bounces off surfaces."),
         "volumetrics_quality" => row("Fog and light shafts", "Quality of effects such as fog and shafts of light."),
+        "ambient_lighting_quality" => row("Ambient lighting", "Quality of ambient light and occlusion."),
+        "particle_lighting_quality" => row("Particle lighting", "Lighting on sparks, smoke and dust."),
         "lighting_quality" => row("Lighting", "Quality of the lighting in the scene."),
         "volumetrics_lighting_quality" => row("Fog lighting",
             "Quality of the lighting in fog and other effects in the air."),
@@ -402,6 +404,7 @@ options! {
     }
     WORLD("World, vehicles and people") {
         "particle_quality" => row("Particles", "Quality of particles such as smoke, sparks and dust."),
+        "terrain_quality" => row("Terrain detail", "Detail of terrain geometry."),
         "tree_quality" => row("Trees", "Quality of the trees in the scene."),
         "vehicle_hd_count" => row("High-detail vehicles",
             "How many vehicles can appear in high detail at once.").slider(),
@@ -413,6 +416,7 @@ options! {
             "Highest texture quality allowed for people's accessories."),
         "weapon_max_texture_quality" => row("Weapon texture limit", "Highest texture quality allowed for weapons."),
         "hair_gpu_memory_budget" => row("Hair memory budget", "How much GPU memory the game sets aside for hair."),
+        "hair_quality" => row("Hair detail", "Detail of hair geometry."),
         "hair_simulation_quality" => row("Hair movement", "Quality of the hair simulation."),
         "fur_display_quality" => row("Fur", "Quality of the fur the game draws."),
         "tree_tessellation_enabled" => row("Extra tree geometry",

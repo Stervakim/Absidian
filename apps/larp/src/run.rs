@@ -366,6 +366,11 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // SAFETY: the identified title is mapped and its threads have not started.
+    unsafe {
+        crate::minimap::install(&hash, image.base());
+        crate::gameplay_fov::install(&hash, &image)?;
+    }
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());

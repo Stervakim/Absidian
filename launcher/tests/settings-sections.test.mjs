@@ -61,7 +61,10 @@ test('the search box advertises all three shortcuts', () => {
 test('each editable launcher, title, path and binding setting has exactly one section', () => {
   const sections = settingsSections(definitions)
   assert.equal(sections.length, 9)
-  assert.equal(raw.length, 81)
+  assert.equal(raw.length, 85)
+  for (const key of ['ambient_lighting_quality', 'hair_quality', 'particle_lighting_quality', 'terrain_quality']) {
+    assert.ok(raw.some(m => m[1] === key && m[2] === 'Start'), key)
+  }
   assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]))
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
   const expected = [

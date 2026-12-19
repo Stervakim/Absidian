@@ -84,6 +84,28 @@ fn empty_config_has_the_windows_wire_defaults() {
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "forecastPipelines": false, "texturePageDecommit": false, "prepareMode": "full", "ntcMode": "off", "ntcHud": true, "textureCacheV2": false, "graphics017": false,
+            "detailPreset": "stock",
+            "treeLod": 2,
+            "lightAmbientLightingQuality": "default",
+            "lightLightingQuality": "default",
+            "lightGlobalIlluminationQuality": "default",
+            "lightParticleLightingQuality": "default",
+            "lightVolumetricsLightingQuality": "default",
+            "lightWaterLightingQuality": "default",
+            "lightDirectionalShadowQuality": "default",
+            "lightLocalShadowQuality": "default",
+            "lightRtDirectionalShadows": "default",
+            "lightRtLocalShadows": "default",
+            "lightReflectionQuality": "default",
+            "fovFirstPersonFoot": 0,
+            "fovFirstPersonVehicle": 0,
+            "fovThirdPersonFoot": 0,
+            "fovThirdPersonVehicle": 0,
+            "minimapZoom": 5,
+            "dsTriggerPercent": 100,
+            "dsRumblePercent": 100,
+            "dsHapticsPercent": 100,
+            "dsLightPercent": 100,
             "performanceProfile": "balanced", "dsEffects": false,
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
@@ -439,7 +461,7 @@ fn portable_bootstrap_advertises_the_local_engine_and_on_demand_updates() {
     assert!(boot.notice.is_none());
     assert!(!boot.first_run);
     let response = serde_json::to_value(boot).unwrap();
-    assert_eq!(response["displayName"], "Absidian 0.2.0 CPU");
+    assert_eq!(response["displayName"], "Absidian 0.2.1 Graphics");
     assert_eq!(response["appVersion"], updater::CURRENT_VERSION);
     let platform = &response["platform"];
     assert_eq!(platform["updateMode"], "on-demand");

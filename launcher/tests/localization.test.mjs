@@ -305,6 +305,32 @@ test('rendering thread choices save numeric overrides and return to Auto', async
   }
 })
 
+test('Graphics 0.2.1 selects survive launch config edits and hide on an older backend', async () => {
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
+    'handleLaunchInput', 'setLaunchOptionValue']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: {} }
+  const state = {
+    config, boot: { defaultLaunch: {} }, launchFields, dualsenseFields, hdrSliderFields,
+    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
+    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    saveConfig: async () => {},
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const fields = launchFields.filter(f => f.windowsOnly)
+  assert.equal(fields.length, 22)
+  for (const field of fields) {
+    const { key, choices } = field
+    assert.equal(state.renderLaunchFieldRow(field), '')
+    state.boot.defaultLaunch[key] = field.numeric ? Number(choices[0][0]) : choices[0][0]
+    for (const [value] of [choices.at(-1), choices[0]]) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, key)
+      assert.equal(config.launch[key], field.numeric ? Number(value) : value)
+      assert.ok(state.renderLaunchFieldRow(field).includes('value="' + value + '" selected'), key)
+    }
+  }
+})
+
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
   const [input, ...effects] = dualsenseFields
   assert.equal(input, 'dsInput')

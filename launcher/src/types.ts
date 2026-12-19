@@ -58,6 +58,28 @@ export interface LaunchOptions {
   ntcHud?: boolean
   textureCacheV2?: boolean
   graphics017?: boolean
+  detailPreset?: string
+  treeLod?: number
+  lightAmbientLightingQuality?: string
+  lightLightingQuality?: string
+  lightGlobalIlluminationQuality?: string
+  lightParticleLightingQuality?: string
+  lightVolumetricsLightingQuality?: string
+  lightWaterLightingQuality?: string
+  lightDirectionalShadowQuality?: string
+  lightLocalShadowQuality?: string
+  lightRtDirectionalShadows?: string
+  lightRtLocalShadows?: string
+  lightReflectionQuality?: string
+  fovFirstPersonFoot?: number
+  fovFirstPersonVehicle?: number
+  fovThirdPersonFoot?: number
+  fovThirdPersonVehicle?: number
+  minimapZoom?: number
+  dsTriggerPercent?: number
+  dsRumblePercent?: number
+  dsHapticsPercent?: number
+  dsLightPercent?: number
   performanceProfile?: 'balanced' | 'smooth' | 'adaptive' | 'stock'
   dsEffects?: boolean
   perfOverlay: boolean

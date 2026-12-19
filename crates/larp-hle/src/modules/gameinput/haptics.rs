@@ -1247,7 +1247,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
-    let setting = parse_haptics_setting(super::ds_env("LARP_DS_HAPTICS").ok().as_deref());
+    let setting = if super::ds_levels::get().usb_enabled() {
+        parse_haptics_setting(super::ds_env("LARP_DS_HAPTICS").ok().as_deref())
+    } else {
+        HapticsSetting::Off
+    };
     match hook_disabled_by(setting, super::playstation::mode) {
         Some(HookDisabledBy::Haptics) => {
             #[cfg(feature = "diagnostics")]
@@ -1554,6 +1558,7 @@ mod player {
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let usb_gain = super::super::ds_levels::get().usb_gain();
             let mut logged = Instant::now();
             let mut logged_seq: u64 = super::step_sync_seq();
             let mut logged_sfx: u64 = super::sfx_onset_count();
@@ -1833,7 +1838,7 @@ mod player {
                 // rather than add latency ahead of the next haptic sound.
                 if write_n > 0 && applied.allows() {
                     let data = render.GetBuffer(write_n as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed)) * usb_gain;
                     let in_vehicle = crate::vehicle::feedback_in_vehicle();
                     let vehicle_scale = if in_vehicle { super::vehicle_haptics_scale() } else { 1.0 };
                     let (boost_env, floor_env) = (super::footstep_boost(), super::vehicle_haptics_floor());

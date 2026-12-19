@@ -2211,6 +2211,7 @@ mod host {
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        let levels = super::super::ds_levels::get();
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -2235,8 +2236,16 @@ mod host {
             {
                 wanted = (speed, speed);
             }
-            let wanted_triggers = triggers();
-            let lightbar = lightbar();
+            let mut wanted_triggers = triggers();
+            let mut lightbar = lightbar();
+            if kind == Sony::DualSense {
+                // Apply the trims after all synthetic effects, before change
+                // detection, the release transition and Bluetooth framing.
+                wanted = levels.motors(wanted);
+                wanted_triggers.left = levels.trigger(wanted_triggers.left);
+                wanted_triggers.right = levels.trigger(wanted_triggers.right);
+                lightbar = levels.light(lightbar);
+            }
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0

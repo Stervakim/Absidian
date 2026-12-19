@@ -10,11 +10,12 @@ export const parents: Partial<Record<SettingsTab, SettingsTab>> = {
 export type Group = [string, string[]]
 export const groups: Partial<Record<SettingsTab, Group[]>> = {
   graphics: [
-    ['Preset', ['preset', 'console']],
+    ['Preset', ['preset', 'console', 'detailPreset']],
     ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
     ['Input delay', ['reflex', 'frame_warp']],
-    ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
+    ['Lighting and shadows', ['lightAmbientLightingQuality', 'lightLightingQuality', 'lightGlobalIlluminationQuality', 'lightParticleLightingQuality', 'lightVolumetricsLightingQuality', 'lightWaterLightingQuality', 'lightDirectionalShadowQuality', 'lightLocalShadowQuality', 'lightRtDirectionalShadows', 'lightRtLocalShadows', 'lightReflectionQuality']],
+    ['Detail', ['treeLod', 'texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
     ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
     ['Experimental', ['neural_rendering', 'neural_rendering_scale']],
   ],
@@ -26,11 +27,12 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   controls: [
     ['Mouse', ['nativeAim', 'aimSensitivity', 'sensitivity', 'invertY', 'menuMouse', 'wheelWeaponSwitch']],
     ['Keyboard', ['keybinds', 'prompts', 'nativeActions', 'autoPadLayout', 'keyboardDriving', 'vehicleAutoCenter', 'sprintMode']],
+    ['DualSense output', ['dsTriggerPercent', 'dsRumblePercent', 'dsHapticsPercent', 'dsLightPercent']],
     ['Controller', ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsHaptics', 'dsLightbar', 'dsEffects', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']],
   ],
   game: [
     ['General', ['gameLanguage', 'skipIntro']],
-    ['Camera', ['first_person', 'first_person_fov']],
+    ['Camera and minimap', ['first_person', 'first_person_fov', 'fovFirstPersonFoot', 'fovFirstPersonVehicle', 'fovThirdPersonFoot', 'fovThirdPersonVehicle', 'minimapZoom']],
     ['Fixes', ['weatherFix', 'rainFix', 'rain_fix']],
     ['Owned content', ['ultimateEdition', 'viceCityPack']],
   ],
@@ -64,6 +66,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 // Only When::Start settings must wait for another launch. When::Reset
 // settings can also take effect when the game recreates its renderer.
 export const startOnly = new Set([
+  'ambient_lighting_quality', 'hair_quality', 'particle_lighting_quality', 'terrain_quality',
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
   'heat_haze', 'reflection_quality', 'anisotropic_filtering', 'prompts',
 ])

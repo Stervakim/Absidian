@@ -4,13 +4,16 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod camera_options;
 mod census;
 mod copyback;
 mod evidence;
 mod first_person_fov;
+mod gameplay_fov;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod minimap;
 mod mips;
 mod mods;
 mod pieces;
@@ -81,7 +84,7 @@ fn tune_allocator() {
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 // Public label for this core-only release; the launcher/helper pairing stamp stays unchanged.
-const CORE_RELEASE: &str = "0.2.0";
+const CORE_RELEASE: &str = "0.2.1";
 
 #[derive(Parser)]
 #[command(

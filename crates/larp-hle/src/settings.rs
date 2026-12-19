@@ -26,6 +26,7 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod detail;
 mod file;
 mod menu;
 mod panels;
@@ -86,7 +87,7 @@ impl Opt {
         if graphics017_active(self.def.target).is_some() {
             Some("Graphics 0.1.7")
         } else {
-            self.def.env
+            self.def.env.or(Some("Graphics 0.2.1"))
         }
     }
 
@@ -281,6 +282,9 @@ fn parse_frame_rate_env(text: &str) -> Option<f64> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     if let Some((text, value)) = graphics017_active(s.target) {
         return Some((text.to_owned(), value));
+    }
+    if let Some(value) = detail::pin(s) {
+        return Some(value);
     }
     let var = s.env?;
     let text = std::env::var(var).ok()?;

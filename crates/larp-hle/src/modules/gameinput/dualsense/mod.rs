@@ -375,11 +375,16 @@ impl Output {
             return None;
         }
         let settings = settings::get();
+        let levels = super::ds_levels::get();
+        let mut title = settings.title(*lock(&TITLE));
+        title.left = levels.trigger(title.left);
+        title.right = levels.trigger(title.right);
+        title.lightbar = levels.light(title.lightbar);
         let now = Sent {
             heavy: motor_byte(heavy),
             light: motor_byte(light),
             audio: speaker::audio(self.sent.map_or(speaker::Audio::Untouched, |s| s.audio), false),
-            title: with_feedback(settings.title(*lock(&TITLE)), super::Feedback::current().enabled()),
+            title: with_feedback(title, super::Feedback::current().enabled()),
             haptics: settings.haptics && haptics::playing(),
         };
         if self.sent == Some(now) {

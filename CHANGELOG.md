@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 Graphics (local DX12 test)
+
+- Keep 0.2.0 CPU and 0.1.9 cache fixes. Default to 2× 3D tree range with stock 1× available.
+- Adapt PengVIn 9293224623de world detail profiles, separate lighting and shadow overrides, four independent gameplay camera angles and radar scale. Verify both local RT shadow filters in the DXIL pack.
+- Add independent output levels for DualSense motors, triggers, light bar and USB haptics. Keep original calibration at 100%.
+
 ## 0.2.0 CPU (local DX12 test)
 
 - Adapted [Finesse9x #4270](https://github.com/skuza-oss/vodka/pull/4270) for the existing Thin scheduler and adaptive refresh pool. A queue threshold can request an earlier boost. Heavy independent buffer copies go first, with bounded service for relay batches.

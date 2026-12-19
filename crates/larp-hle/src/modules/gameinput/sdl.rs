@@ -307,7 +307,7 @@ fn rumble_speeds_for_pad(
     tuning: impl FnOnce() -> super::feedback::DualSenseRumbleTuning,
 ) -> (u16, u16) {
     if is_dualsense {
-        tuning().apply(raw.0, raw.1)
+        super::ds_levels::get().motors(tuning().apply(raw.0, raw.1))
     } else {
         raw
     }

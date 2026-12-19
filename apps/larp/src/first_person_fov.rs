@@ -157,7 +157,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     let Some(horizontal) = larp_hle::settings::first_person_fov() else {
         return;
     };
-    if !larp_hle::firstperson::on() {
+    if !larp_hle::firstperson::on() || crate::gameplay_fov::overrides_first() {
         return;
     }
     let base = BASE.load(Ordering::Acquire);
