@@ -12,6 +12,10 @@ Absidian is an unofficial launcher and compatibility engine for GTA VI. It is no
 
 [What's new](#whats-new-in-v017) · [How the fork works](#how-the-fork-works) · [Install](#install-or-update) · [Playtest](#help-test-absidian) · [Source](#source-and-credits)
 
+![Absidian 0.1.7 launcher, main graphics screen](.github/assets/launcher-v0.1.7-en.webp)
+
+*Absidian 0.1.7 · main graphics screen. Captured from the tagged interface with example settings.*
+
 ## What's new in v0.1.7
 
 | Area | What you'll notice |
