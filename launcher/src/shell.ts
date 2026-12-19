@@ -1,4 +1,5 @@
-import absidianLogo from './absidian.svg'
+// The webview only permits same-origin images. Keep the mark out of data URLs.
+import absidianLogo from './absidian.svg?no-inline'
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
@@ -62,6 +63,7 @@ import {
   tx,
 } from './render'
 import { profileEditBlocked, refreshProfileControls, runProfileAction } from './profiles'
+import { previewAutoTune } from './auto-tune-dialog'
 import { state } from './state'
 import { drawCoreMismatch } from './core-pairing'
 import { type ProcessKind, type Tab } from './types'
@@ -817,6 +819,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'trim-fit':
     case 'undo-fit':
       handleFitAction(name)
+      break
+    case 'auto-tune':
+      await previewAutoTune()
       break
     case 'graphics-preset':
       clearTrimUndo()

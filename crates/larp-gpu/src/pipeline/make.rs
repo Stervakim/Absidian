@@ -44,6 +44,7 @@ use super::host::{GraphicsState, HostPipeline};
 mod memory_budget;
 mod online;
 mod prebind;
+mod shadow_priority;
 
 use memory_budget::Admission;
 
@@ -303,12 +304,13 @@ pub(crate) fn drawn_preload_floor() -> Option<u64> {
     preload_floor_for(preload_no_depth_mode(), TIER_DRAWN)
 }
 
-fn preload_allowed_for(tier: u8) -> bool {
+fn preload_allowed_for(tier: u8, skipped: &AtomicBool) -> bool {
     let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
     };
     let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
     if !allowed {
+        skipped.store(true, Ordering::Relaxed);
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
     allowed
@@ -366,6 +368,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
+    ticket: super::latency::Ticket,
+    ram_skipped: AtomicBool,
     owner: AtomicU64,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
@@ -429,6 +433,8 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            ticket: Default::default(),
+            ram_skipped: AtomicBool::new(false),
             owner: AtomicU64::new(0),
             preload_tier: AtomicU8::new(tier),
             made: OnceLock::new(),
@@ -453,6 +459,8 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            ticket: Default::default(),
+            ram_skipped: AtomicBool::new(false),
             owner: AtomicU64::new(0),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: OnceLock::new(),
@@ -488,9 +496,9 @@ impl Pending {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
             return prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
-                && preload_allowed_for(tier);
+                && preload_allowed_for(tier, &self.ram_skipped);
         }
-        (tier != TIER_NONE && preload_allowed_for(tier))
+        (tier != TIER_NONE && preload_allowed_for(tier, &self.ram_skipped))
             || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
     }
 
@@ -560,6 +568,7 @@ impl Pending {
         if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
             && self.release_unasked(false)
         {
+            online::cancelled(self);
             PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
             notify_done();
             return;
@@ -1011,6 +1020,9 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
     {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
+        if p.ram_skipped.load(Ordering::Relaxed) {
+            super::latency::first_request_after_skip();
+        }
         if !p.computes() {
             super::created::note_drawn(&p.key);
             online::observe(p, false);
@@ -1216,6 +1228,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         false
     };
     let waited = started.elapsed();
+    super::latency::DRAW_WAIT.record(waited);
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
@@ -1508,6 +1521,7 @@ fn claim(p: &Pending) -> Option<TitleJob<'_>> {
         return None;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    p.ticket.claimed();
     Some(TitleJob { p, _reservation: memory_budget::reserve(p, Admission::Requested) })
 }
 
@@ -1622,6 +1636,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let elapsed = started.elapsed();
+    super::latency::DRAW_WAIT.record(elapsed);
     let waited = account_budget_wait(elapsed, left, crate::host::note_hitch_us);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2011,6 +2026,10 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         let mut list = super::created::list();
         let with_variant = prior_quads();
         let drawn_keys = prior_draws();
+        let prioritize_shadows = !lazy
+            && std::env::var_os("ABSIDIAN_SHADOW_PRIORITY").is_some_and(|v| v == "1")
+            && preload_floor_for(preload_no_depth_mode(), TIER_NO_DEPTH_SHADOW).is_some()
+            && (!drawn_keys.is_empty() || !with_variant.is_empty());
         super::manifest::audit_previous(drawn_keys);
         let count = list.len();
         let siblings = if predict && forecast {
@@ -2105,13 +2124,16 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                 let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
                 enqueue(p, variant);
             }
-        } else if with_variant.is_empty() {
+        } else if with_variant.is_empty() && !prioritize_shadows {
             resolved.for_each(|p| enqueue(p, false));
         } else {
             // A late record can select an earlier pipeline. Consume the list
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
+            if prioritize_shadows {
+                shadow_priority::install(&pending, drawn_keys, with_variant);
+            }
             for p in pending {
                 let variant = !target_sets.is_empty()
                     && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
@@ -2544,8 +2566,13 @@ fn progress(baseline: ProgressCounts) {
         let mut shown = None;
         let mut window = ProgressWindow::new(baseline);
         let mut stall = StallWatch::default();
+        let mut last_latency_report = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if last_latency_report.elapsed() >= Duration::from_secs(60) {
+                super::latency::report();
+                last_latency_report = Instant::now();
+            }
             online::tick();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
@@ -2702,6 +2729,7 @@ struct Queue {
     preload_drawn: VecDeque<Arc<Pending>>,
     /// Depth-only shadow casters (`graphics_no_depth`, `rts == 0`).
     preload_shadows: VecDeque<Arc<Pending>>,
+    shadow_order: Option<shadow_priority::Order>,
     /// Remaining non-depth-tested graphics pipelines (`graphics_no_depth`).
     preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
@@ -2727,6 +2755,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             preload_drawn: VecDeque::new(),
             preload_shadows: VecDeque::new(),
+            shadow_order: None,
             preload_other: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
@@ -2893,6 +2922,7 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        p.ticket.queued(priority == REQUESTED);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
@@ -2900,7 +2930,10 @@ impl Queue {
         } else {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
-                TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
+                TIER_NO_DEPTH_SHADOW => match &self.shadow_order {
+                    Some(order) => order.push(&mut self.preload_shadows, p),
+                    None => self.preload_shadows.push_back(p.clone()),
+                },
                 TIER_NO_DEPTH_OTHER | TIER_PREDICTED => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
@@ -2920,6 +2953,7 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.ticket.claimed();
     }
 
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -3074,6 +3108,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+// Only restrict speculative work. Requested PSOs still use the CPU's
+// original requested cap and bulk warmup still uses the entire pool.
+fn gameplay_background_cap(default: usize, six_core: bool, manual: Option<usize>) -> usize {
+    manual.map_or(if six_core { 1 } else { default }, |n| n.max(1))
+}
+
 /// How many pipeline workers may run concurrently during active gameplay
 /// (`!bulk_building()`): based on the detected CPU and performance profile,
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
@@ -3082,11 +3122,12 @@ fn in_world_worker_cap() -> usize {
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default = cpu::tuning().in_world;
-        let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+        let manual = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.max(1))
-            .unwrap_or(default);
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let auto_six = cpu::six_core().is_some() && ["LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU"]
+            .iter().all(|key| std::env::var_os(key).is_none());
+        let cap = gameplay_background_cap(default, auto_six, manual);
         tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
         cap
     })
@@ -5052,6 +5093,20 @@ mod tests {
         assert!(queue.compiling.is_empty());
     }
 
+
+    #[test]
+    fn six_core_background_cap_keeps_manual_limits_and_requested_workers() {
+        assert_eq!(gameplay_background_cap(2, false, None), 2);
+        assert_eq!(gameplay_background_cap(2, true, Some(4)), 4);
+        assert_eq!(gameplay_background_cap(2, true, Some(0)), 1);
+        for default in [1, 2] {
+            let cap = gameplay_background_cap(default, true, None);
+            assert_eq!(cap, 1);
+            assert!(Work::for_worker(0, cap, default + 1, false) == Work::Any);
+            assert!(Work::for_worker(default, cap, default + 1, false) == Work::Requested);
+            assert!(Work::for_worker(default, cap, default + 1, true) == Work::Any);
+        }
+    }
 
     #[test]
     fn worker_counts_fit_the_free_ram_at_the_start() {

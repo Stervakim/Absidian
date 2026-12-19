@@ -568,7 +568,9 @@ fn read(name: &str) -> Found {
         Ok(bytes) => validated_payload(&bytes)
             .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
-    COUNTS.read.add(began.elapsed());
+    let elapsed = began.elapsed();
+    COUNTS.read.add(elapsed);
+    super::latency::BLOB_READ.record(elapsed);
     found
 }
 

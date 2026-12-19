@@ -1,6 +1,22 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Auto-tune for 30 FPS": "Réglage automatique pour 30 FPS",
+  "Choose a data folder and wait for active tasks to finish.": "Choisissez un dossier de données et attendez la fin des tâches en cours.",
+  "Could not read the CPU, GPU memory or resolution. Your settings are unchanged.": "Impossible de détecter le processeur, la mémoire vidéo ou la résolution. Vos réglages restent inchangés.",
+  "{0} cores, {1} threads": "{0} cœurs, {1} threads",
+  "{0} GB RAM": "{0} Go de RAM",
+  "Estimated VRAM use exceeds the budget. Lower the output resolution before applying.": "La quantité de mémoire vidéo nécessaire dépasse le budget disponible. Réduisez la résolution de sortie avant d’appliquer ces réglages.",
+  "Little VRAM headroom. Textures may soften in busy areas.": "Il reste peu de mémoire vidéo. Les textures risquent de perdre en netteté dans les zones très fréquentées.",
+  "{0} · trees {1}×": "{0} · arbres {1}×",
+  "Pedestrians and traffic": "Piétons et circulation",
+  "Estimated VRAM": "Mémoire vidéo estimée",
+  "Balanced CPU profile, automatic recording threads and pipeline prediction. Frame generation stays unchanged.": "Profil processeur équilibré, nombre de threads d’enregistrement automatique et prédiction des pipelines activée. La génération d’images reste inchangée.",
+  "Disable to save memory": "À désactiver pour économiser de la mémoire",
+  "Create “{0}”. To restore your settings, select “{1}” in Profiles.": "Créer « {0} ». Pour retrouver vos réglages, sélectionnez « {1} » dans les profils.",
+  "Settings changed. Review the recommendation again.": "Les réglages ont changé. Vérifiez à nouveau la recommandation.",
+  "Create profile": "Créer un profil",
+  "Neural rendering": "Rendu neuronal",
   "Lighting and shadows": "Éclairage et ombres",
   "Camera and minimap": "Caméra et mini-carte",
   "DualSense output": "Effets de la DualSense",

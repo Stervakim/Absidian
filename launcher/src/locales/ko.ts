@@ -1,6 +1,22 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Auto-tune for 30 FPS": "30 FPS에 맞춰 자동 조정",
+  "Choose a data folder and wait for active tasks to finish.": "데이터 폴더를 선택하고 실행 중인 작업이 끝날 때까지 기다리세요.",
+  "Could not read the CPU, GPU memory or resolution. Your settings are unchanged.": "CPU, VRAM 또는 해상도 정보를 가져올 수 없습니다. 설정은 변경되지 않았습니다.",
+  "{0} cores, {1} threads": "코어 {0}개, 스레드 {1}개",
+  "{0} GB RAM": "RAM {0}GB",
+  "Estimated VRAM use exceeds the budget. Lower the output resolution before applying.": "예상 VRAM 사용량이 한도를 초과합니다. 적용하기 전에 출력 해상도를 낮추세요.",
+  "Little VRAM headroom. Textures may soften in busy areas.": "VRAM 여유 공간이 적습니다. 복잡한 장면에서 텍스처가 흐려질 수 있습니다.",
+  "{0} · trees {1}×": "{0} · 나무 {1}×",
+  "Pedestrians and traffic": "보행자 및 교통량",
+  "Estimated VRAM": "예상 VRAM 사용량",
+  "Balanced CPU profile, automatic recording threads and pipeline prediction. Frame generation stays unchanged.": "CPU 프로필을 ‘균형’으로 설정하고 명령 기록 스레드 수를 자동으로 선택하며 파이프라인 예측을 켭니다. 프레임 생성 설정은 변경하지 않습니다.",
+  "Disable to save memory": "메모리 절약을 위해 끌 기능",
+  "Create “{0}”. To restore your settings, select “{1}” in Profiles.": "‘{0}’ 프로필을 만듭니다. 기존 설정으로 복원하려면 프로필에서 ‘{1}’을 선택하세요.",
+  "Settings changed. Review the recommendation again.": "설정이 변경되었습니다. 권장 설정을 다시 확인하세요.",
+  "Create profile": "프로필 만들기",
+  "Neural rendering": "뉴럴 렌더링",
   "Lighting and shadows": "조명 및 그림자",
   "Camera and minimap": "카메라 및 미니맵",
   "DualSense output": "DualSense 피드백",

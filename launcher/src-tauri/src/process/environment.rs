@@ -75,6 +75,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "ABSIDIAN_PERF_PROFILE",
     "ABSIDIAN_DS_EFFECTS",
     "ABSIDIAN_DETAIL_PRESET",
+    "ABSIDIAN_SHADOW_PRIORITY",
     "ABSIDIAN_GFX_AMBIENT_LIGHTING_QUALITY",
     "ABSIDIAN_GFX_LIGHTING_QUALITY",
     "ABSIDIAN_GFX_GLOBAL_ILLUMINATION_QUALITY",
@@ -267,8 +268,10 @@ fn build_for_adapter(
     let mut child = ctx.child(config, root, kind);
     #[cfg(windows)]
     {
-        // The predictor needs draw history and lazy compilation. Never change
-        // the behaviour of the separate shader preparation or profile tools.
+        // Eager mode can prioritize shadow preloads without submitting speculative work.
+        if kind == Kind::Play && !config.launch.lazy_pipelines && config.launch.forecast_pipelines {
+            child.env("ABSIDIAN_SHADOW_PRIORITY", "1");
+        }
         if kind == Kind::Play && config.launch.lazy_pipelines && config.launch.forecast_pipelines {
             child
                 .env("LARP_FORECAST_PIPELINES", "1")

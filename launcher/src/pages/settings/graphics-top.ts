@@ -31,7 +31,8 @@ export function renderGraphicsTop(fit: ConfigFit): string {
   const art = (id: string) => `<canvas width="264" height="264" data-art="${id}" aria-hidden="true"></canvas>`
   const hint = renderFitHint(fit) + (history?.undo && !history.undo.launch.console
     ? `<button type="button" class="link-btn" id="undo-preset" data-action="undo-preset">${tx('Undo')}</button>` : '')
-  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${hint}</div>
+  const auto = state.config.linux ? '' : `<button type="button" class="btn sm" data-action="auto-tune"${pending ? ' disabled' : ''}>${tx('Auto-tune for 30 FPS')}</button>`
+  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${hint}${auto}</div>
     <div class="looks" role="radiogroup" aria-label="${tx('Quality preset')}">
       ${presets.map(item => `<button type="button" class="look" role="radio" id="graphics-${item.id}"
         data-action="graphics-preset" data-profile="${item.id}" aria-checked="${item === current}"

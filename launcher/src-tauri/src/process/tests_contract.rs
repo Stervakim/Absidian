@@ -197,7 +197,7 @@ fn ntc_hud_is_only_passed_for_collection_or_ntc_play() {
 fn r12_forecast_requires_lazy_play_and_memory_policy_is_independent() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = fixture(temp.path());
-    for (lazy, forecast, release) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+    for (lazy, forecast, release) in [(false, false, false), (false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
         config.launch.lazy_pipelines = lazy;
         config.launch.forecast_pipelines = forecast;
         config.launch.texture_page_decommit = release;
@@ -214,6 +214,7 @@ fn r12_forecast_requires_lazy_play_and_memory_policy_is_independent() {
                 let on = if key == "LARP_PRELOAD_NO_DEPTH" { "auto" } else { "1" };
                 assert_eq!(value(key), (kind == Kind::Play && lazy && forecast).then_some(on));
             }
+            assert_eq!(value("ABSIDIAN_SHADOW_PRIORITY"), (kind == Kind::Play && !lazy && forecast).then_some("1"));
             assert_eq!(value("LARP_TEXTURE_PAGE_DECOMMIT"), (kind == Kind::Play && release).then_some("1"));
         }
     }
@@ -720,6 +721,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .collect();
                 for key in [
                     "ABSIDIAN_DETAIL_PRESET",
+                    "ABSIDIAN_SHADOW_PRIORITY",
                     "ABSIDIAN_GFX_AMBIENT_LIGHTING_QUALITY",
                     "ABSIDIAN_GFX_LIGHTING_QUALITY",
                     "ABSIDIAN_GFX_GLOBAL_ILLUMINATION_QUALITY",

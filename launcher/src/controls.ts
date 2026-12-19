@@ -422,7 +422,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'forecastPipelines',
     label: 'Pipeline prediction',
-    description: 'Requires Lazy Pipeline Compilation. Uses past draws to prepare likely pipelines while workers are idle.',
+    description: 'Uses draw history to prioritize shadow pipelines at startup. With Lazy Pipeline Compilation, idle workers predict and prepare likely pipelines.',
     control: 'toggle',
   },
   {

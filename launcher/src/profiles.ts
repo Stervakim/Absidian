@@ -103,6 +103,7 @@ function profileError(error: unknown): string {
 }
 
 type ProfileOperation = ProfileAction | { kind: 'export'; path: string }
+  | { kind: 'auto_tune'; name: import('./auto-tune').AutoProfile }
 
 async function editProfile(action: ProfileOperation): Promise<void> {
   if (profileEditBlocked()) {

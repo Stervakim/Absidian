@@ -1,6 +1,22 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Auto-tune for 30 FPS": "自動調整至 30 FPS",
+  "Choose a data folder and wait for active tasks to finish.": "請選擇資料夾，並等待執行中的工作完成。",
+  "Could not read the CPU, GPU memory or resolution. Your settings are unchanged.": "無法取得 CPU、顯示記憶體或解析度資訊。設定未變更。",
+  "{0} cores, {1} threads": "{0} 核心，{1} 執行緒",
+  "{0} GB RAM": "{0} GB 記憶體",
+  "Estimated VRAM use exceeds the budget. Lower the output resolution before applying.": "預估顯示記憶體用量超出預算。請先降低輸出解析度再套用設定。",
+  "Little VRAM headroom. Textures may soften in busy areas.": "剩餘顯示記憶體不足。在複雜場景中，材質可能會變得模糊。",
+  "{0} · trees {1}×": "{0} · 樹木 {1}×",
+  "Pedestrians and traffic": "行人與車流",
+  "Estimated VRAM": "預估顯示記憶體用量",
+  "Balanced CPU profile, automatic recording threads and pipeline prediction. Frame generation stays unchanged.": "CPU 採用「平衡」設定檔，自動選擇命令錄製執行緒數並啟用管線預測。畫格生成設定維持不變。",
+  "Disable to save memory": "為節省記憶體將停用以下功能",
+  "Create “{0}”. To restore your settings, select “{1}” in Profiles.": "將建立「{0}」。如要還原原本的設定，請在「設定檔」中選擇「{1}」。",
+  "Settings changed. Review the recommendation again.": "設定已變更。請重新檢視建議設定。",
+  "Create profile": "建立設定檔",
+  "Neural rendering": "神經渲染",
   "Lighting and shadows": "光照與陰影",
   "Camera and minimap": "鏡頭與小地圖",
   "DualSense output": "DualSense 回饋",

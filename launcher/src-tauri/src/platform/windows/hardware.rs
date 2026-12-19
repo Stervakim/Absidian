@@ -78,6 +78,58 @@ pub(crate) fn primary_display() -> Option<(u32, u32)> {
         .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
+// RelationProcessorCore returns one variable-sized record per physical core
+// across all processor groups, regardless of the number of SMT threads.
+fn count_cores(mut bytes: &[u8]) -> Option<usize> {
+    use windows::Win32::System::SystemInformation::{GROUP_AFFINITY, RelationProcessorCore};
+    let mut cores = 0;
+    while !bytes.is_empty() {
+        let header = bytes.get(..8)?;
+        if i32::from_le_bytes(header[..4].try_into().ok()?) != RelationProcessorCore.0 {
+            return None;
+        }
+        let size = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+        let (record, rest) = bytes.split_at_checked(size)?;
+        // PROCESSOR_RELATIONSHIP follows the 8-byte header. The first
+        // 22 bytes hold flags, efficiency class and reserved fields.
+        let groups = u16::from_le_bytes(record.get(30..32)?.try_into().ok()?) as usize;
+        if groups == 0 || size < 32 + groups * size_of::<GROUP_AFFINITY>() {
+            return None;
+        }
+        cores += 1;
+        bytes = rest;
+    }
+    (cores != 0).then_some(cores)
+}
+
+fn physical_cores() -> Option<usize> {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+    };
+    let mut len = 0;
+    // SAFETY: the first call only returns the required buffer size in bytes.
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut len) };
+    if len == 0 {
+        return None;
+    }
+    // Use aligned storage. Hotplug can invalidate the size between calls.
+    let mut storage = vec![0_u64; (len as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: storage provides at least len writable bytes for the OS.
+    unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            Some(storage.as_mut_ptr().cast()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    // SAFETY: the entire allocation is initialized. Parse only the reported prefix.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), size_of_val(storage.as_slice()))
+    };
+    count_cores(bytes.get(..len as usize)?)
+}
+
 pub fn detect() -> Hardware {
     use windows::{
         Wdk::System::SystemServices::RtlGetVersion,
@@ -128,6 +180,8 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         display_width: None,
         display_height: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        physical_cores: physical_cores(),
+        ram_bytes: super::checks::ram_bytes(),
         os,
     }
 }
@@ -151,6 +205,32 @@ fn driver_versions(card: &Adapter) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_physical_cores_across_groups_and_rejects_partial_results() {
+        use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
+        let size = 32 + size_of::<GROUP_AFFINITY>();
+        let mut records = vec![0_u8; size * 6];
+        for (i, core) in records.chunks_exact_mut(size).enumerate() {
+            core[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            core[30] = 1;
+            core[32] = 1 << (i % 3);
+            core[32 + size_of::<usize>()] = (i / 3) as u8;
+        }
+        assert_eq!(count_cores(&records), Some(6));
+        for (i, core) in records.chunks_exact_mut(size).enumerate() {
+            core[8] = 1;
+            core[32] = 3 << (2 * (i % 3));
+        }
+        assert_eq!(count_cores(&records), Some(6));
+        assert_eq!(count_cores(&[]), None);
+        assert_eq!(count_cores(&records[..records.len() - 1]), None);
+        records[30] = 2;
+        assert_eq!(count_cores(&records), None);
+        records[30] = 1;
+        records[4..8].fill(0);
+        assert_eq!(count_cores(&records), None);
+    }
 
     fn card(vendor: u32, umd: Option<u64>) -> Adapter {
         Adapter {

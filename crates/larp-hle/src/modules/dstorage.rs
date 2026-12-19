@@ -704,6 +704,23 @@ fn worker_pool(
     (primary, burst_workers_for(base, primary, ecores))
 }
 
+// Adapted from Koaio/vodka #3318. Move one helper to the primary
+// lane on 6C/12T, without adding readers or staging buffers. On 6C/6T
+// retain both low priority helpers. Explicit pools have no helpers.
+fn six_core_pool(
+    pool: (usize, usize), layout: Option<larp_core::cpu::SixCore>, ecores: usize,
+) -> ((usize, usize), bool) {
+    if layout.is_none() || ecores != 0 || pool.0 != 2 || pool.1 == 0 {
+        return (pool, false);
+    }
+    let shift = usize::from(layout == Some(larp_core::cpu::SixCore::Smt));
+    ((pool.0 + shift, pool.1 - shift), true)
+}
+
+fn burst_threshold(primary: usize, helpers: usize, early: bool) -> Option<usize> {
+    (helpers > 0).then_some(if early { primary.max(2) } else { (primary * 2).max(4) })
+}
+
 /// Low-priority overflow workers on shared cores. They stay
 /// asleep during light streaming and only assist during
 /// cold-driving bursts or when High/Realtime lanes wait behind busy primaries.
@@ -778,9 +795,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             std::env::var("LARP_DSTORAGE_4_PLUS_2").ok().as_deref(),
             larp_core::cpu::tuning_enabled(),
         );
-        let (workers, burst) = worker_pool(
+        let pool = worker_pool(
             total_ram_gib(), parallelism, ecores, explicit, larp_core::cpu::profile().topology, balance,
         );
+        let ((workers, burst), early) = six_core_pool(pool, larp_core::cpu::six_core(), ecores);
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
@@ -802,15 +820,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             slot += usize::from(started);
             started
         })?;
+        let threshold = burst_threshold(started, burst_started, early);
         {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
-            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.burst_threshold = threshold;
         }
         tracing::info!(
             workers = started,
             requested = workers,
             burst = burst_started,
+            burst_pending_reads = ?threshold,
             balance_8c_enabled = balance,
             guard,
             "dstorage: workers"
@@ -2570,6 +2590,45 @@ mod queue_tests {
             lanes.finish(&second, Ok(()));
             assert_eq!(lanes.busy_primaries, 0);
         });
+    }
+
+    #[test]
+    fn six_core_streaming_redistributes_existing_readers_only() {
+        use larp_core::cpu::SixCore::*;
+        for ram in [None, Some(8), Some(16), Some(24), Some(32), Some(64)] {
+            for (logical, layout, expected) in [(12, Smt, (3, 1)), (6, SingleThreaded, (2, 2))] {
+                let t = larp_core::cpu::Topology {
+                    logical, p_cores: 6, e_cores: 0, smt_cores: logical - 6, known: true,
+                };
+                let auto = worker_pool(ram, logical, 0, None, t, true);
+                assert_eq!(six_core_pool(auto, Some(layout), 0), (expected, true));
+                assert_eq!(six_core_pool(auto, None, 0), (auto, false));
+                assert_eq!(six_core_pool(auto, Some(layout), 4), (auto, false));
+                assert_eq!(auto.0 + auto.1, expected.0 + expected.1);
+                for n in [1, 2, 7] {
+                    let manual = worker_pool(ram, logical, 0, Some(n), t, true);
+                    assert_eq!(six_core_pool(manual, Some(layout), 0), ((n, 0), false));
+                }
+            }
+        }
+        assert_eq!(burst_threshold(2, 0, true), None);
+        assert_eq!(burst_threshold(2, 2, false), Some(4));
+        assert_eq!(burst_threshold(4, 2, false), Some(8));
+        for primary in [2, 3] {
+            let mut lanes = test_lanes(STAGING);
+            lanes.primary_workers = primary;
+            lanes.burst_threshold = burst_threshold(primary, 4 - primary, true);
+            lanes.lanes.insert(1, Lane::new(0, 16));
+            for _ in 1..primary {
+                push_read(&mut lanes, 1, 1 << 20);
+                assert!(!lanes.burst_needed());
+            }
+            push_read(&mut lanes, 1, 1 << 20);
+            assert!(lanes.burst_needed());
+            let job = lanes.start_for(true, false, &Condvar::new()).unwrap();
+            assert!(!lanes.burst_needed());
+            lanes.finish(&job, Ok(()));
+        }
     }
 
     #[test]

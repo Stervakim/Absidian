@@ -81,18 +81,23 @@ fn handoff(stock: f32, multiplier: f32) -> f32 {
     extended_start(stock, multiplier, f32::from(FADE_START))
 }
 
-// The cached billboard cutoff is shared by the type, before instance
-// scaling. A 480 m cutoff can suppress the fallback out to 720 m on a
-// 1.5x tree. Budget for the largest scale observed on the road and bridge.
-// Smaller instances can overlap longer. Keep their mesh fade unchanged.
-const BILLBOARD_SCALE_BUDGET: f32 = 1.5;
+// Model and Refresh cache one cutoff per type, before the instance and
+// view scales. The draw-distance slider can change live, without another
+// Refresh. Budget for both the observed 1.5x trees and the largest slider
+// setting. Do not apply either budget to the detailed mesh itself.
+const TREE_SIZE_BUDGET: f32 = 1.5;
+const VIEW_SCALE_BUDGET: f32 = 1.5;
 
 fn billboard_start(stock: f32, multiplier: f32) -> f32 {
-    extended_start(
-        stock,
-        multiplier,
-        f32::from(FADE_START) / BILLBOARD_SCALE_BUDGET,
-    )
+    if multiplier <= DEFAULT || !stock.is_finite() || stock <= 0.0 {
+        return scaled(stock, multiplier);
+    }
+    // Let the fallback fade in before the mesh fades out. Account for
+    // the transition in model units on the linear branch and in world
+    // units at the cap. Never pull a stock cutoff in towards the camera.
+    let lead = f32::from(FADE_WIDTH);
+    let limit = (f32::from(FADE_START) - lead) / (TREE_SIZE_BUDGET * VIEW_SCALE_BUDGET);
+    (stock * multiplier - lead).min(limit).max(stock)
 }
 
 extern "win64" fn model(metadata: usize) -> f32 {
@@ -1150,7 +1155,7 @@ mod tests {
                 let cutoff = billboard_start(base, slider);
                 assert!(cutoff >= base);
                 assert!(cutoff <= handoff(base, slider));
-                for size in [1., 1.125, 1.25, 1.5] {
+                for size in [0.75, 1., 1.125, 1.25, 1.5, 1.5 * 1.25, 1.5 * 1.5] {
                     let stock = base * size;
                     assert!(cutoff * size <= handoff(stock, slider) + 0.001);
                     if handoff(stock, slider) > stock {
@@ -1160,10 +1165,46 @@ mod tests {
             }
         }
         assert_eq!(billboard_start(135., 1.), 135.);
-        assert_eq!(billboard_start(135., 2.), 270.);
-        assert_eq!(billboard_start(135., 10.) * 1.5, 480.);
+        assert_eq!(billboard_start(80., 2.), 140.);
+        assert_eq!(billboard_start(135., 2.), 460. / 2.25);
+        assert_eq!(billboard_start(135., 10.), 460. / 2.25);
         assert_eq!(billboard_start(550., 10.), 550.);
         assert!(billboard_start(f32::NAN, 10.).is_nan());
+    }
+
+    #[test]
+    fn cached_billboard_survives_live_draw_distance_changes_and_reversals() {
+        // The former 2x type cutoff (270) scaled past the 500 m mesh
+        // end at 125% on a 1.5x instance. A type is cached only once.
+        let cached = billboard_start(135., 2.);
+        assert!(270. * 1.5 * 1.25 > instance_end(135. * 1.5 * 1.25, 2.));
+        for view in [1., 1.25, 1.5, 1.25, 1.] {
+            let scale = 1.5 * view;
+            let mesh_fade = fade_factor(scale, 2., 135) * 135.;
+            let mesh_end = instance_end(135. * scale, 2.);
+            let far_start = cached * scale;
+            assert!(far_start + f32::from(FADE_WIDTH) <= mesh_fade + 0.001);
+            assert!((mesh_end - mesh_fade - f32::from(FADE_WIDTH)).abs() < 0.001);
+            for step in (0..=540).chain((0..=540).rev()) {
+                let distance = step as f32;
+                let width = f32::from(FADE_WIDTH);
+                let near = ((mesh_end - distance) / width).clamp(0., 1.);
+                let far = ((distance - far_start) / width).clamp(0., 1.);
+                assert!(near + far >= 0.999, "view={view}, distance={distance}");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_lead_does_not_move_stock_or_invalid_cutoffs() {
+        for stock in [-1., -0., 0., 135., 550., f32::INFINITY, f32::from_bits(0x7fc0_1234)] {
+            assert_eq!(billboard_start(stock, DEFAULT).to_bits(), stock.to_bits());
+            if !(stock.is_finite() && stock > 0.) || stock >= 480. {
+                assert_eq!(billboard_start(stock, 2.).to_bits(), stock.to_bits());
+            }
+        }
+        assert_eq!(billboard_start(10., 2.), 10.);
+        assert_eq!(billboard_start(135., 0.5), 67.5);
     }
 
     #[test]

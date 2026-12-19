@@ -24,6 +24,10 @@ pub struct Hardware {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_height: Option<u32>,
     pub logical_cores: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_cores: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_bytes: Option<u64>,
     pub os: String,
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,14 +177,19 @@ mod tests {
         });
         let old: Hardware = serde_json::from_value(json.clone()).unwrap();
         assert!(old.driver_version.is_none());
+        assert_eq!((old.physical_cores, old.ram_bytes), (None, None));
         assert_eq!(serde_json::to_value(old).unwrap(), json);
 
+        json["logicalCores"] = 12.into();
+        json["physicalCores"] = 6.into();
+        json["ramBytes"] = (16_u64 << 30).into();
         json["driverVersion"] = "32.0.15.7242 (NVIDIA 572.42)".into();
         json["additionalAdapters"] = serde_json::json!([
             {"gpu": "Intel Arc", "vramBytes": 0, "driverVersion": "32.0.101.6559"},
             {"gpu": "Other", "vramBytes": 1024},
         ]);
         let current: Hardware = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!((current.physical_cores, current.ram_bytes), (Some(6), Some(16 << 30)));
         assert_eq!(serde_json::to_value(current).unwrap(), json);
     }
 
@@ -242,6 +251,8 @@ mod tests {
                 display_width: None,
                 display_height: None,
                 logical_cores: 8,
+                physical_cores: None,
+                ram_bytes: None,
                 os: "Windows".into(),
                 driver: None,
                 driver_version: None,

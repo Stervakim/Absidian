@@ -1,6 +1,22 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Auto-tune for 30 FPS": "30 FPS 向けに自動調整",
+  "Choose a data folder and wait for active tasks to finish.": "データフォルダーを選択し、実行中のタスクが完了するまでお待ちください。",
+  "Could not read the CPU, GPU memory or resolution. Your settings are unchanged.": "CPU、VRAM または解像度の情報を取得できませんでした。設定は変更されていません。",
+  "{0} cores, {1} threads": "{0} コア、{1} スレッド",
+  "{0} GB RAM": "メモリ {0} GB",
+  "Estimated VRAM use exceeds the budget. Lower the output resolution before applying.": "推定 VRAM 使用量が上限を超えています。適用する前に出力解像度を下げてください。",
+  "Little VRAM headroom. Textures may soften in busy areas.": "VRAM の空き容量が少なくなっています。複雑な場面ではテクスチャがぼやけることがあります。",
+  "{0} · trees {1}×": "{0} · 樹木 {1}×",
+  "Pedestrians and traffic": "歩行者と交通量",
+  "Estimated VRAM": "推定 VRAM 使用量",
+  "Balanced CPU profile, automatic recording threads and pipeline prediction. Frame generation stays unchanged.": "CPU プロファイルを「バランス」に設定し、コマンド記録用のスレッド数を自動で選択してパイプライン予測を有効にします。フレーム生成の設定は変更しません。",
+  "Disable to save memory": "メモリ節約のために無効にする機能",
+  "Create “{0}”. To restore your settings, select “{1}” in Profiles.": "「{0}」を作成します。元の設定に戻すには「プロファイル」で「{1}」を選択してください。",
+  "Settings changed. Review the recommendation again.": "設定が変更されました。推奨設定をもう一度確認してください。",
+  "Create profile": "プロファイルを作成",
+  "Neural rendering": "ニューラルレンダリング",
   "Lighting and shadows": "ライティングと影",
   "Camera and minimap": "カメラとミニマップ",
   "DualSense output": "DualSense のフィードバック",

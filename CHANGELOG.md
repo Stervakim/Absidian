@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.1.7 (unreleased)
+## 0.1.8 Hotfix
+
+- Tune streaming and background pipeline work for six-core Windows CPUs in Balanced mode. Distinguish six and twelve logical threads and honor manual overrides.
+- Adjust tree LOD transitions and prioritize previously used shadow pipelines during gameplay.
+- Preview a 30 FPS profile based on CPU, RAM, GPU, VRAM and resolution. Create a separate profile on confirmation.
+- Load the logo from a packaged SVG on the splash screen and in the launcher header.
+
+## 0.1.7
 
 Includes the DX12 graphics work tested as 0.2.1 Graphics. The build numbers below through 0.1.7 Graphics refer to internal tests.
 

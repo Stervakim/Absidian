@@ -1435,6 +1435,7 @@ mod rolling;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+mod latency;
 mod manifest;
 mod coverage;
 

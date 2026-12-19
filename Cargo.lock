@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -273,21 +273,21 @@ dependencies = [
 
 [[package]]
 name = "larp-deflate"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-formats"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "larp-game"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "larp-hle"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "larp-core",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -359,21 +359,21 @@ dependencies = [
 
 [[package]]
 name = "larp-opus"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-overlay"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ab_glyph",
 ]
 
 [[package]]
 name = "larp-pe"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "object",
  "thiserror",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "larp-ultrawide"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "miniz_oxide",
 ]

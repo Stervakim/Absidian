@@ -223,6 +223,8 @@ export interface Hardware {
   driverVersion?: string
   additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
+  physicalCores?: number | null
+  ramBytes?: number | null
   os: string
 }
 

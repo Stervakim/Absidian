@@ -74,7 +74,8 @@ export function renderPresetRow(): string {
     data-action="graphics-preset" data-profile="${item.id}" title="${tx(item.hint)}" aria-checked="${item === current}"
     tabindex="${item === (current ?? reset) ? 0 : -1}"${pending ? ' disabled' : ''}>${tx(item.label)}</button>`).join('')
   return `<div class="setting-row" data-row-key="preset">
-    <div class="setting-info"><span class="setting-label">${tx('Quality preset')}</span></div>
+    <div class="setting-info"><span class="setting-label">${tx('Quality preset')}</span>
+      ${state.config.linux ? '' : `<button type="button" class="link-btn" data-action="auto-tune"${pending ? ' disabled' : ''}>${tx('Auto-tune for 30 FPS')}</button>`}</div>
     <div class="setting-control-cell">
       ${history?.undo && !history.undo.launch.console ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
       <button class="revert-btn" data-action="graphics-preset" data-profile="balanced"${pending ? ' disabled' : ''}>${tx('Default')}</button>

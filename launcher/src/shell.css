@@ -1911,6 +1911,11 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   font: inherit;
 }
 .version-picker::backdrop { background: rgb(0 0 0 / 56%); }
+.version-picker.auto-tune-dialog { width: min(494px, 92vw); max-height: 90vh; overflow: auto; overflow-wrap: anywhere; }
+.auto-tune-dialog dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 8px 12px; padding-block: 14px; border-block: 1px solid var(--line); }
+.auto-tune-dialog dt { color: var(--fg-muted); }
+.auto-tune-dialog dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+.auto-tune-dialog p[role="alert"] { color: var(--fg); font-weight: 650; }
 .version-picker [hidden] { display: none; }
 .version-picker h2 { font-size: 18px; margin: 0; }
 .version-picker p { color: var(--fg-muted); line-height: 1.5; margin: 12px 0; }

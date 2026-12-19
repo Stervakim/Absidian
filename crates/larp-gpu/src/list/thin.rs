@@ -1383,6 +1383,36 @@ fn background_limit(n: usize, pressure: Pressure) -> usize {
     if matches!(pressure, Pressure::Active | Pressure::Critical) { (n / 2).clamp(1, 3) } else { n }
 }
 
+// Keep all translators available to the frame. Only yield speculative
+// work during streaming pressure, never when submitting or waited on.
+fn six_core_limit(layout: Option<larp_pipeline::cpu::SixCore>, explicit: Option<usize>) -> Option<usize> {
+    if explicit.unwrap_or(0) != 0 {
+        return None;
+    }
+    match layout? {
+        larp_pipeline::cpu::SixCore::Smt => Some(4),
+        larp_pipeline::cpu::SixCore::SingleThreaded => Some(1),
+    }
+}
+
+fn streaming_limit() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| six_core_limit(larp_pipeline::cpu::six_core(), explicit_threads()))
+}
+
+fn available_background(n: usize, pressure: Pressure, limit: Option<usize>) -> usize {
+    if pressure == Pressure::BoostOnly {
+        n.min(limit.unwrap_or(n))
+    } else {
+        background_limit(n, pressure)
+    }
+}
+
+fn take_waited(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    let index = ready.iter().position(|r| r.required.load(Acquire) || r.waiters.load(Acquire) != 0)?;
+    ready.remove(index)
+}
+
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
     match pressure {
         Pressure::Calm => n,
@@ -1900,7 +1930,7 @@ impl Recording {
                             && !wake && inner.has_pending() && !self.required.load(Acquire)
                             && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
                         {
-                            let limit = background_limit(threads(), stream_pressure());
+                            let limit = available_background(threads(), stream_pressure(), streaming_limit());
                             if ACTIVE_WORKERS.load(Acquire) > limit
                                 && let Ok(mut ready) = READY.state.try_lock()
                                 && active.yield_excess(limit)
@@ -2103,10 +2133,14 @@ fn profile_threads(profile: PerformanceProfile, logical: usize, physical: usize,
     }
 }
 
+fn explicit_threads() -> Option<usize> {
+    std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok())
+}
+
 fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
+        let explicit = explicit_threads();
         profile_threads(performance_profile(), crate::host::effective_frame_threads(),
             TOPOLOGY.get().map_or(0, |t| t.0), explicit)
     })
@@ -2123,6 +2157,7 @@ pub(super) fn priority() -> i32 {
 
 fn start() {
     let n = threads();
+    let stream_limit = streaming_limit();
     let prio_mode = priority_mode();
     let boost_on_backlog = prio_mode == PriorityMode::Demand && backlog_boost();
     let fast_cores = fast_cores_enabled();
@@ -2150,8 +2185,15 @@ fn start() {
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
-                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
-                        if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
+                            && ACTIVE_WORKERS.load(Acquire) >= available_background(n, stream_pressure(), stream_limit);
+                        let next = if !capped {
+                            take_ready(&mut ready.queue, submitting, by_size)
+                        } else if stream_limit.is_some() {
+                            take_waited(&mut ready.queue)
+                        } else {
+                            None
+                        };
+                        if let Some(r) = next {
                             READY.publish(&ready);
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
@@ -2200,6 +2242,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
+        streaming_background_limit = ?stream_limit,
         profile = ?performance_profile(),
         boost = prio_mode.peak_priority(),
         early_priority = early_priority(),
@@ -4970,6 +5013,30 @@ mod scheduler_tests {
         // SAFETY: the scoped workers have joined. Reclaim the test fixture
         // here so the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+
+    #[test]
+    fn six_core_streaming_limits_only_unrequested_automatic_work() {
+        use larp_pipeline::cpu::SixCore::*;
+        assert_eq!(six_core_limit(None, None), None);
+        for (layout, n, cap) in [(Smt, 6, 4), (SingleThreaded, 2, 1)] {
+            let limit = six_core_limit(Some(layout), None);
+            assert_eq!(six_core_limit(Some(layout), Some(0)), limit);
+            assert_eq!(six_core_limit(Some(layout), Some(6)), None);
+            assert_eq!(available_background(n, Pressure::BoostOnly, limit), cap);
+            assert_eq!(available_background(n, Pressure::Calm, limit), n);
+            assert_eq!(available_background(n, Pressure::BoostOnly, None), n);
+            assert_eq!(available_background(n, Pressure::Critical, limit), background_limit(n, Pressure::Critical));
+        }
+        let [a, b, c, d] = [job(false), job(true), job(false), job(false)];
+        d.waiters.store(1, Release);
+        let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
+        for expected in [&b, &d] {
+            assert!(Arc::ptr_eq(&take_waited(&mut queue).unwrap(), expected));
+        }
+        d.waiters.store(0, Release);
+        assert!(take_waited(&mut queue).is_none());
+        assert!(Arc::ptr_eq(&queue[0], &a) && Arc::ptr_eq(&queue[1], &c));
     }
 
     #[test]

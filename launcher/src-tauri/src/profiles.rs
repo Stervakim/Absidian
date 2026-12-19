@@ -22,12 +22,39 @@ use crate::{
 #[derive(Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub(crate) enum Action {
+    #[cfg(windows)]
+    AutoTune(AutoTune),
     Create(String),
     Import(PathBuf),
     Rename(String),
     Select(String),
     Delete,
 }
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutoTune {
+    profile: String,
+    backup: String,
+    console: String,
+    trees: u8,
+    settings: Values,
+}
+
+#[cfg(windows)]
+const AUTO_SETTINGS: &[&str] = &[
+    "frame_rate",
+    "upscaler",
+    "upscaler_mode",
+    "texture_detail",
+    "draw_scale",
+    "crowd_density",
+    "traffic_density",
+    "lod_scale",
+    "ray_reconstruction",
+    "neural_rendering",
+];
 
 const MAX_PROFILE_BYTES: u64 = 256 * 1024;
 const TRIGGER_STRENGTHS: &[&str] = &["strong", "medium", "weak", "off"];
@@ -330,6 +357,43 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
     };
     config.profiles.remove("Default");
     let selected = match action {
+        #[cfg(windows)]
+        Action::AutoTune(plan) => {
+            let profile = available_name(&config, &plan.profile)?;
+            let backup = if config.active_profile == "Default" {
+                let name = available_name(&config, &plan.backup)?;
+                ensure!(profile.to_lowercase() != name.to_lowercase(), "profile-duplicate");
+                Some(name.to_owned())
+            } else {
+                ensure!(plan.backup == config.active_profile, "profile-duplicate");
+                None
+            };
+            ensure!(
+                config::CONSOLES.contains(&plan.console.as_str())
+                    && matches!(plan.trees, 1 | 2)
+                    && plan.settings.keys().all(|key| AUTO_SETTINGS.contains(&key.as_str())),
+                "invalid-profile"
+            );
+            // Default normally resets to factory settings. Give its current
+            // state a name so switch saves it just like any other profile.
+            if let Some(name) = backup {
+                config.active_profile = name;
+            }
+            switch(&mut config, profile.to_owned());
+            let mut settings = values.clone();
+            settings.extend(plan.settings);
+            Some(SettingsProfile {
+                launch: LaunchOptions {
+                    performance_profile: "balanced".into(),
+                    subrender_workers: 0,
+                    forecast_pipelines: true,
+                    console: plan.console,
+                    tree_lod: plan.trees,
+                    ..config.launch.portable()
+                },
+                settings,
+            })
+        }
         Action::Import(path) => {
             let imported = read_profile(&path)?;
             let cleaned: String = imported.name.chars().filter(|c| !c.is_control()).collect();
@@ -469,6 +533,106 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn auto_plan() -> Value {
+        serde_json::json!({"kind": "auto_tune", "name": {
+            "profile": "Auto 30", "backup": "Before auto", "console": "series-s", "trees": 1,
+            "settings": {
+                "frame_rate": "30", "upscaler": "fsr", "upscaler_mode": "quality",
+                "texture_detail": "1 level down", "draw_scale": "90%",
+                "crowd_density": "75%", "traffic_density": "85%", "lod_scale": "1",
+                "ray_reconstruction": "off", "neural_rendering": "off"
+            }
+        }})
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_tune_preserves_unrelated_settings_and_restores_the_previous_profile() {
+        for (active, previous) in [("Default", "Before auto"), ("My settings", "My settings")] {
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path();
+            let mut config = Config::default();
+            config.paths.data_dir = base.join("data");
+            config.active_profile = active.into();
+            config.launch.performance_profile = "smooth".into();
+            config.launch.console = "series-x".into();
+            config.launch.forecast_pipelines = false;
+            config.launch.subrender_workers = 6;
+            config.launch.tree_lod = 3;
+            config.launch.auto_minimize = false;
+            config.launch.vsync = true;
+            let original = config.launch.clone();
+            let path = settings::path(&config.paths.data_dir);
+            let ini = "[picture]\nframe_rate = 60\nframe_warp = on\ncustom = keep\n";
+            settings::atomic_write(&path, ini.as_bytes()).unwrap();
+
+            let mut plan = auto_plan();
+            plan["name"]["backup"] = previous.into();
+            let mut expected = settings::parse(ini);
+            expected.extend(serde_json::from_value::<Values>(plan["name"]["settings"].clone()).unwrap());
+            let (tuned, values) = edit(base, config, serde_json::from_value(plan).unwrap()).unwrap();
+            assert_eq!(tuned.active_profile, "Auto 30");
+            assert_eq!(tuned.profiles.len(), 1);
+            assert_eq!(tuned.profiles[previous].launch, original.portable());
+            assert_eq!(values, expected);
+            assert_eq!(tuned.launch, LaunchOptions {
+                performance_profile: "balanced".into(),
+                subrender_workers: 0,
+                forecast_pipelines: true,
+                console: "series-s".into(),
+                tree_lod: 1,
+                ..original.clone()
+            });
+            let (restored, values) = edit(
+                base, Config::load(base).unwrap(), Action::Select(previous.into()),
+            ).unwrap();
+            assert_eq!(restored.launch, original);
+            assert_eq!(values, settings::parse(ini));
+            assert!(fs::read_to_string(path).unwrap().contains("custom = keep"));
+            assert_eq!(restored.profiles["Auto 30"].settings, expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_tune_rejects_collisions_and_invalid_changes_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.profiles.insert("Saved".into(), SettingsProfile::default());
+        config.paths.data_dir = base.join("data");
+        let path = settings::path(&config.paths.data_dir);
+        let ini = b"[picture]\nframe_rate = 60\n";
+        settings::atomic_write(&path, ini).unwrap();
+        config.save(base).unwrap();
+        for (key, value) in [
+            ("profile", serde_json::json!("  SAVED ")),
+            ("backup", serde_json::json!("saved")),
+            ("backup", serde_json::json!(" auto 30 ")),
+            ("profile", serde_json::json!("Default")),
+            ("backup", serde_json::json!("   ")),
+            ("trees", serde_json::json!(3)),
+            ("console", serde_json::json!("unknown")),
+            ("settings", serde_json::json!({"frame_rate": "31"})),
+            ("settings", serde_json::json!({"motion_blur": "on"})),
+        ] {
+            let mut plan = auto_plan();
+            plan["name"][key] = value;
+            assert!(edit(base, config.clone(), serde_json::from_value(plan).unwrap()).is_err());
+            assert_eq!(Config::read_saved(base).unwrap().unwrap(), config);
+            assert_eq!(fs::read(&path).unwrap(), ini);
+        }
+        let mut named = config.clone();
+        named.active_profile = "Current".into();
+        assert!(edit(base, named, serde_json::from_value(auto_plan()).unwrap()).is_err());
+        // A failed config write after the settings replacement must roll back both.
+        let bad = base.join("launcher-config.json");
+        assert!(edit(&bad, config.clone(), serde_json::from_value(auto_plan()).unwrap()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), ini);
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), config);
+    }
 
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {

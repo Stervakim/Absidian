@@ -135,20 +135,23 @@ fn adapter_facts(
 
 #[cfg(windows)]
 pub(crate) fn facts() -> Facts {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let fit = |card: &super::hardware::Adapter| super::dxr::host_fit((card.luid.LowPart, card.luid.HighPart));
     let mut facts = adapter_facts(super::hardware::adapters(), fit, live_hags);
-    // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
-    unsafe {
-        let mut memory = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        if GlobalMemoryStatusEx(&mut memory).is_ok() {
-            facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
-        }
+    if let Some(bytes) = ram_bytes() {
+        facts.ram_gb = bytes as f64 / (1u64 << 30) as f64;
     }
     facts
+}
+
+pub(super) fn ram_bytes() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.ok()?;
+    (memory.ullTotalPhys != 0).then_some(memory.ullTotalPhys)
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.

@@ -123,9 +123,12 @@ pub(crate) unsafe fn create(
         PipelineDesc::Stream(..) => "stream",
     };
     observe(crate::pipeline::pso_observer(), kind, name, mode, || {
+        let began = std::time::Instant::now();
         // SAFETY: the caller keeps the descriptor and its data live for
         // both the native guard and the direct call.
-        unsafe { create_inner(desc, Some(name), mode) }
+        let result = unsafe { create_inner(desc, Some(name), mode) };
+        crate::pipeline::latency::DRIVER.record(began.elapsed());
+        result
     })
 }
 

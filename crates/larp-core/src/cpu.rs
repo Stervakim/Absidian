@@ -424,6 +424,38 @@ pub fn tuning_enabled() -> bool {
     performance_profile().tune_cpu(std::env::var("LARP_CPU_PROFILE").ok().as_deref())
 }
 
+/// Shared gameplay budget. Only match the actual OS topology, never a
+/// proportional estimate made for an affinity-limited process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SixCore {
+    SingleThreaded,
+    Smt,
+}
+
+fn six_core_for(t: Topology, available: usize, profile: PerformanceProfile, enabled: bool) -> Option<SixCore> {
+    if !enabled || profile != PerformanceProfile::Balanced || !t.known
+        || t.logical != available || t.p_cores != 6 || t.e_cores != 0
+    {
+        return None;
+    }
+    match (t.logical, t.smt_cores) {
+        (6, 0) => Some(SixCore::SingleThreaded),
+        (12, 6) => Some(SixCore::Smt),
+        _ => None,
+    }
+}
+
+pub fn six_core() -> Option<SixCore> {
+    static MODE: OnceLock<Option<SixCore>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = six_core_for(os_topology()?, logical_processors(), performance_profile(), tuning_enabled());
+        if let Some(layout) = mode {
+            tracing::info!(?layout, "Absidian six-core gameplay budget");
+        }
+        mode
+    })
+}
+
 /// The worker counts for this CPU, or [`Tuning::generic`] with
 /// `LARP_CPU_PROFILE=off` (or `0`, `generic`).
 pub fn tuning() -> Tuning {
@@ -707,6 +739,31 @@ mod tests {
                 known: true,
             },
             simd: SimdTier::Avx2,
+        }
+    }
+
+    #[test]
+    fn six_core_requires_a_full_uniform_os_layout_and_balanced_auto() {
+        use PerformanceProfile::*;
+        for (smt, mode) in [(true, SixCore::Smt), (false, SixCore::SingleThreaded)] {
+            let t = cpu(Microarch::Zen3, 6, 0, smt).topology;
+            assert_eq!(six_core_for(t, t.logical, Balanced, true), Some(mode));
+            assert_eq!(six_core_for(t, t.logical, Balanced, false), None);
+            assert_eq!(six_core_for(t, t.logical - 1, Balanced, true), None);
+            for profile in [Stock, Adaptive, Smooth] {
+                assert_eq!(six_core_for(t, t.logical, profile, true), None);
+            }
+        }
+        for t in [
+            Topology::guessed(12, 2),
+            cpu(Microarch::AlderLake, 4, 4, true).topology,
+            cpu(Microarch::AlderLake, 6, 4, true).topology,
+            cpu(Microarch::Zen4, 8, 0, true).topology,
+            cpu(Microarch::Zen3, 12, 0, false).topology,
+            Topology { logical: 9, p_cores: 6, e_cores: 0, smt_cores: 3, known: true },
+        ] {
+            assert_eq!(six_core_for(t, t.logical, Balanced, true), None);
+            assert_eq!(six_core_for(t, 12, Balanced, true), None);
         }
     }
 
