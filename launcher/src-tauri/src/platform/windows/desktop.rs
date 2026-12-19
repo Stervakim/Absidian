@@ -35,7 +35,7 @@ fn show_window_error(error: &str) {
         let _ = MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("Absidian 0.2.1 Graphics"),
+            w!("Absidian 0.1.7"),
             MB_OK | MB_ICONERROR,
         );
     }

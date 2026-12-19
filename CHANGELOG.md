@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.1 Graphics (local DX12 test)
+## 0.1.7 (unreleased)
+
+Includes the DX12 graphics work tested as 0.2.1 Graphics. The build numbers below through 0.1.7 Graphics refer to internal tests.
 
 - Keep 0.2.0 CPU and 0.1.9 cache fixes. Default to 2× 3D tree range with stock 1× available.
 - Adapt PengVIn 9293224623de world detail profiles, separate lighting and shadow overrides, four independent gameplay camera angles and radar scale. Verify both local RT shadow filters in the DXIL pack.
@@ -26,7 +28,7 @@
 - Account for active heavy PSO compiles before admitting more background work.
 - Reuse compatible non-target texture pool gaps under pressure before requesting a new heap.
 
-## 0.1.7 Graphics
+## 0.1.7 Graphics (internal prototype)
 
 - Add an optional graphics profile with AF 16x, Auto-Soft, RCAS 30% and device-aware point mip filtering.
 

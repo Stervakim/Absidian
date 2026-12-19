@@ -305,7 +305,7 @@ test('rendering thread choices save numeric overrides and return to Auto', async
   }
 })
 
-test('Graphics 0.2.1 selects survive launch config edits and hide on an older backend', async () => {
+test('Absidian 0.1.7 graphics selects survive launch config edits and hide on an older backend', async () => {
   const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
     'handleLaunchInput', 'setLaunchOptionValue']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
