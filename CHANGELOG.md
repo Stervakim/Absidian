@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 CPU (local DX12 test)
+
+- Adapted [Finesse9x #4270](https://github.com/skuza-oss/vodka/pull/4270) for the existing Thin scheduler and adaptive refresh pool. A queue threshold can request an earlier boost. Heavy independent buffer copies go first, with bounded service for relay batches.
+- Adapted [Finesse9x #4268](https://github.com/skuza-oss/vodka/pull/4268) for verified 8-core, 16-thread systems. Limit the automatic DirectStorage pool to four primary and two overflow workers within the existing memory budget.
+- Adapted [lixonik #2864](https://github.com/skuza-oss/vodka/pull/2864) for descriptor addresses cached within each binding and list.
+- Kept the 0.1.9 texture cache v2 and overlay fixes. The four CPU switches are runtime options. See ABSIDIAN.ru.md for the rollback settings.
+
 ## 0.1.9 DX12
 
 - Integrated the Windows DX12 CPU, streaming, memory and renderer changes from Vodka 0.8.1 on Absidian 0.1.8.

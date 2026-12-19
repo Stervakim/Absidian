@@ -570,6 +570,77 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; recycled view heap wrapper address, no title"]
+fn recycled_heap_address_invalidates_cached_tables_and_retains_new_buffers() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let mut heap_a = crate::descriptor::test_view_heap();
+    let heap_b = crate::descriptor::test_view_heap();
+    let mut state = Box::<State>::default();
+
+    let a_ptr: This = std::ptr::from_ref(heap_a.as_ref()).cast();
+    state.set_heaps(&[a_ptr]);
+    let old_strides_gpu = heap_a.host().unwrap().strides_gpu();
+    let old_shifts_gpu = heap_a.host().unwrap().shifts_gpu();
+    let old_strides_buf = heap_a.host().unwrap().strides_buffer().unwrap().clone();
+    let old_shifts_buf = heap_a.host().unwrap().shifts_buffer().unwrap().clone();
+    assert_eq!(state.heap_buffers(&list), old_strides_gpu);
+    assert_eq!(state.view_shifts(&list), old_shifts_gpu);
+
+    // Bind B without reading either table, then recycle the first wrapper in place.
+    state.set_heaps(&[std::ptr::from_ref(heap_b.as_ref()).cast()]);
+    *heap_a = *crate::descriptor::test_view_heap();
+    let recycled: This = std::ptr::from_ref(heap_a.as_ref()).cast();
+    assert_eq!(recycled, a_ptr);
+    state.set_heaps(&[recycled]);
+    let new_strides_gpu = heap_a.host().unwrap().strides_gpu();
+    let new_shifts_gpu = heap_a.host().unwrap().shifts_gpu();
+    assert_ne!(new_strides_gpu, old_strides_gpu);
+    assert_ne!(new_shifts_gpu, old_shifts_gpu);
+    assert_eq!(state.heap_buffers(&list), new_strides_gpu);
+    assert_eq!(state.view_shifts(&list), new_shifts_gpu);
+
+    assert!(list.kept_for_test(&old_strides_buf));
+    assert!(list.kept_for_test(&old_shifts_buf));
+    assert!(list.kept_for_test(heap_a.host().unwrap().strides_buffer().unwrap()));
+    assert!(list.kept_for_test(heap_a.host().unwrap().shifts_buffer().unwrap()));
+
+    state.settle_before_close(&list);
+    list.close();
+    list.release();
+    assert!(!list.kept_for_test(&old_strides_buf));
+    assert!(!list.kept_for_test(&old_shifts_buf));
+    assert!(!list.kept_for_test(heap_a.host().unwrap().strides_buffer().unwrap()));
+    assert!(!list.kept_for_test(heap_a.host().unwrap().shifts_buffer().unwrap()));
+}
+
+/// Adapted from lixonik/vodka 26ac59c (skuza-oss/vodka#2864).
+/// The list pins the resource, but the title can recycle the heap wrapper.
+/// A fast entry is valid only between calls to `State::set_heaps`.
+#[derive(Default, Clone, Copy)]
+struct HeapTable {
+    list: u64,
+    heaps: [usize; 2],
+    gpu: u64,
+}
+
+impl HeapTable {
+    #[inline]
+    fn cached(&self, list: u64, heaps: [usize; 2], fast: bool) -> Option<u64> {
+        (fast && self.list == list && self.heaps == heaps && self.gpu != 0).then_some(self.gpu)
+    }
+
+    /// The original path, when the shortcut is off, still deduplicates holds
+    /// by the actual GPU address after resolving the heap.
+    #[inline]
+    fn needs_hold(&mut self, list: u64, heaps: [usize; 2], gpu: u64) -> bool {
+        let held = self.list == list && self.gpu == gpu;
+        *self = Self { list, heaps, gpu };
+        !held
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -653,10 +724,8 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// Last resolved stride and shift tables, respectively.
+    heap_tables: [HeapTable; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -820,6 +889,7 @@ pub(crate) struct State {
 /// Process-invariant runtime optimization flags cached directly on [`State`].
 #[derive(Clone, Copy)]
 struct DrawFlags {
+    heap_table_fast: bool,
     promoted_stage_cache: bool,
     bundle_record_cache: bool,
     bundle_runs: bool,
@@ -834,7 +904,13 @@ impl Default for DrawFlags {
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HEAP_TABLE_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
+            heap_table_fast: *HEAP_TABLE_FAST.get_or_init(|| {
+                let enabled = opt_flag("LARP_HEAP_TABLE_FAST");
+                tracing::info!(enabled, "descriptor table address cache (LARP_HEAP_TABLE_FAST)");
+                enabled
+            }),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
             bundle_runs: *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS")),
@@ -6044,7 +6120,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = Default::default();
         dynamic.reuse();
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
@@ -6370,6 +6446,11 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        // Even a rebind at the same address may refer to a new heap, notably
+        // in direct recording where the title's wrapper is not retained.
+        if self.flags.heap_table_fast {
+            self.heap_tables = Default::default();
+        }
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -8129,6 +8210,10 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if let Some(gpu) = self.heap_tables[1].cached(id, self.heaps, self.flags.heap_table_fast) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -8137,11 +8222,9 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[1] == asked {
+        if !self.heap_tables[1].needs_hold(id, self.heaps, gpu) {
             return Some(gpu);
         }
-        self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -8163,6 +8246,10 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if let Some(gpu) = self.heap_tables[0].cached(id, self.heaps, self.flags.heap_table_fast) {
+            return Some(gpu);
+        }
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let heap = self
             .heaps
@@ -8172,11 +8259,9 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
+        if !self.heap_tables[0].needs_hold(id, self.heaps, gpu) {
             return Some(gpu);
         }
-        self.heap_tables[0] = asked;
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
@@ -16464,6 +16549,46 @@ mod tests {
             reset(&mut state);
             assert!(state.cbv_gpu_cache.is_empty());
             assert!(state.fed_srv_pad_cache.is_empty());
+        }
+    }
+
+    #[test]
+    fn heap_table_hit_needs_same_list_and_both_heaps() {
+        let mut table = HeapTable::default();
+        let heaps = [0x1000, 0x2000];
+        assert_eq!(table.cached(0, [0; 2], true), None);
+        assert!(table.needs_hold(7, heaps, 0x3000));
+        assert_eq!(table.cached(7, heaps, true), Some(0x3000));
+        assert_eq!(table.cached(8, heaps, true), None);
+        assert_eq!(table.cached(7, [0x1000, 0x4000], true), None);
+        assert_eq!(table.cached(7, [0x4000, 0x2000], true), None);
+        assert_eq!(table.cached(7, heaps, false), None);
+        assert!(!table.needs_hold(7, heaps, 0x3000));
+        assert!(table.needs_hold(7, heaps, 0x4000));
+        assert!(table.needs_hold(8, heaps, 0x4000));
+    }
+
+    #[test]
+    fn set_heaps_clears_cached_heap_tables() {
+        let mut state = Box::<State>::default();
+        state.flags.heap_table_fast = true;
+        let heaps = [0x1000, 0x2000];
+        for rebind in [true, false] {
+            state.heaps = heaps;
+            for (index, table) in state.heap_tables.iter_mut().enumerate() {
+                let gpu = 0x3000 + index as u64;
+                assert!(table.needs_hold(7, heaps, gpu));
+                assert_eq!(table.cached(7, heaps, true), Some(gpu));
+            }
+            if rebind {
+                state.set_heaps(&[]);
+            } else {
+                state.clear();
+            }
+            assert_eq!(state.heaps, [0; 2]);
+            for table in &state.heap_tables {
+                assert_eq!(table.cached(7, heaps, true), None);
+            }
         }
     }
 

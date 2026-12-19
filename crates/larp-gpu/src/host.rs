@@ -9830,8 +9830,7 @@ fn relay_worker() {
     };
     #[cfg(feature = "diagnostics")]
     crate::copystat::own_thread();
-    // Its merges spread over threads are counted apart from the submitting
-    // thread's refreshes and snapshots.
+    // Relay merges run on the background side of the shared refresh pool.
     crate::shadow::wide_behind();
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
@@ -17540,6 +17539,16 @@ impl HostList {
 /// title's threads.
 const WIDE_FROM: usize = 4;
 
+/// Both submit-side scheduling choices can be disabled together for comparison.
+pub(crate) fn wide_priority() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = default_enabled("LARP_WIDE_PRIORITY");
+        tracing::info!(on, "perf: prioritize submissions and large buffer refreshes (LARP_WIDE_PRIORITY)");
+        on
+    })
+}
+
 /// Since the last frame-rate line: flushes spread
 /// over threads, their wall time (us), their jobs (a copy each), the jobs'
 /// summed time, the longest job of each flush summed, and the time the
@@ -17746,7 +17755,7 @@ impl Batch {
                 let n = self.refreshes.len() as u64;
                 let items: Vec<_> = self.refreshes.drain(..).collect();
                 let times_work = times.clone();
-                crate::shadow::wide_refresh(items, estimate, move |gathered| {
+                crate::shadow::wide_copies(items, estimate, move |gathered| {
                     let at = std::time::Instant::now();
                     copy(gathered);
                     let us = at.elapsed().as_micros() as u64;
@@ -17767,7 +17776,7 @@ impl Batch {
             #[cfg(not(feature = "diagnostics"))]
             {
                 let items: Vec<_> = self.refreshes.drain(..).collect();
-                crate::shadow::wide_refresh(items, estimate, copy);
+                crate::shadow::wide_copies(items, estimate, copy);
             }
             let copied = bytes.swap(0, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);

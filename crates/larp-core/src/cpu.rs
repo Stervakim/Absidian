@@ -419,12 +419,17 @@ pub fn profile() -> &'static CpuProfile {
     })
 }
 
+/// Shared opt-out for topology-dependent worker pool defaults.
+pub fn tuning_enabled() -> bool {
+    performance_profile().tune_cpu(std::env::var("LARP_CPU_PROFILE").ok().as_deref())
+}
+
 /// The worker counts for this CPU, or [`Tuning::generic`] with
 /// `LARP_CPU_PROFILE=off` (or `0`, `generic`).
 pub fn tuning() -> Tuning {
     static TUNING: OnceLock<Tuning> = OnceLock::new();
     *TUNING.get_or_init(|| {
-        let enabled = performance_profile().tune_cpu(std::env::var("LARP_CPU_PROFILE").ok().as_deref());
+        let enabled = tuning_enabled();
         let p = profile();
         let counts = if enabled { p.tuning() } else { Tuning::generic(p.topology.logical) };
         tracing::info!(enabled, tuning = ?counts, "CPU worker defaults before device and RAM limits");

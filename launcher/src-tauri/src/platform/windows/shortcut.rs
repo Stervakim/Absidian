@@ -31,9 +31,9 @@ use ::windows::{
 };
 use anyhow::{Context, Result, ensure};
 
-pub(crate) const NAME: &str = "Absidian 0.1.9 DX12.lnk";
-pub(crate) const ALTERNATE: Option<&str> = Some("Absidian 0.1.9 DX12 (quick play).lnk");
-const PLAY: &str = "Play Absidian 0.1.9 DX12";
+pub(crate) const NAME: &str = "Absidian 0.2.0 CPU.lnk";
+pub(crate) const ALTERNATE: Option<&str> = Some("Absidian 0.2.0 CPU (quick play).lnk");
+const PLAY: &str = "Play Absidian 0.2.0 CPU";
 
 fn with_link<T>(action: impl FnOnce(&IShellLinkW, &IPersistFile) -> Result<T>) -> Result<T> {
     struct Apartment;

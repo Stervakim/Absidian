@@ -485,15 +485,14 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        let wake = {
-            let mut ready = held(&READY);
+        let wake = READY.edit(|ready| {
             if recording.required.load(Acquire) {
                 ready.queue.push_front(recording.clone());
             } else {
                 ready.queue.push_back(recording.clone());
             }
             ready.idle != 0
-        };
+        });
         if wake {
             WORK.notify_one();
         }
@@ -644,8 +643,54 @@ impl ReadyQueue {
     }
 }
 
+// Adapted from Finesse9x/vodka #4270. Only the threshold matters to
+// priority policy. Never use this hint to admit a worker, park it or wake it.
+const BACKLOG_THRESHOLD: usize = 4;
+
+// Keep the read-mostly hint off the queue mutex's cache line.
+#[repr(align(64))]
+struct ReadyBacklog(AtomicBool);
+
+struct ReadyPool {
+    state: Mutex<ReadyQueue>,
+    backlog: ReadyBacklog,
+}
+
+impl ReadyPool {
+    #[cfg(test)]
+    fn new(ready: ReadyQueue) -> Self {
+        let backlog = ReadyBacklog(AtomicBool::new(ready.queue.len() >= BACKLOG_THRESHOLD));
+        Self { state: Mutex::new(ready), backlog }
+    }
+
+    // All writers serialize under state. Only publish threshold crossings;
+    // a batch promotion may pop and reinsert dozens of entries in one edit.
+    fn publish(&self, ready: &ReadyQueue) {
+        let backlog = ready.queue.len() >= BACKLOG_THRESHOLD;
+        if self.backlog.0.load(Relaxed) != backlog {
+            self.backlog.0.store(backlog, Relaxed);
+        }
+    }
+
+    fn edit<T>(&self, change: impl FnOnce(&mut ReadyQueue) -> T) -> T {
+        let mut ready = held(&self.state);
+        let result = change(&mut ready);
+        self.publish(&ready);
+        result
+    }
+
+    // Don't compete with streaming for a speculative boost. Already blocked
+    // submitters still use the existing donation and reserved-slot rules.
+    fn boost_for_backlog(&self, enabled: bool, pressure: impl FnOnce() -> Pressure) -> bool {
+        enabled && self.backlog.0.load(Relaxed) && pressure() == Pressure::Calm
+    }
+}
+
 /// Recordings with words to translate, waiting for a thread.
-static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
+static READY: ReadyPool = ReadyPool {
+    state: Mutex::new(ReadyQueue::new()),
+    backlog: ReadyBacklog(AtomicBool::new(false)),
+};
 static WORK: Condvar = Condvar::new();
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
@@ -894,6 +939,11 @@ impl Drop for DetileQueued {
             bus.pressure();
         }
     }
+}
+
+fn backlog_boost() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_BACKLOG_BOOST").ok().as_deref()))
 }
 
 fn early_priority() -> bool {
@@ -1702,14 +1752,11 @@ impl Recording {
     /// Takes it out of [`READY`] if no thread has taken it yet: the caller
     /// translates it ([`Self::run`]).
     fn claim(self: &Arc<Self>) -> bool {
-        let mut ready = held(&READY);
-        match ready.queue.iter().position(|r| Arc::ptr_eq(r, self)) {
-            Some(i) => {
-                ready.queue.remove(i);
-                true
-            }
-            None => false,
-        }
+        READY.edit(|ready| {
+            let Some(i) = ready.queue.iter().position(|r| Arc::ptr_eq(r, self)) else { return false };
+            ready.queue.remove(i);
+            true
+        })
     }
 
     /// Waits until the chunks handed over so far are translated (and with
@@ -1781,6 +1828,7 @@ impl Recording {
         let slot = active.as_ref().map(|worker| worker.slot);
         let mode = priority_mode();
         let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
+        let boost_on_backlog = demand_prio && backlog_boost();
         let active_epoch = slot.map(|s| (s, WORKER_SLOTS[s].begin_recording()));
         let _owner_guard = active_epoch.map(|(s, ep)| {
             let token = pack_owner(s, ep);
@@ -1854,13 +1902,14 @@ impl Recording {
                         {
                             let limit = background_limit(threads(), stream_pressure());
                             if ACTIVE_WORKERS.load(Acquire) > limit
-                                && let Ok(mut ready) = READY.try_lock()
+                                && let Ok(mut ready) = READY.state.try_lock()
                                 && active.yield_excess(limit)
                             {
                                 if let Some(t) = inner.trace_mut() {
                                     t.queued = Some(std::time::Instant::now());
                                 }
                                 ready.queue.push_back(self.clone());
+                                READY.publish(&ready);
                                 return None;
                             }
                         }
@@ -1870,7 +1919,7 @@ impl Recording {
                             && !self.required.load(Acquire)
                             && inner.has_pending()
                             && !wake
-                            && let Ok(mut ready) = READY.try_lock()
+                            && let Ok(mut ready) = READY.state.try_lock()
                             && let Some(next) = handoff(&mut ready.queue, self, by_size)
                         {
                             // Exchange one active recording for one queued one.
@@ -1928,14 +1977,19 @@ impl Recording {
                 let slot = &WORKER_SLOTS[s];
                 let required = self.required.load(Acquire);
                 let waiting = self.waiters.load(Acquire) != 0;
+                let backlog = !waiting && READY.boost_for_backlog(boost_on_backlog, stream_pressure);
                 if slot.is_boosted() {
-                    if demand_prio && should_demote(required, waiting) {
+                    if demand_prio && should_demote(required, waiting) && !backlog {
                         slot.ensure_normal();
                     } else {
                         let limit = boost_limit(stream_pressure(), waiting);
                         slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
                     }
-                } else if mode == PriorityMode::AboveNormal || waiting || required && SUBMITTING.load(Acquire) != 0 {
+                } else if mode == PriorityMode::AboveNormal
+                    || waiting
+                    || backlog
+                    || required && SUBMITTING.load(Acquire) != 0
+                {
                     slot.boost_if_epoch(ep, true, waiting);
                 }
             }
@@ -2070,6 +2124,7 @@ pub(super) fn priority() -> i32 {
 fn start() {
     let n = threads();
     let prio_mode = priority_mode();
+    let boost_on_backlog = prio_mode == PriorityMode::Demand && backlog_boost();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
     for i in 0..n {
@@ -2090,13 +2145,14 @@ fn start() {
                 .then(|| WORKER_SLOTS[slot].register_current_thread());
             loop {
                 let (mut recording, mut active) = {
-                    let mut ready = held(&READY);
+                    let mut ready = held(&READY.state);
                     let mut tried_restore = false;
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
                             && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
+                            READY.publish(&ready);
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
                             break (r, ActiveWorker::admit(slot));
@@ -2107,7 +2163,7 @@ fn start() {
                             drop(ready);
                             WORKER_SLOTS[slot].ensure_normal();
                             tried_restore = true;
-                            ready = held(&READY);
+                            ready = held(&READY.state);
                             continue;
                         }
                         ready.idle += 1;
@@ -2125,6 +2181,7 @@ fn start() {
                     if prio_mode == PriorityMode::Demand
                         && WORKER_SLOTS[slot].is_boosted()
                         && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
+                        && !READY.boost_for_backlog(boost_on_backlog, stream_pressure)
                     {
                         WORKER_SLOTS[slot].ensure_normal();
                     }
@@ -2146,6 +2203,7 @@ fn start() {
         profile = ?performance_profile(),
         boost = prio_mode.peak_priority(),
         early_priority = early_priority(),
+        backlog_boost = boost_on_backlog,
         largest_first = by_size,
         thin_cost = cost_enabled(),
         chunk_words = chunk(),
@@ -2273,24 +2331,25 @@ fn dispatch_promoted(
 
 fn promote_pending(
     pending: &mut [Arc<Recording>],
-    queue: &Mutex<ReadyQueue>,
+    queue: &ReadyPool,
     by_size: bool,
     threshold: Option<u64>,
     workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     let threshold = threshold.filter(|_| by_size);
     if let [only] = pending {
-        let mut ready = held(queue);
-        let first = if only.done() {
-            None
-        } else {
-            ready.queue.iter().position(|r| Arc::ptr_eq(r, only)).and_then(|i| ready.queue.remove(i))
-        };
-        if workers_first && let Some(rec) = first {
-            ready.queue.push_front(rec);
-            return (None, ready.idle.min(1));
-        }
-        return (first, 0);
+        return queue.edit(|ready| {
+            let first = if only.done() {
+                None
+            } else {
+                ready.queue.iter().position(|r| Arc::ptr_eq(r, only)).and_then(|i| ready.queue.remove(i))
+            };
+            if workers_first && let Some(rec) = first {
+                ready.queue.push_front(rec);
+                return (None, ready.idle.min(1));
+            }
+            (first, 0)
+        });
     }
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         if pending.len() < RANKED_PROMOTION {
@@ -2319,33 +2378,35 @@ fn promote_pending(
             ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
         }
         let mut slots = vec![None; pending.len()];
-        let mut ready = held(queue);
-        for _ in 0..ready.queue.len() {
-            let rec = ready.queue.pop_front().unwrap();
-            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
-                && !rec.done() && slots[rank].is_none()
-            {
-                slots[rank] = Some(rec);
-            } else {
-                ready.queue.push_back(rec);
+        return queue.edit(|ready| {
+            for _ in 0..ready.queue.len() {
+                let rec = ready.queue.pop_front().unwrap();
+                if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+                    && !rec.done() && slots[rank].is_none()
+                {
+                    slots[rank] = Some(rec);
+                } else {
+                    ready.queue.push_back(rec);
+                }
             }
-        }
-        return dispatch_promoted(slots.iter_mut().filter_map(Option::take), &mut ready, threshold, workers_first);
+            dispatch_promoted(slots.iter_mut().filter_map(Option::take), ready, threshold, workers_first)
+        });
     }
     let mut promoted = PromotionBuffer::new();
-    let mut ready = held(queue);
-    if ready.queue.is_empty() {
-        return (None, 0);
-    }
-    for rec in pending {
-        if !rec.done()
-            && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-            && let Some(r) = ready.queue.remove(pos)
-        {
-            promoted.push(r);
+    queue.edit(|ready| {
+        if ready.queue.is_empty() {
+            return (None, 0);
         }
-    }
-    dispatch_promoted(promoted.into_iter(), &mut ready, threshold, workers_first)
+        for rec in pending {
+            if !rec.done()
+                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                && let Some(r) = ready.queue.remove(pos)
+            {
+                promoted.push(r);
+            }
+        }
+        dispatch_promoted(promoted.into_iter(), ready, threshold, workers_first)
+    })
 }
 
 // Promotion left this batch's unclaimed jobs at the head. Other
@@ -2608,8 +2669,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> S
                 continue;
             }
             if check_ready {
-                let claimed = {
-                    let mut ready = held(&READY);
+                let claimed = READY.edit(|ready| {
                     // Retry after a completion if workers are still waking.
                     // With no queued work, only a timed-out wait needs a rescan.
                     check_ready = smallest && !ready.queue.is_empty();
@@ -2617,7 +2677,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> S
                         &mut ready.queue, &pending, smallest,
                         ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
                     )
-                };
+                });
                 if let Some(rec) = claimed {
                     check_ready = true;
                     run_inline(rec);
@@ -4134,6 +4194,7 @@ mod scheduler_tests {
     #[test]
     fn runtime_rollbacks_default_on_and_honor_the_process_environment() {
         for (key, actual) in [
+            ("LARP_THIN_BACKLOG_BOOST", backlog_boost()),
             ("LARP_THIN_BOOST_CAP_STREAMING", streaming_boost_cap()),
             ("LARP_THIN_STEAL_SMALLEST", steal_smallest()),
             ("LARP_THIN_PREFIX_FLUSH", prefix_flush()),
@@ -4142,6 +4203,47 @@ mod scheduler_tests {
             assert_eq!(actual, default_on_flag(value.as_deref()), "{key}");
             assert!(default_on_flag(None));
             assert!(!default_on_flag(Some("0")));
+        }
+    }
+
+    #[test]
+    fn backlog_boost_obeys_threshold_rollback_and_streaming_pressure() {
+        let pool = ReadyPool::new(ReadyQueue::new());
+        pool.edit(|q| q.queue.extend((0..3).map(|_| job(false))));
+        assert!(!pool.boost_for_backlog(true, || unreachable!()));
+        pool.edit(|q| q.queue.push_back(job(false)));
+        assert!(pool.boost_for_backlog(true, || Pressure::Calm));
+        assert!(!pool.boost_for_backlog(false, || unreachable!()));
+        for pressure in [Pressure::BoostOnly, Pressure::Active, Pressure::Critical] {
+            assert!(!pool.boost_for_backlog(true, || pressure));
+        }
+        let mut ready = held(&pool.state);
+        let rec = take_ready(&mut ready.queue, false, false).unwrap();
+        pool.publish(&ready);
+        assert!(!pool.boost_for_backlog(true, || Pressure::Calm));
+        ready.queue.push_back(rec);
+        pool.publish(&ready);
+        assert!(pool.boost_for_backlog(true, || Pressure::Calm));
+    }
+
+    #[test]
+    fn backlog_hint_tracks_single_short_and_ranked_promotions_and_inline_claims() {
+        for count in [1, 3, RANKED_PROMOTION, RANKED_PROMOTION + 1] {
+            for workers_first in [true, false] {
+                // Exactly four queued jobs. The rest of a large batch already
+                // have owners, so taking even one job crosses the threshold.
+                let jobs: Vec<_> = (0..count.max(4)).map(|_| job(true)).collect();
+                let pool = ReadyPool::new(ReadyQueue { queue: jobs[..4].iter().cloned().collect(), idle: 1 });
+                let mut pending = jobs[..count].to_vec();
+                let (inline, _) = promote_pending(&mut pending, &pool, true, None, workers_first);
+                assert_eq!(inline.is_none(), workers_first);
+                assert_eq!(pool.boost_for_backlog(true, || Pressure::Calm), workers_first);
+                if workers_first {
+                    let claim = pool.edit(|q| claim_pending(&mut q.queue, &pending, true, 1, 1));
+                    assert!(claim.is_some());
+                    assert!(!pool.boost_for_backlog(true, || Pressure::Calm));
+                }
+            }
         }
     }
 
@@ -4458,11 +4560,11 @@ mod scheduler_tests {
         assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &copy));
         assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &small));
         let mut pending = [big.clone(), small.clone()];
-        let ready = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 1 });
+        let ready = ReadyPool::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 1 });
         let (first, wake) = promote_pending(&mut pending, &ready, true, None, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &small));
         assert_eq!(wake, 1);
-        assert!(Arc::ptr_eq(&held(&ready).queue[0], &big));
+        assert!(Arc::ptr_eq(&held(&ready.state).queue[0], &big));
         small.translated_words.store(320, Relaxed);
         assert_eq!(small.remaining_work(), 100);
         assert!(work_key(&small, true) < work_key(&big, true));
@@ -4481,13 +4583,13 @@ mod scheduler_tests {
                     r.handed_words.store(if i == 0 { size } else { 512 }, Release);
                     r
                 }).collect::<Vec<_>>();
-                let queue = Mutex::new(ReadyQueue { queue: pending.iter().cloned().collect(), idle });
+                let queue = ReadyPool::new(ReadyQueue { queue: pending.iter().cloned().collect(), idle });
                 let mut expected = pending.clone();
                 if count > 1 && swap { expected.swap(0, 1); }
                 let (inline, wake) = promote_pending(&mut pending, &queue, rank, Some(768), false);
                 assert!(Arc::ptr_eq(&inline.unwrap(), &expected[0]));
                 assert_eq!(wake, idle.min(count - 1));
-                let ready = held(&queue);
+                let ready = held(&queue.state);
                 assert_eq!(ready.queue.len(), count - 1);
                 for (got, want) in ready.queue.iter().zip(&expected[1..]) {
                     assert!(Arc::ptr_eq(got, want));
@@ -4512,7 +4614,7 @@ mod scheduler_tests {
             for r in expected {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
-            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
+            let queue = ReadyPool::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, None, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
@@ -4568,20 +4670,22 @@ mod scheduler_tests {
         let wanted = job(true);
         let other = job(false);
         let mut pending = [wanted.clone()];
-        let queue = Mutex::new(ReadyQueue {
+        let queue = ReadyPool::new(ReadyQueue {
             queue: VecDeque::from([other.clone(), wanted.clone()]),
             idle: 1,
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true, None, true);
         assert!(first.is_none());
         assert_eq!(wake, 1);
-        let ready = &mut held(&queue).queue;
-        assert!(Arc::ptr_eq(&ready[0], &wanted));
-        assert!(claim_pending(ready, &pending, true, 0, 1).is_none());
-        assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 0, 0).unwrap(), &wanted));
-        assert!(claim_pending(ready, &pending, true, 0, 0).is_none());
-        assert_eq!(ready.len(), 1);
-        assert!(Arc::ptr_eq(&ready[0], &other));
+        queue.edit(|q| {
+            let ready = &mut q.queue;
+            assert!(Arc::ptr_eq(&ready[0], &wanted));
+            assert!(claim_pending(ready, &pending, true, 0, 1).is_none());
+            assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 0, 0).unwrap(), &wanted));
+            assert!(claim_pending(ready, &pending, true, 0, 0).is_none());
+            assert_eq!(ready.len(), 1);
+            assert!(Arc::ptr_eq(&ready[0], &other));
+        });
     }
 
     #[test]
@@ -4595,21 +4699,23 @@ mod scheduler_tests {
             let mut pending = jobs.clone();
             pending.push(jobs[0].clone());
             let other = job(false);
-            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
-            held(&queue).queue.push_front(other.clone());
+            let queue = ReadyPool::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
+            queue.edit(|ready| ready.queue.push_front(other.clone()));
             let (first, wake) = promote_pending(&mut pending, &queue, true, None, true);
             assert!(first.is_none());
             assert_eq!(wake, n);
-            let ready = &mut held(&queue).queue;
-            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
-            assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
-            for expected in &jobs[..2] {
-                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
-            }
-            // Even if every spawn failed, the submitter makes progress.
-            while claim_pending(ready, &pending, true, 0, 0).is_some() {}
-            assert_eq!(ready.len(), 1);
-            assert!(Arc::ptr_eq(&ready[0], &other));
+            queue.edit(|q| {
+                let ready = &mut q.queue;
+                assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+                assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
+                for expected in &jobs[..2] {
+                    assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
+                }
+                // Even if every spawn failed, the submitter makes progress.
+                while claim_pending(ready, &pending, true, 0, 0).is_some() {}
+                assert_eq!(ready.len(), 1);
+                assert!(Arc::ptr_eq(&ready[0], &other));
+            });
         }
     }
 
@@ -4650,7 +4756,7 @@ mod scheduler_tests {
         let slots = [small.clone(), big.clone(), running.clone(), tie.clone(), big.clone()];
         for by_size in [false, true] {
             let mut pending = slots.clone();
-            let queue = Mutex::new(ReadyQueue {
+            let queue = ReadyPool::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
@@ -4659,7 +4765,7 @@ mod scheduler_tests {
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
             assert!(Arc::ptr_eq(&first, expected[0]));
-            let ready = held(&queue);
+            let ready = held(&queue.state);
             assert_eq!(ready.queue.len(), 3);
             assert!(Arc::ptr_eq(&ready.queue[0], expected[1]));
             assert!(Arc::ptr_eq(&ready.queue[1], expected[2]));
@@ -4693,14 +4799,14 @@ mod scheduler_tests {
         let mut pending: PromotionBuffer = (1..RANKED_PROMOTION).map(|_| job(true)).collect();
         assert!(!pending.spilled());
         let expected = pending.clone();
-        let queue = Mutex::new(ReadyQueue {
+        let queue = ReadyPool::new(ReadyQueue {
             queue: pending.iter().rev().cloned().collect(),
             idle: RANKED_PROMOTION,
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true, None, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &expected[0]));
         assert_eq!(wake, expected.len() - 1);
-        assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(expected[1..].iter().map(Arc::as_ptr)));
+        assert!(held(&queue.state).queue.iter().map(Arc::as_ptr).eq(expected[1..].iter().map(Arc::as_ptr)));
     }
 
     #[test]
@@ -4722,7 +4828,7 @@ mod scheduler_tests {
                     let mut pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
                     let mut expected = VecDeque::from(jobs[8..].to_vec());
                     expected.rotate_left(random() % 60);
-                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle });
+                    let queue = ReadyPool::new(ReadyQueue { queue: expected.clone(), idle });
                     let mut sorted = pending.clone();
                     sorted.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
                     let mut hits = VecDeque::new();
@@ -4735,7 +4841,7 @@ mod scheduler_tests {
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
-                    assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(hits.iter().map(Arc::as_ptr)));
+                    assert!(held(&queue.state).queue.iter().map(Arc::as_ptr).eq(hits.iter().map(Arc::as_ptr)));
                 }
             }
         }
@@ -4744,7 +4850,7 @@ mod scheduler_tests {
     #[test]
     fn racing_promotions_and_worker_claim_each_entry_once() {
         let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
-        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let queue = ReadyPool::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
         let gate = std::sync::Barrier::new(3);
         let mut claims = std::thread::scope(|scope| {
             let submit = || {
@@ -4755,10 +4861,12 @@ mod scheduler_tests {
             let a = scope.spawn(submit);
             let b = scope.spawn(submit);
             gate.wait();
-            let worker = held(&queue).queue.pop_front().unwrap();
+            let worker = queue.edit(|ready| ready.queue.pop_front().unwrap());
             vec![worker, a.join().unwrap(), b.join().unwrap()]
         });
-        claims.extend(held(&queue).queue.drain(..));
+        assert!(queue.backlog.0.load(Relaxed));
+        queue.edit(|ready| claims.extend(ready.queue.drain(..)));
+        assert!(!queue.backlog.0.load(Relaxed));
         assert_eq!(claims.len(), jobs.len());
         assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
     }
@@ -4775,7 +4883,7 @@ mod scheduler_tests {
         multi_chunk.translated_words.store(384, Release); // 716 remaining > 360 > 4
 
         let mut pending = [tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()];
-        let queue = Mutex::new(ReadyQueue {
+        let queue = ReadyPool::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
@@ -4783,7 +4891,7 @@ mod scheduler_tests {
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
-        let ready = held(&queue);
+        let ready = held(&queue.state);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
     }
@@ -5453,7 +5561,7 @@ mod elision_tests {
         assert!(rec.done() && held(&rec.inner).closed);
         assert!(empty_lists_elided() > before);
         assert_eq!(rec.handed.load(Acquire), 0);
-        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &rec)));
+        assert!(!held(&READY.state).queue.iter().any(|r| Arc::ptr_eq(r, &rec)));
         assert!(rec.back().is_null() && host_list(this).is_none());
         assert_eq!(object::add_ref(&pipeline), 1, "initial pipeline still pinned");
         object::release(&pipeline);

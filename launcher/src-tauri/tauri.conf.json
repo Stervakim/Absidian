@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Absidian 0.1.9 DX12",
-  "version": "0.1.9",
+  "productName": "Absidian 0.2.0 CPU",
+  "version": "0.2.0",
   "identifier": "app.absidian.local076.ntc",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Absidian 0.1.9 DX12",
+      "title": "Absidian 0.2.0 CPU",
       "decorations": false,
       "width": 1040,
       "height": 700,

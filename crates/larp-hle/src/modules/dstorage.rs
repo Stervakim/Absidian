@@ -670,8 +670,41 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     }
 }
 
-/// Low-priority overflow workers on smaller non-hybrid CPUs (<=12 threads,
-/// e.g. 6C/12T) where `streaming_workers` caps primary workers to 2. They stay
+// Adapted from Finesse9x/vodka 15de8f4021b4 (PR #4268). Keep the original
+// RAM and affinity limits. Do not infer the physical cores from logical CPUs.
+fn balanced_streaming(asked: Option<&str>, auto: bool) -> bool {
+    match asked.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "false" | "no") => false,
+        Some("on" | "1" | "true" | "yes") => true,
+        _ => auto,
+    }
+}
+
+fn worker_pool(
+    ram: Option<u64>,
+    parallelism: usize,
+    ecores: usize,
+    explicit: Option<usize>,
+    topology: larp_core::cpu::Topology,
+    balance: bool,
+) -> (usize, usize) {
+    if let Some(n) = explicit {
+        return (n.clamp(1, 64), 0);
+    }
+    let base = dstorage_workers_for(ram, parallelism);
+    let primary = if balance
+        && parallelism == 16 && ecores == 0
+        && topology.known && topology.logical == 16 && topology.p_cores == 8
+        && topology.smt_cores == 8 && topology.e_cores == 0
+    {
+        base.min(4)
+    } else {
+        streaming_workers(base, parallelism, ecores)
+    };
+    (primary, burst_workers_for(base, primary, ecores))
+}
+
+/// Low-priority overflow workers on shared cores. They stay
 /// asleep during light streaming and only assist during
 /// cold-driving bursts or when High/Realtime lanes wait behind busy primaries.
 fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
@@ -741,17 +774,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
-        let (workers, burst) = match explicit {
-            Some(n) => (n.clamp(1, 64), 0),
-            None => {
-                let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                let primary = streaming_workers(base, parallelism, ecores);
-                (primary, burst_workers_for(base, primary, ecores))
-            }
-        };
+        let balance = balanced_streaming(
+            std::env::var("LARP_DSTORAGE_4_PLUS_2").ok().as_deref(),
+            larp_core::cpu::tuning_enabled(),
+        );
+        let (workers, burst) = worker_pool(
+            total_ram_gib(), parallelism, ecores, explicit, larp_core::cpu::profile().topology, balance,
+        );
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
+            burst,
             ecores,
             explicit.is_some(),
         );
@@ -778,6 +811,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             requested = workers,
             burst = burst_started,
+            balance_8c_enabled = balance,
+            guard,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -834,8 +869,8 @@ enum ReadBoost {
 
 // The automatic shared-core pool alone needs a priority escape. Respect
 // configured worker counts and dedicated background placement.
-fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
-    !explicit && threads <= 12 && ecores == 0
+fn starvation_guard(value: Option<&str>, threads: usize, burst: usize, ecores: usize, explicit: bool) -> bool {
+    !explicit && (threads <= 12 || burst > 0) && ecores == 0
         && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
@@ -2374,7 +2409,58 @@ mod queue_tests {
     }
 
     #[test]
-    fn streaming_keeps_the_full_ram_tier_above_twelve_threads() {
+    fn balanced_pool_preserves_user_overrides_and_ram_limits() {
+        use larp_core::cpu::Topology;
+        let cpu = Topology { logical: 16, p_cores: 8, e_cores: 0, smt_cores: 8, known: true };
+        let pool = |ram, e, n, on| worker_pool(Some(ram), 16, e, n, cpu, on);
+        assert_eq!(pool(31, 0, None, true), (4, 2));
+        assert_eq!(pool(64, 0, None, true), (4, 2));
+        assert_eq!(pool(16, 0, None, true), (4, 0));
+        assert_eq!(pool(32, 0, Some(4), true), (4, 0));
+        assert_eq!(pool(32, 0, Some(0), true), (1, 0));
+        assert_eq!(pool(32, 0, Some(100), true), (64, 0));
+        assert_eq!(pool(32, 0, None, false), (12, 0));
+        assert_eq!(pool(32, 4, None, true), (4, 0));
+        assert_eq!(pool(32, 2, None, true), (12, 0));
+        for v in [" Off ", "FALSE", "0", "no"] {
+            assert!(!balanced_streaming(Some(v), true));
+        }
+        assert!(balanced_streaming(None, true));
+        assert!(!balanced_streaming(None, false));
+        assert!(balanced_streaming(Some("1"), false));
+    }
+
+    #[test]
+    fn balanced_pool_requires_verified_symmetric_eight_core_smt() {
+        use larp_core::cpu::Topology;
+        for t in [
+            Topology::guessed(16, 2),
+            Topology { logical: 16, p_cores: 16, e_cores: 0, smt_cores: 0, known: true },
+            Topology { logical: 16, p_cores: 6, e_cores: 4, smt_cores: 6, known: true },
+            Topology { logical: 24, p_cores: 12, e_cores: 0, smt_cores: 12, known: true },
+        ] {
+            assert_eq!(worker_pool(Some(32), t.logical, 0, None, t, true), (12, 0));
+        }
+        assert_eq!(worker_pool(Some(32), 12, 0, None, Topology::guessed(12, 2), true), (2, 2));
+    }
+
+    #[test]
+    fn automatic_pool_fits_this_host_and_preserves_a_primary() {
+        let topology = larp_core::cpu::profile().topology;
+        let logical = topology.logical;
+        let ram = total_ram_gib();
+        let background = crate::modules::placement::background_ecores_count();
+        let baseline = worker_pool(ram, logical, background, None, topology, false);
+        let balanced = worker_pool(ram, logical, background, None, topology, true);
+        eprintln!("DirectStorage {topology:?} RAM_GiB={ram:?} background={background} baseline={baseline:?} balanced={balanced:?}");
+        for (primary, burst) in [baseline, balanced] {
+            assert!(primary >= 1 && burst <= 2);
+            assert!(primary + burst <= dstorage_workers_for(ram, logical));
+        }
+    }
+
+    #[test]
+    fn streaming_baseline_keeps_the_full_ram_tier_above_twelve_threads() {
         let pool = |ram, threads, ecores| {
             let base = dstorage_workers_for(Some(ram), threads);
             let primary = streaming_workers(base, threads, ecores);
@@ -2599,14 +2685,17 @@ mod queue_tests {
 
     #[test]
     fn priority_guard_is_limited_to_the_automatic_shared_pool() {
-        assert!(starvation_guard(None, 12, 0, false));
-        assert!(starvation_guard(Some("1"), 8, 0, false));
+        assert!(starvation_guard(None, 12, 0, 0, false));
+        assert!(starvation_guard(Some("1"), 8, 0, 0, false));
         for off in ["0", " off ", "FALSE", "no"] {
-            assert!(!starvation_guard(Some(off), 12, 0, false));
+            assert!(!starvation_guard(Some(off), 12, 0, 0, false));
         }
-        assert!(!starvation_guard(None, 13, 0, false));
-        assert!(!starvation_guard(None, 12, 4, false));
-        assert!(!starvation_guard(None, 12, 0, true));
+        assert!(!starvation_guard(None, 13, 0, 0, false));
+        assert!(starvation_guard(None, 16, 2, 0, false));
+        assert!(!starvation_guard(Some("off"), 16, 2, 0, false));
+        assert!(!starvation_guard(None, 16, 0, 0, false));
+        assert!(!starvation_guard(None, 12, 0, 4, false));
+        assert!(!starvation_guard(None, 12, 0, 0, true));
         for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
             let age = Duration::from_millis(ms);
             for reader in 0..4 {
