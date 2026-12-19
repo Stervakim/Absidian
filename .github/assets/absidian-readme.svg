@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" role="img" aria-labelledby="title description">
+  <title id="title">Absidian</title>
+  <desc id="description">A white A on a faceted purple stone, against a dark aubergine and graphite background.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#170D13"/>
+      <stop offset=".58" stop-color="#211621"/>
+      <stop offset="1" stop-color="#2D1924"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".28" cy=".35" r=".8">
+      <stop stop-color="#9B78D7" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#9B78D7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#BEA7F2" stop-opacity=".8"/>
+      <stop offset=".56" stop-color="#BEA7F2" stop-opacity=".2"/>
+      <stop offset="1" stop-color="#BEA7F2" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="960" height="320" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#background)" d="M0 0h960v320H0z"/>
+    <path fill="url(#light)" d="M0 0h960v320H0z"/>
+    <path fill="#BEA7F2" fill-opacity=".035" d="m782 0 178 116v204H660l208-109Z"/>
+    <path fill="#BEA7F2" fill-opacity=".04" d="m960 116-92 95-86-211Z"/>
+    <path fill="none" stroke="#BEA7F2" stroke-opacity=".13" d="m782 0 86 211 92-95M868 211 960 320M868 211 660 320"/>
+    <path fill="none" stroke="url(#edge)" d="M40 1h880M278 231h572"/>
+    <g transform="translate(39 61) scale(3.1)">
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#17141F" stroke="#847493" stroke-width="1"/>
+      <path d="M6 22 22 6h21l15 18-8 26-21 8-17-12Z" fill="#201C2B"/>
+      <path d="m43 6 15 18-8 26-10 5 9-27Z" fill="#7355AD"/>
+      <path d="M22 6h21l6 22-18-10Z" fill="#2C263B"/>
+      <path d="M24.5 16h10l13 33H38l-2.7-7.5H22.8L20 49h-9.5Zm1 18.5h7.2l-3.6-10Z" fill="#F2EFF8" fill-rule="evenodd"/>
+    </g>
+    <g font-family="Segoe UI, Arial, sans-serif">
+      <text x="273" y="153" fill="#F2EFF8" font-size="98" font-weight="700" letter-spacing="-4">Absidian</text>
+      <text x="278" y="199" fill="#D6C6E9" font-size="31">Built on VODKA</text>
+      <text x="278" y="270" fill="#BEA7F2" font-size="26" letter-spacing="3">WINDOWS x64 / DX12</text>
+    </g>
+  </g>
+  <rect x=".5" y=".5" width="959" height="319" rx="23.5" fill="none" stroke="#847493" stroke-opacity=".35"/>
+</svg>
