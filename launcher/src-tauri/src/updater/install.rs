@@ -635,15 +635,17 @@ mod tests {
         };
         assert!(pack(&[BRANDED_CORE_EXE, LEGACY_CORE_EXE], b"mixed").is_err());
         assert!(pack(&[BRANDED_CORE_EXE, OLDEST_CORE_EXE], b"mixed").is_err());
-        let brand = || pack(&[BRANDED_CORE_EXE], b"brand core").unwrap();
+        // Release migration verifies the installed core before changing the configured alias.
+        let branded_bytes = format!("MZ\0VODKA-BUILD-ID:{};brand core", env!("VODKA_BUILD_ID"));
+        let brand = || pack(&[BRANDED_CORE_EXE], branded_bytes.as_bytes()).unwrap();
         assert!(apply_for_active_core(brand(), root, Some(&launcher), Some(LEGACY_CORE_EXE), |_| {
             bail!("restart failed")
         }).is_err());
         assert_eq!(fs::read(&legacy).unwrap(), b"old core");
         assert!(!branded.exists());
         apply_for_active_core(brand(), root, Some(&launcher), Some(LEGACY_CORE_EXE), |_| Ok(())).unwrap();
-        assert_eq!(fs::read(&legacy).unwrap(), b"brand core");
-        assert_eq!(fs::read(&branded).unwrap(), b"brand core");
+        assert_eq!(fs::read(&legacy).unwrap(), branded_bytes.as_bytes());
+        assert_eq!(fs::read(&branded).unwrap(), branded_bytes.as_bytes());
         let mut paths = crate::config::Paths { larp_exe: legacy.clone(), ..Default::default() };
         assert!(crate::config::migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, branded);
