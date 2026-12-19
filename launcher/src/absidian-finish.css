@@ -308,6 +308,8 @@
 
 /* The reference action stays mounted while live coverage numbers refresh. */
 .ntc-coverage { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+#settings-content .ntc-coverage { grid-template-columns: minmax(0, 1fr); }
+#settings-content .ntc-actions { grid-area: auto / 1 / auto / -1; justify-self: start; justify-content: flex-start; }
 #ntc-coverage { display: contents; }
 #ntc-coverage > :not(:first-child), #ntc-reference-status, #ntc-compress-status { grid-column: 1 / -1; }
 #ntc-reference-status:empty, #ntc-compress-status:empty { display: none; }

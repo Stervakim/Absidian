@@ -3,10 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Absidian 0.1.6</title>
+  <title>Absidian 0.1.9 DX12</title>
+  <link rel="icon" type="image/svg+xml" href="/src/absidian.svg">
+  <link rel="stylesheet" href="/boot-splash.css">
 </head>
 <body>
   <div id="app"></div>
+  <div id="boot-splash" class="boot-splash" aria-hidden="true" data-tauri-drag-region>
+    <div class="boot-splash-lockup">
+      <img class="boot-splash-mark" src="/src/absidian.svg" width="124" height="124" alt="">
+      <span class="boot-splash-word">Absidian</span>
+    </div>
+  </div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

@@ -32,27 +32,30 @@ fn seed(compute: bool, bytes: u64) -> u64 {
     (base + doublings * 256 * MIB).min(PHYS_PER_WORKER)
 }
 
-// Never wait for translation or load a cache entry under QUEUE. For cold
-// or shed stages use the console container length as a proxy until DXIL
-// is available. Don't train the model on the proxy.
+// Cold stages use their container length until translation publishes the
+// DXIL length. Shedding the byte buffer leaves that length available.
 fn bytecode(p: &Pending) -> (u64, bool) {
     let mut exact = true;
     let mut total = 0u64;
     for shader in &p.shaders {
-        let translated = if p.base.is_some() && shader.stage == "pixel" {
-            &shader.quad
-        } else {
-            &shader.translated
-        };
-        let resident = translated.get().and_then(Option::as_ref)
-            .and_then(|t| t.dxil.try_lock().ok()?.as_ref().map(|bytes| bytes.len()));
-        let len = resident.unwrap_or_else(|| {
+        let quad = p.base.is_some() && shader.stage == "pixel";
+        let len = shader.known_dxil_len(quad).unwrap_or_else(|| {
             exact = false;
             shader.container.len()
         });
         total = total.saturating_add(len as u64);
     }
     (total, exact)
+}
+
+/// Only a limited background search needs an estimate for each candidate.
+/// Carry its exact charge, including zero, through stage-conflict lookahead.
+/// Other paths can estimate just the selected pipeline.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admission {
+    Requested,
+    Unrestricted,
+    Checked(u64),
 }
 
 #[derive(Default)]
@@ -78,6 +81,22 @@ impl Ledger {
     fn charge(&self, compute: bool, bytes: u64) -> u64 {
         let cost = seed(compute, bytes);
         if cost == 0 { 0 } else { cost.max(self.observed[usize::from(compute)].load(Relaxed)) }
+    }
+
+    fn background(&self, p: &Pending, room: u64) -> Option<Admission> {
+        if room >= PHYS_PER_WORKER {
+            return Some(Admission::Unrestricted);
+        }
+        let cost = self.charge(p.computes(), bytecode(p).0);
+        (cost <= room).then_some(Admission::Checked(cost))
+    }
+
+    fn reserve_admitted(&self, p: &Pending, admission: Admission) -> Option<Reservation<'_>> {
+        let cost = match admission {
+            Admission::Checked(cost) => cost,
+            Admission::Requested | Admission::Unrestricted => self.charge(p.computes(), bytecode(p).0),
+        };
+        self.reserve(cost)
     }
 
     fn reserve(&self, cost: u64) -> Option<Reservation<'_>> {
@@ -132,15 +151,21 @@ pub(super) fn room(sample: impl FnOnce() -> Option<(u64, u64)>) -> u64 {
     if enabled() { LEDGER.room(sample) } else { UNLIMITED }
 }
 
-pub(super) fn fits(p: &Pending, room: u64) -> bool {
-    room >= PHYS_PER_WORKER || LEDGER.charge(p.computes(), bytecode(p).0) <= room
+pub(super) fn background(p: &Pending, room: u64) -> Option<Admission> {
+    LEDGER.background(p, room)
 }
 
-pub(super) fn reserve(p: &Pending) -> Option<Reservation<'static>> {
+pub(super) fn reserve(p: &Pending, admission: Admission) -> Option<Reservation<'static>> {
     if !enabled() {
         return None;
     }
-    LEDGER.reserve(LEDGER.charge(p.computes(), bytecode(p).0))
+    LEDGER.reserve_admitted(p, admission)
+}
+
+// A small console container can translate to heavy DXIL. Sample such cold
+// builds during warmup, without adding memory queries to light gameplay jobs.
+fn sample_candidate(compute: bool, (bytes, known): (u64, bool), bulk: bool) -> bool {
+    (!known && bulk) || seed(compute, bytes) != 0
 }
 
 // A single, successful slow build can raise the estimate for its class.
@@ -150,7 +175,8 @@ pub(super) fn observe<T>(p: &Pending, build: impl FnOnce() -> Option<T>) -> Opti
         return build();
     }
     let generation = LEDGER.builds.fetch_add(1, Relaxed).wrapping_add(1);
-    if making_now() != 1 || seed(p.computes(), bytecode(p).0) == 0 {
+    let compute = p.computes();
+    if making_now() != 1 || !sample_candidate(compute, bytecode(p), super::bulk_building()) {
         return build();
     }
     let before = process_memory_mb().1;
@@ -158,10 +184,12 @@ pub(super) fn observe<T>(p: &Pending, build: impl FnOnce() -> Option<T>) -> Opti
     let made = build()?;
     let elapsed = start.elapsed();
     if elapsed >= Duration::from_millis(10) {
-        let after = process_memory_mb().1;
         let (bytes, exact) = bytecode(p);
-        if exact && seed(p.computes(), bytes) != 0 && making_now() == 1 && LEDGER.builds.load(Relaxed) == generation {
-            LEDGER.learn(p.computes(), before, after, elapsed);
+        if exact && seed(compute, bytes) != 0 {
+            let after = process_memory_mb().1;
+            if making_now() == 1 && LEDGER.builds.load(Relaxed) == generation {
+                LEDGER.learn(compute, before, after, elapsed);
+            }
         }
     }
     Some(made)
@@ -197,6 +225,35 @@ mod tests {
         assert!(seed(true, 128 << 10) > seed(false, 64 << 10));
         assert_eq!(seed(true, u64::MAX), PHYS_PER_WORKER);
         assert_eq!(seed(false, u64::MAX), PHYS_PER_WORKER);
+    }
+
+    #[test]
+    fn reservation_keeps_the_admitted_cost_across_calibration_changes() {
+        let mut shader = super::super::tests::test_shader("pixel", "0123456789abcdef");
+        std::sync::Arc::get_mut(&mut shader).unwrap().container.resize(64 << 10, 0);
+        let p = Pending::new(vec![shader], None);
+        let ledger = Ledger::default();
+        let checked = ledger.background(&p, 512 * MIB).unwrap();
+        assert_eq!(checked, Admission::Checked(512 * MIB));
+        // A different worker finishes between the fit check and taking ownership.
+        ledger.learn(false, 100, 1100, Duration::from_millis(40));
+        assert!(ledger.background(&p, 512 * MIB).is_none());
+        let job = ledger.reserve_admitted(&p, checked).unwrap();
+        assert_eq!(ledger.held.load(Relaxed), 512 * MIB);
+        let urgent = ledger.reserve_admitted(&p, Admission::Requested).unwrap();
+        assert_eq!(ledger.held.load(Relaxed), 1512 * MIB);
+        drop((job, urgent));
+        assert_eq!(ledger.held.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn warmup_samples_cold_stages_without_polling_light_gameplay_builds() {
+        for compute in [false, true] {
+            assert!(sample_candidate(compute, (32 << 10, false), true));
+            assert!(!sample_candidate(compute, (32 << 10, false), false));
+            assert!(!sample_candidate(compute, (32 << 10, true), true));
+            assert!(sample_candidate(compute, (192 << 10, true), false));
+        }
     }
 
     #[test]

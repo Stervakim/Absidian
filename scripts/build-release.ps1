@@ -384,7 +384,7 @@ $rootFiles = @('Absidian.exe', 'vodka.exe', 'AbsidianLauncher.exe', 'ntc_archive
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
+    'licenses' = '^(Archivo-OFL|D3D12MA-(LICENSE|NOTICES)|NIS-LICENSE|VI-Ultrawide-CREDITS)\.txt$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
 $copies = [ordered]@{
@@ -397,8 +397,10 @@ $copies = [ordered]@{
     'README.ru.md' = 'README.ru.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
+    'licenses/Archivo-OFL.txt' = 'crates\larp-overlay\assets\OFL.txt'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
+    'licenses/NIS-LICENSE.txt' = 'crates\larp-gpu\src\nis\LICENSE.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
 }
 
@@ -447,6 +449,14 @@ try {
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
+    # Older updaters only install known notice filenames. Include
+    # both new licenses in the notices file those updaters already install.
+    $notices = Join-Path $payload 'licenses/D3D12MA-NOTICES.txt'
+    $archivo = [IO.File]::ReadAllText((Join-Path $payload 'licenses/Archivo-OFL.txt'))
+    [IO.File]::AppendAllText($notices, "`r`n`r`nArchivo`r`n`r`n$archivo")
+    $nis = [IO.File]::ReadAllText((Join-Path $payload 'licenses/NIS-LICENSE.txt'))
+    $nis = $nis -replace '(?m)^// ?', ''
+    [IO.File]::AppendAllText($notices, "`r`n`r`nNVIDIA Image Scaling (NIS)`r`n`r`n$nis")
     if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
     }

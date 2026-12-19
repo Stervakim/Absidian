@@ -123,6 +123,31 @@
   }
 }
 
+:root[data-brand="absidian"] .top .brand b {
+  font-style: normal;
+  font-weight: 750;
+  font-stretch: normal;
+  letter-spacing: -0.035em;
+}
+:root[data-brand="absidian"] .top .absidian-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+}
+:root[data-brand="absidian"] .absidian-tools [data-absidian-language-switch] {
+  inline-size: 84px;
+  margin: 0;
+  align-self: center;
+}
+:root[data-brand="absidian"] .top.compact-links .absidian-docs {
+  flex-direction: column;
+  gap: 0;
+}
+:root[data-brand="absidian"] .top.compact-links .absidian-docs button {
+  min-block-size: 24px;
+  padding-block: 3px;
+}
 .absidian-docs {
   display: flex;
   justify-content: space-around;

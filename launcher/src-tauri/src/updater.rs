@@ -515,7 +515,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         }
         ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
         ("licenses", Some(file)) if iter.next().is_none() && matches!(
-            file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
+            file.as_os_str().to_str()?, "Archivo-OFL.txt" | "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "NIS-LICENSE.txt" | "VI-Ultrawide-CREDITS.txt"
         ) => Some(clean),
         // The release may supply hashes and render state. Containers are
         // rebuilt from local game files only. Never install cache entries.
@@ -669,6 +669,10 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
 struct CloseGate(std::sync::Mutex<bool>);
 
 impl CloseGate {
+    fn busy(&self) -> bool {
+        matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     fn begin_close(&self) -> bool {
         match self.0.try_lock() {
             Ok(mut closing) => {
@@ -691,6 +695,10 @@ static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
 
 pub(crate) fn begin_file_transaction() -> Result<std::sync::MutexGuard<'static, bool>> {
     CLOSE_GATE.begin_install()
+}
+
+pub fn busy() -> bool {
+    CLOSE_GATE.busy()
 }
 
 pub fn begin_close() -> bool {
@@ -907,6 +915,19 @@ mod tests {
     }
 
     #[test]
+    fn non_latching_busy_check_leaves_updates_available_after_cancelled_close() {
+        let gate = CloseGate::default();
+        assert!(!gate.busy());
+        // Simulates CloseRequested checking busy() before JS vetoes and flush fails:
+        // subsequent file transactions (update/save import) must still succeed.
+        let guard = gate.begin_install().unwrap();
+        assert!(gate.busy());
+        drop(guard);
+        assert!(!gate.busy());
+        assert!(gate.begin_close());
+    }
+
+    #[test]
     fn close_is_blocked_through_install_and_restore_but_released_on_error() {
         let gate = CloseGate::default();
         let failed = (|| -> Result<()> {
@@ -928,6 +949,15 @@ mod tests {
         for path in ["linux/build.sh", "linux/local.env", "linux/run.sh/extra", "linux/../run.sh"] {
             assert!(super::allowed_release_entry(path).is_none());
         }
+    }
+
+    #[test]
+    fn overlay_and_sharpener_notices_use_exact_release_paths() {
+        for name in ["Archivo-OFL.txt", "NIS-LICENSE.txt"] {
+            assert!(super::allowed_release_entry(&format!("licenses/{name}")).is_some());
+            assert!(super::allowed_release_entry(&format!("licenses/{name}/payload")).is_none());
+        }
+        assert!(super::allowed_release_entry("licenses/other.txt").is_none());
     }
 
     #[test]

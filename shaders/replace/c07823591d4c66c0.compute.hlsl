@@ -101,6 +101,10 @@
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// Wide class-zero lanes average the center and eight exchanged samples in linear space
+// for both atlas widths. Other lanes keep their Poisson result. See the PengVIn contributors'
+// crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs, 92932246 (GPL-3.0-or-later),
+// following Hufflez's fix. Adapted for Absidian's HLSL and byte layout on 2026-12-19.
 
 static uint _170;
 
@@ -1556,7 +1560,7 @@ void comp_main()
         _5311 = xch[_5307];
     }
     float _5349 = asfloat(_5311) + asfloat(_5305);
-    uint _5351 = _4915 ? asuint(_5349) : _4854;
+    uint _5351 = _4915 ? asuint(saturate(_5349 * (1.0f / 9.0f))) : _4854;
     float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
     uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);

@@ -127,6 +127,55 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
     }
 }
 
+/// Both atlas widths have the same 3x3 sum. Only the gated lanes average
+/// it. Their neighbours already carry a mean from the Poisson pass.
+#[test]
+fn poisson_shadow_masks_average_the_nine_samples_once_before_encoding() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return; // vodka-rdna uses the release pack.
+    }
+    for (hash, gate, center, sum, selected) in [
+        ("c07823591d4c66c0", "_4915", "_4854", "_5349", "_5351"),
+        ("b1eb5db361c10621", "_4913", "_4852", "_5347", "_5349"),
+    ] {
+        let source = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        let code = source
+            .lines()
+            .map(|line| line.split("//").next().unwrap().trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (reads, after_sum) = code
+            .split_once(&format!("float {sum} = asfloat("))
+            .unwrap_or_else(|| panic!("{hash}: missing final addition"));
+        let exchange = reads.rsplit_once("GroupMemoryBarrierWithGroupSync();").unwrap().1;
+        assert_eq!(exchange.matches(" = xch[").count(), 8, "{hash}");
+        assert_eq!(exchange.matches(&format!("if ({gate})")).count(), 8, "{hash}");
+        assert!(exchange.contains(&format!("+ asfloat({center});")), "{hash}");
+        let mut tail = after_sum.lines();
+        assert!(tail.next().unwrap().contains(" + asfloat("), "{hash}");
+        // No width check or earlier scale may precede the select. Its
+        // false arm keeps the original lane's bits, including signed zero.
+        let divisor = tail.next().unwrap()
+            .strip_prefix(&format!("uint {selected} = {gate} ? asuint(saturate({sum} * (1.0f / "))
+            .and_then(|line| line.strip_suffix(&format!("f))) : {center};")))
+            .unwrap_or_else(|| panic!("{hash}: expected gated mean with an unchanged fallback"))
+            .parse::<f32>()
+            .unwrap();
+        assert_eq!(divisor, 9.0, "{hash}");
+        assert_eq!(code.matches("1.0f / 9.0f").count(), 1, "{hash}");
+        assert!(tail.any(|line| line.contains(&format!("sqrt(asfloat({selected}))"))), "{hash}");
+
+        // Zero through nine fully lit samples. The visibility must fit in
+        // the upper six bits and must reproduce a uniform lit neighbourhood.
+        let encoded = (0..=9)
+            .map(|lit| ((lit as f32 / divisor).sqrt() * 63.0 + 0.5) as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(encoded, [0, 21, 30, 36, 42, 47, 51, 56, 59, 63], "{hash}");
+    }
+}
+
 /// DXC can sink a second ballot into each arm of the allocating branch, losing
 /// the leader's bit from the other lanes' prefix counts (larpcity/larp #3958).
 #[test]

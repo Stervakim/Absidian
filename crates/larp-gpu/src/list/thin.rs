@@ -203,7 +203,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            v.pause().as_secs(),
         );
     }
 }
@@ -393,11 +393,9 @@ impl Front {
         if self.words.capacity() == 0 {
             self.words = take_word_buf();
         }
-        let recording = Arc::new(Recording::new(kind));
-        if prior != 0 {
-            recording.cost.store(prior, Relaxed);
-        }
-        self.recording = Some(recording);
+        let mut recording = Recording::new(kind);
+        recording.inherited_cost = prior;
+        self.recording = Some(Arc::new(recording));
         self.handoff_words = chunk();
         self.unrecorded.clear();
         self.has_work = false;
@@ -705,6 +703,7 @@ enum Pressure {
     Calm = 0,
     Active = 1,
     Critical = 2,
+    BoostOnly = 3,
 }
 
 fn can_shed(logical: usize, physical: usize, background: usize) -> bool {
@@ -749,9 +748,18 @@ fn stream() -> Arc<StreamPressure> {
 // shedding + worker capping retaining ~400 MB extra RT/Bind VRAM and costing
 // 3-4% city FPS, while default off delivers +7.15% fast-drive FPS and -41%
 // severe hitches from the rest of the #1896 fixes.
-fn stream_enabled() -> bool {
+fn legacy_stream_shed() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref()))
+}
+
+fn streaming_boost_cap() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_BOOST_CAP_STREAMING").ok().as_deref()))
+}
+
+fn stream_enabled() -> bool {
+    legacy_stream_shed() || streaming_boost_cap()
 }
 
 fn stream_ms(at: std::time::Instant) -> u64 {
@@ -769,8 +777,8 @@ impl StreamPressure {
 
     // Re-evaluate on reads as well as writes: a staging stall ages even when
     // no worker is running, and an empty queue has no later event to clear it.
-    fn sample(&self, now: u64, enabled: bool, shed: bool) -> Pressure {
-        if !enabled || !shed {
+    fn sample(&self, now: u64, legacy: bool, cap: bool) -> Pressure {
+        if !legacy && !cap {
             return Pressure::Calm;
         }
         let mut old = self.state.load(Acquire);
@@ -784,7 +792,16 @@ impl StreamPressure {
             let active = waiting >= 4 || age >= 12 || detiles >= 8;
             let quiet = waiting < 2 && age < 8 && detiles < 4;
             let deadline = old >> 2;
-            let (level, until) = if critical {
+            let (level, until) = if !legacy {
+                // Never enter Active/Critical on the priority-only path.
+                if age >= 15 || waiting >= 8 || detiles >= 12 {
+                    (Pressure::BoostOnly, 0)
+                } else if old != 0 && (deadline == 0 || now < deadline) {
+                    (Pressure::BoostOnly, if deadline == 0 { now + 50 } else { deadline })
+                } else {
+                    (Pressure::Calm, 0)
+                }
+            } else if critical {
                 (Pressure::Critical, 0)
             } else if old & 3 == 2 && (age >= 15 || waiting >= 4 || detiles >= 4) {
                 (Pressure::Critical, 0)
@@ -818,11 +835,12 @@ impl StreamPressure {
         if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
             return Pressure::Calm;
         }
-        // Gate all three consumers together: admission, chunk yields and
-        // boost limits. Check the placement hint even if it arrived late.
         let (physical, background) = TOPOLOGY.get().copied().unwrap_or_default();
-        let shed = can_shed(frame_threads(), physical, background);
-        self.sample(stream_ms(std::time::Instant::now()), stream_enabled(), shed)
+        let logical = frame_threads();
+        if !can_shed(logical, physical, background) {
+            return Pressure::Calm;
+        }
+        self.sample(stream_ms(std::time::Instant::now()), legacy_stream_shed(), logical <= 12 && streaming_boost_cap())
     }
 }
 
@@ -835,15 +853,15 @@ fn stream_pressure() -> Pressure {
 
 /// Called with the DirectStorage scheduler locked. Never acquire READY or
 /// initialize the device here. Keep the timestamp so queue age keeps advancing.
-/// Returns the same feature switch for the reader's urgent boost.
+/// Publication is shared, but the return value still controls only the
+/// legacy reader boost. DirectStorage owns its independent priority policy.
 pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
-    let enabled = stream_enabled();
-    if enabled {
+    if stream_enabled() {
         let bus = stream();
         bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
         bus.pressure();
     }
-    enabled
+    legacy_stream_shed()
 }
 
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
@@ -856,7 +874,7 @@ pub(crate) struct DetileQueued {
 impl DetileQueued {
     pub(crate) fn new() -> Self {
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 23) {
+        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 11 | 23) {
             bus.pressure();
         }
         Self {
@@ -872,7 +890,7 @@ impl Drop for DetileQueued {
         let bus = &self.bus;
         #[cfg(not(test))]
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 24) {
+        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 12 | 24) {
             bus.pressure();
         }
     }
@@ -1265,6 +1283,17 @@ impl Drop for OwnerGuard<'_> {
 
 static BOOSTED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+// A failed spawn (or an exiting worker) must not prevent Submit from
+// draining the queue, even if no translators could be started.
+static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerLifetime;
+
+impl Drop for WorkerLifetime {
+    fn drop(&mut self) {
+        LIVE_WORKERS.fetch_sub(1, Release);
+    }
+}
 
 fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
     count.fetch_update(AcqRel, Acquire, |n| (n > limit).then(|| n - 1)).is_ok()
@@ -1301,12 +1330,15 @@ impl Drop for ActiveWorker {
 }
 
 fn background_limit(n: usize, pressure: Pressure) -> usize {
-    if pressure == Pressure::Calm { n } else { (n / 2).clamp(1, 3) }
+    if matches!(pressure, Pressure::Active | Pressure::Critical) { (n / 2).clamp(1, 3) } else { n }
 }
 
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
-    if pressure == Pressure::Calm { n } else {
-        (logical / 2).saturating_sub(1).clamp(1, n)
+    match pressure {
+        Pressure::Calm => n,
+        // Small pools and explicit one-worker overrides still need one donor.
+        Pressure::BoostOnly => (logical / 2).saturating_sub(2).max(2).min(n.saturating_sub(1).max(1)),
+        Pressure::Active | Pressure::Critical => (logical / 2).saturating_sub(1).clamp(1, n),
     }
 }
 
@@ -1422,6 +1454,12 @@ fn submission_timing() -> SubmissionTiming {
 /// `Pool::Bind` / allocator VRAM.
 const BACKS_MOST: usize = 48;
 
+/// Shells that hold nothing at all (no host list, a cleared draw state) are
+/// kept past [`BACKS_MOST`]: gameplay records well over a hundred lists a
+/// frame, and each one thrown away is a draw state built again on a
+/// translator. They pin neither card memory nor title resources.
+const BACKS_PRISTINE_MOST: usize = 160;
+
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
@@ -1433,6 +1471,9 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// A translated memory wait already guarantees a queue cut. The
+    /// submitter may use this bit, never the still-open back itself.
+    cut: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -1449,8 +1490,11 @@ pub(crate) struct Recording {
     /// Command words handed over, and translated (finer-grained LPT estimate).
     handed_words: AtomicU64,
     translated_words: AtomicU64,
-    /// Relative translation cost, Q8. One translator writes at a time.
-    /// Never used for ownership, progress, or GPU submission order.
+    /// A hint from the last submission, valid for one recording only.
+    inherited_cost: u32,
+    /// Relative translation cost, Q8, zero until this recording has a valid
+    /// sample. One translator writes at a time. Never used for ownership,
+    /// progress, or GPU submission order.
     cost: std::sync::atomic::AtomicU32,
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
@@ -1549,6 +1593,7 @@ impl Recording {
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1558,11 +1603,22 @@ impl Recording {
             translated: AtomicU64::new(0),
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
+            inherited_cost: 0,
             cost: std::sync::atomic::AtomicU32::new(0),
             owner: AtomicU64::new(0),
         }
     }
 
+    #[inline]
+    fn estimated_cost(&self) -> u32 {
+        match self.cost.load(Relaxed) {
+            0 => self.inherited_cost,
+            measured => measured,
+        }
+    }
+
+    /// A stalled or fragmented recording may exceed COST_MIN_WORDS without
+    /// a single usable sample. Never forward a hint alone to a later reset.
     fn next_cost(&self, kind: u32) -> u32 {
         if self.kind == kind && self.done() && !self.abandoned.load(Relaxed)
             && self.translated_words.load(Relaxed) >= COST_MIN_WORDS as u64
@@ -1573,6 +1629,13 @@ impl Recording {
         }
     }
 
+    #[inline]
+    fn cost_due(&self, words: usize) -> bool {
+        // A translator can catch up with the producer, pause or hand off
+        // after any chunk. Keep the sampling phase across those boundaries.
+        words >= COST_MIN_WORDS && self.translated.load(Relaxed).is_multiple_of(4)
+    }
+
     fn observe_cost(&self, words: usize, elapsed: std::time::Duration) {
         let Some(sample) = cost_sample(words, elapsed) else { return };
         if self.abandoned.load(Acquire) {
@@ -1581,7 +1644,7 @@ impl Recording {
         COST_REFERENCE.with(|cell| {
             let mut reference = cell.get();
             let class = usize::from(self.kind != 0);
-            let weight = smooth_cost(self.cost.load(Relaxed), &mut reference[class], sample);
+            let weight = smooth_cost(self.estimated_cost(), &mut reference[class], sample);
             cell.set(reference);
             self.cost.store(weight, Relaxed);
         });
@@ -1593,7 +1656,7 @@ impl Recording {
     fn remaining_work(&self) -> u64 {
         let words = self.handed_words.load(Relaxed).saturating_sub(self.translated_words.load(Relaxed));
         if words != 0 {
-            weighted_words(words, self.cost.load(Relaxed))
+            weighted_words(words, self.estimated_cost())
         } else {
             self.handed.load(Relaxed).saturating_sub(self.translated.load(Relaxed))
         }
@@ -1601,6 +1664,17 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    fn publish_cut(&self) {
+        // Pair with the check under inner just before parking.
+        let inner = held(&self.inner);
+        self.cut.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// No chunk escaped the front. A null back is omitted by submitted().
@@ -1783,6 +1857,9 @@ impl Recording {
                                 && let Ok(mut ready) = READY.try_lock()
                                 && active.yield_excess(limit)
                             {
+                                if let Some(t) = inner.trace_mut() {
+                                    t.queued = Some(std::time::Instant::now());
+                                }
                                 ready.queue.push_back(self.clone());
                                 return None;
                             }
@@ -1864,9 +1941,8 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let sample = (measure_cost && chunk.len() >= COST_MIN_WORDS && completed.is_multiple_of(4))
-                .then(std::time::Instant::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let sample = (measure_cost && self.cost_due(chunk.len())).then(std::time::Instant::now);
+            let (calls, closed) = translate(back, &chunk, self);
             let elapsed = sample.map(|s| s.elapsed());
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
@@ -1903,11 +1979,11 @@ impl Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            super::release_back(inner.back as This);
+            let most = if super::release_back(inner.back as This) { BACKS_PRISTINE_MOST } else { BACKS_MOST };
             let pool = usize::from(compute_for(self.kind));
             let keep = {
                 let mut backs = held(&pools[pool]);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                (backs.len() < most).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
@@ -1997,7 +2073,10 @@ fn start() {
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
     for i in 0..n {
+        LIVE_WORKERS.fetch_add(1, AcqRel);
+        let lifetime = WorkerLifetime;
         let worker = move || {
+            let _lifetime = lifetime;
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
@@ -2145,16 +2224,35 @@ fn largest_first() -> bool {
 const RANKED_PROMOTION: usize = 16;
 type PromotionBuffer = smallvec::SmallVec<[Arc<Recording>; RANKED_PROMOTION]>;
 
+fn steal_smallest() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_STEAL_SMALLEST").ok().as_deref()))
+}
+
+fn prefix_flush() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PREFIX_FLUSH").ok().as_deref()))
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 // Keep the largest graphics recording at the head for an idle translator
-// when another job can keep the caller productive. Never defer the only
-// runnable job, change queue classes or split ownership of a recording.
+// when another job can keep the caller productive. In worker-first mode
+// leave every recording on READY until the first steal. The eager path
+// keeps Absidian's inline balancing and never defers the only job.
 fn dispatch_promoted(
     mut jobs: impl DoubleEndedIterator<Item = Arc<Recording>>,
     ready: &mut ReadyQueue,
     threshold: Option<u64>,
+    workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
+    if workers_first {
+        let before = ready.queue.len();
+        for rec in jobs.rev() {
+            ready.queue.push_front(rec);
+        }
+        return (None, (ready.queue.len() - before).min(ready.idle));
+    }
     let Some(mut first) = jobs.next() else { return (None, 0) };
     let mut second = None;
     if ready.idle > 0 && first.kind == 0 && let Some(limit) = threshold {
@@ -2178,6 +2276,7 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
     threshold: Option<u64>,
+    workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     let threshold = threshold.filter(|_| by_size);
     if let [only] = pending {
@@ -2187,6 +2286,10 @@ fn promote_pending(
         } else {
             ready.queue.iter().position(|r| Arc::ptr_eq(r, only)).and_then(|i| ready.queue.remove(i))
         };
+        if workers_first && let Some(rec) = first {
+            ready.queue.push_front(rec);
+            return (None, ready.idle.min(1));
+        }
         return (first, 0);
     }
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
@@ -2227,7 +2330,7 @@ fn promote_pending(
                 ready.queue.push_back(rec);
             }
         }
-        return dispatch_promoted(slots.iter_mut().filter_map(Option::take), &mut ready, threshold);
+        return dispatch_promoted(slots.iter_mut().filter_map(Option::take), &mut ready, threshold, workers_first);
     }
     let mut promoted = PromotionBuffer::new();
     let mut ready = held(queue);
@@ -2242,13 +2345,13 @@ fn promote_pending(
             promoted.push(r);
         }
     }
-    dispatch_promoted(promoted.into_iter(), &mut ready, threshold)
+    dispatch_promoted(promoted.into_iter(), &mut ready, threshold, workers_first)
 }
 
 // Promotion left this batch's unclaimed jobs at the head. Other
 // submissions may interleave, so verify membership before taking the head
 // and retain a full fallback for a displaced batch.
-fn claim_pending(ready: &mut VecDeque<Arc<Recording>>, pending: &[Arc<Recording>]) -> Option<Arc<Recording>> {
+fn claim_first_pending(ready: &mut VecDeque<Arc<Recording>>, pending: &[Arc<Recording>]) -> Option<Arc<Recording>> {
     let head = ready.front()?;
     if pending.iter().any(|r| Arc::ptr_eq(r, head)) {
         return ready.pop_front();
@@ -2284,20 +2387,93 @@ const INLINE_LISTS: usize = 8;
 type SubmissionSlots = smallvec::SmallVec<[SubmissionSlot; INLINE_LISTS]>;
 pub(crate) type SubmittedLists = smallvec::SmallVec<[This; INLINE_LISTS]>;
 
-fn resolve_slots(slots: SubmissionSlots) -> SubmittedLists {
-    let mut out = SubmittedLists::with_capacity(slots.len());
-    for slot in slots {
-        match slot {
-            SubmissionSlot::Direct(list) => out.push(list),
-            SubmissionSlot::Deferred(recording) => {
-                let back = recording.back();
-                if !back.is_null() {
-                    out.push(back);
-                }
+// Only remove a live queue entry from this batch. Running jobs can
+// change size during promotion, and copies sort ahead of graphics, so
+// pending.last() alone need not be the smallest available job.
+fn claim_pending(
+    ready: &mut VecDeque<Arc<Recording>>,
+    pending: &[Arc<Recording>],
+    smallest: bool,
+    active: usize,
+    workers: usize,
+) -> Option<Arc<Recording>> {
+    if !smallest {
+        return claim_first_pending(ready, pending);
+    }
+    if ready.is_empty() || active < workers {
+        return None;
+    }
+    // The smallest is usually still queued. Avoid a search of READY
+    // for every larger entry while holding the worker admission lock.
+    if let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
+    {
+        return ready.remove(pos);
+    }
+    let mut best = None;
+    for rec in pending {
+        let size = rec.remaining_work();
+        if best.is_some_and(|(_, weight)| size >= weight) {
+            continue;
+        }
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            best = Some((pos, size));
+            if size == 0 {
+                break;
             }
         }
     }
-    out
+    ready.remove(best?.0)
+}
+
+// Append only completed slots in guest order. Null direct slots
+// survive as before, while an elided or missing translated back contributes
+// nothing. Never look through a gap, even if later workers have finished.
+#[derive(Default)]
+struct Prefix {
+    next: usize,
+}
+
+impl Prefix {
+    fn advance(
+        &mut self,
+        slots: &[SubmissionSlot],
+        out: &mut SubmittedLists,
+        check_cut: bool,
+    ) -> bool {
+        while self.next < slots.len() {
+            let list = match &slots[self.next] {
+                SubmissionSlot::Direct(list) => *list,
+                SubmissionSlot::Deferred(rec) => {
+                    if !rec.done() {
+                        return check_cut && rec.cut.load(Acquire);
+                    }
+                    let back = rec.back();
+                    if back.is_null() {
+                        self.next += 1;
+                        continue;
+                    }
+                    back
+                }
+            };
+            if check_cut && super::cut_list(list) {
+                return true;
+            }
+            out.push(list);
+            self.next += 1;
+        }
+        false
+    }
+}
+
+impl crate::queue::ThinBatch<'_> {
+    pub(crate) fn prefix_enabled() -> bool {
+        prefix_flush()
+    }
+
+    pub(crate) fn translate(&mut self, lists: &[This]) -> SubmittedLists {
+        submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
+    }
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -2309,6 +2485,13 @@ fn resolve_slots(slots: SubmissionSlots) -> SubmittedLists {
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
+    submitted_prefix(lists, None::<fn(&[This])>)
+}
+
+fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> SubmittedLists {
+    let mut prefix = Prefix::default();
+    let mut out = SubmittedLists::with_capacity(lists.len());
+    let mut send_us = 0;
     let thin_t0 = std::time::Instant::now();
     let timing = submission_timing();
     let measure = timing.threshold_us != 0;
@@ -2391,35 +2574,55 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
                 inline_lists += 1;
             }
         };
-        let threshold = (by_size && balanced_inline()).then(|| 2 * chunk() as u64);
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size, threshold);
+        // Wake the pool with the entire promoted batch before considering
+        // an inline claim. Rollback retains the original eager first claim.
+        // With early priority disabled, a background worker may be parked
+        // under stream pressure. Such workers cannot be counted as ready.
+        let smallest = steal_smallest() && prioritize;
+        let threshold = (by_size && !smallest && balanced_inline()).then(|| 2 * chunk() as u64);
+        let (mut first, wake) = promote_pending(&mut pending, &READY, by_size, threshold, smallest);
         wake_workers(wake);
-        if let Some(rec) = first {
-            run_inline(rec);
-        }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         // A single closed, required job was already searched under READY.
         // On a miss its owner is active. Recheck on timeout as before.
-        let mut check_ready = pending.len() != 1 || !prioritize;
+        let mut check_ready = smallest || pending.len() != 1 || !prioritize;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
             }
+            // Only the immediate group before a real memory wait is
+            // independent of the untranslated suffix. An arbitrary gap
+            // could hide a setup sync, a readback or a preparation hazard.
+            if send.is_some() && prefix.advance(&slots, &mut out, true) {
+                let flush = send.take().unwrap();
+                if !out.is_empty() {
+                    let start = std::time::Instant::now();
+                    flush(&out);
+                    send_us = start.elapsed().as_micros() as u64;
+                }
+            }
+            if let Some(rec) = first.take() {
+                run_inline(rec);
+                continue;
+            }
             if check_ready {
                 let claimed = {
                     let mut ready = held(&READY);
-                    claim_pending(&mut ready.queue, &pending)
+                    // Retry after a completion if workers are still waking.
+                    // With no queued work, only a timed-out wait needs a rescan.
+                    check_ready = smallest && !ready.queue.is_empty();
+                    claim_pending(
+                        &mut ready.queue, &pending, smallest,
+                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
+                    )
                 };
                 if let Some(rec) = claimed {
+                    check_ready = true;
                     run_inline(rec);
                     continue;
                 }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                check_ready = false;
             }
             if demand_boost {
                 // wait_for_change registers the first list's waiter and
@@ -2429,11 +2632,15 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
                     boost_owner(rec, false);
                 }
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one.
-            let target = &pending[0];
+            // While a prefix can still be sent, donate to the first gap
+            // in guest order. Promotion order is only for scheduling.
+            let gap = match send.as_ref().and_then(|_| slots.get(prefix.next)) {
+                Some(SubmissionSlot::Deferred(rec)) => Some(rec),
+                _ => None,
+            };
+            let target = gap.unwrap_or(&pending[0]);
             let inner = held(&target.inner);
-            if !target.done() {
+            if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                 let start = measure.then(|| (target.owner.load(Acquire), std::time::Instant::now()));
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if let Some((before, start)) = start {
@@ -2459,8 +2666,9 @@ pub(crate) fn submitted(lists: &[This]) -> SubmittedLists {
     } else {
         None
     };
-    let out = resolve_slots(slots);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
+    prefix.advance(&slots, &mut out, false);
+    debug_assert_eq!(prefix.next, slots.len());
+    let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     // Subsets of THIN_WAIT. Keep the existing trace allocation policy.
     if measure {
@@ -2676,11 +2884,16 @@ macro_rules! plain {
             $(Word::retain($a, f);)*
             f.put([Plain::$op as u64, $(Word::word($a)),*]);
         })*
+        /// The same numbers as constants: patterns of one jump table, where
+        /// a guard for each would be compared in turn.
+        mod plain_op {
+            $(pub(super) const $op: u64 = super::Plain::$op as u64;)*
+        }
         /// Whether `op` was one of them; made on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
-                $(n if n == Plain::$op as u64 => {
+                $(plain_op::$op => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
@@ -2757,20 +2970,16 @@ const ROOT_VIEW: u64 = after(18);
 /// can publish G-buffer bindings. Keep all of those and unknown opcodes.
 #[inline]
 const fn is_pure_state_op(op: u64) -> bool {
-    matches!(
-        op,
+    match op {
         RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
-            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
-    ) || op == Plain::COMPUTE_CONSTANT as u64
-        || op == Plain::GRAPHICS_CONSTANT as u64
+        | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+        | plain_op::COMPUTE_CONSTANT | plain_op::GRAPHICS_CONSTANT => true,
         // Capture, quad counters and CBV writer tracking run at translation
         // under diagnostics. ROOT_VIEW already took its size on the front.
-        || (!cfg!(feature = "diagnostics")
-            && (op == Plain::STENCIL_REF as u64
-                || op == Plain::DEPTH_BOUNDS as u64
-                || op == Plain::QUAD_MASK as u64
-                || op == Plain::COMPUTE_VIEW as u64
-                || op == Plain::GRAPHICS_VIEW as u64))
+        plain_op::STENCIL_REF | plain_op::DEPTH_BOUNDS | plain_op::QUAD_MASK
+        | plain_op::COMPUTE_VIEW | plain_op::GRAPHICS_VIEW => !cfg!(feature = "diagnostics"),
+        _ => false,
+    }
 }
 
 /// The bytes of `count` things at `items` (none if null).
@@ -3185,89 +3394,108 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
-    let (mut calls, mut closed) = (0u64, false);
-    let mut counts = ChunkCounts::default();
-    let mut skip = abandoned.load(Acquire);
-    // Helper re-borrows `back` freshly per opcode so cold `super::*` calls
-    // (such as `RESET`, `WAIT_*`, `WRITE*`, `CLOSE`) never alias an active recording borrow.
-    let back_mut = || -> &mut Recorded {
-        // SAFETY: `list` is always a non-thin back `List` owned exclusively by this translator.
-        unsafe { super::recording(list) }
-    };
-    for (op, w) in commands(stream) {
-        calls += 1;
-        if calls % 64 == 0 {
-            skip = abandoned.load(Acquire);
+fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
+    let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
+    let mut commands = commands(stream);
+    let mut closed = false;
+    // SAFETY: `list` is always a non-thin back `List` owned exclusively by
+    // this translator. The borrow ends with each run of calls, before a call
+    // that takes the list itself and so makes its own.
+    while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+        closed |= translate_call(list, op, w, recording);
+    }
+    (progress.calls, closed)
+}
+
+/// What [`translate`] keeps over a chunk.
+struct Progress {
+    calls: u64,
+    /// The recording was let go of: its calls are passed over.
+    skip: bool,
+    counts: ChunkCounts,
+}
+
+/// State, draws and dispatches, up to the next call that needs the list
+/// itself, which is returned (none: the stream is at its end).
+#[inline]
+fn translate_run<'a>(
+    back: &mut Recorded,
+    commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
+    recording: &Recording,
+    Progress { calls, skip, counts }: &mut Progress,
+) -> Option<(u64, &'a [u64])> {
+    for (op, w) in commands {
+        *calls += 1;
+        if *calls % 64 == 0 {
+            *skip = recording.abandoned.load(Acquire);
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            let back = back_mut();
             back.uploads.push(block);
-            if back.host.is_some() && !skip {
+            if back.host.is_some() && !*skip {
                 back.state.upload_block(place, size);
             }
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
+        if *skip && op != CLOSE && op != RESET {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
-            op if op == Plain::SET_PIPELINE as u64 => {
+            plain_op::SET_PIPELINE => {
                 let _zone = larp_tracy::zone_fine!("list: set pipeline");
                 let pipeline = word(w, 0) as This;
                 crate::pipeline::bound(pipeline);
-                super::with_back_state(back_mut(), |_, s| s.set_pipeline(pipeline));
+                super::with_back_state(back, |_, s| s.set_pipeline(pipeline));
             }
             TABLE => {
                 let _zone = larp_tracy::zone_fine!("list: table");
                 let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
                 let (handle, layout) = (w[1], noted.then_some(w[2]));
-                super::with_back_state(back_mut(), |_, s| s.set_table_noted(compute, slot, handle, layout));
+                super::with_back_state(back, |_, s| s.set_table_noted(compute, slot, handle, layout));
             }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
                 let (address, size) = (w[1], w[2]);
-                super::with_back_state(back_mut(), |_, s| s.set_view(compute, slot, address, size));
+                super::with_back_state(back, |_, s| s.set_view(compute, slot, address, size));
             }
-            op if op == Plain::GRAPHICS_VIEW as u64 => {
+            plain_op::GRAPHICS_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (slot, address) = (word(w, 0) as u32, word(w, 1));
                 #[cfg(feature = "diagnostics")]
                 crate::writers::view(false, slot, address, false);
-                super::with_back_state(back_mut(), |_, s| s.set_view(false, slot, address, 0));
+                super::with_back_state(back, |_, s| s.set_view(false, slot, address, 0));
             }
-            op if op == Plain::COMPUTE_VIEW as u64 => {
+            plain_op::COMPUTE_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (slot, address) = (word(w, 0) as u32, word(w, 1));
                 #[cfg(feature = "diagnostics")]
                 crate::writers::view(true, slot, address, false);
-                super::with_back_state(back_mut(), |_, s| s.set_view(true, slot, address, 0));
+                super::with_back_state(back, |_, s| s.set_view(true, slot, address, 0));
             }
-            op if op == Plain::GRAPHICS_CONSTANT as u64 => {
+            plain_op::GRAPHICS_CONSTANT => {
                 let (slot, value, offset) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(false, slot, &[value], offset));
+                super::with_back_state(back, |_, s| s.set_constants(false, slot, &[value], offset));
             }
-            op if op == Plain::COMPUTE_CONSTANT as u64 => {
+            plain_op::COMPUTE_CONSTANT => {
                 let (slot, value, offset) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(true, slot, &[value], offset));
+                super::with_back_state(back, |_, s| s.set_constants(true, slot, &[value], offset));
             }
             GRAPHICS_CONSTANTS => {
                 let _zone = larp_tracy::zone_fine!("list: constants");
                 let (slot, offset, count) = (w[0] as u32, (w[0] >> 32) as u32, w[1] as usize);
                 let values = at_slice::<u32>(w, 2, count);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(false, slot, values, offset));
+                super::with_back_state(back, |_, s| s.set_constants(false, slot, values, offset));
             }
             COMPUTE_CONSTANTS => {
                 let _zone = larp_tracy::zone_fine!("list: constants");
                 let (slot, offset, count) = (w[0] as u32, (w[0] >> 32) as u32, w[1] as usize);
                 let values = at_slice::<u32>(w, 2, count);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(true, slot, values, offset));
+                super::with_back_state(back, |_, s| s.set_constants(true, slot, values, offset));
             }
-            op if op == Plain::DRAW_INDEXED as u64 => {
+            plain_op::DRAW_INDEXED => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
                 counts.draws += 1;
                 let (indices, instances, first, base, first_instance) = (
@@ -3277,11 +3505,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     word(w, 3) as i32,
                     word(w, 4) as u32,
                 );
-                super::with_back_state(back_mut(), |host, s| {
+                super::with_back_state(back, |host, s| {
                     s.draw_indexed(host, indices, instances, first, base, first_instance)
                 });
             }
-            op if op == Plain::DRAW as u64 => {
+            plain_op::DRAW => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
                 counts.draws += 1;
                 let (vertices, instances, first, first_instance) = (
@@ -3290,17 +3518,17 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     word(w, 2) as u32,
                     word(w, 3) as u32,
                 );
-                super::with_back_state(back_mut(), |host, s| {
+                super::with_back_state(back, |host, s| {
                     s.draw(host, vertices, instances, first, first_instance)
                 });
             }
-            op if op == Plain::DISPATCH as u64 => {
+            plain_op::DISPATCH => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, false));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false));
             }
-            op if op == Plain::DISPATCH_X as u64 => {
+            plain_op::DISPATCH_X => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z, flags) = (
@@ -3312,9 +3540,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 #[cfg(feature = "diagnostics")]
                 super::note_dispatch_x_flags(flags);
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, threads));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, threads));
             }
-            op if op == Plain::DISPATCH_MESH as u64 => {
+            plain_op::DISPATCH_MESH => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
@@ -3324,9 +3552,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                         tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)")
                     });
                 }
-                super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
             }
-            op if op == Plain::DISPATCH_MESH_X as u64 => {
+            plain_op::DISPATCH_MESH_X => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, indirect) = (word(w, 0) as u32, word(w, 2));
@@ -3334,13 +3562,13 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
                 } else {
-                    super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                    super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
                 }
             }
-            op if op == Plain::EXECUTE_INDIRECT as u64 => {
+            plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;
                 super::execute_indirect_back(
-                    back_mut(),
+                    Some(&mut *back),
                     word(w, 0) as This,
                     word(w, 1) as u32,
                     word(w, 2) as This,
@@ -3353,48 +3581,48 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let _zone = larp_tracy::zone_fine!("list: vertex buffers");
                 let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
                 if w[1] == 0 {
-                    super::with_back_state(back_mut(), |_, s| s.clear_vertex_buffers(start, count));
+                    super::with_back_state(back, |_, s| s.clear_vertex_buffers(start, count));
                 } else {
                     let views = at_slice::<VertexView>(w, 2, count as usize);
-                    super::with_back_state(back_mut(), |_, s| s.set_vertex_buffers(start, views));
+                    super::with_back_state(back, |_, s| s.set_vertex_buffers(start, views));
                 }
             }
             INDEX_BUFFER => {
                 let _zone = larp_tracy::zone_fine!("list: index buffer");
                 let view = at_slice::<IndexView>(w, 1, n).first();
-                super::with_back_state(back_mut(), |_, s| s.set_index_buffer(view));
+                super::with_back_state(back, |_, s| s.set_index_buffer(view));
             }
-            op if op == Plain::TOPOLOGY as u64 => {
+            plain_op::TOPOLOGY => {
                 let topology = word(w, 0) as u32;
-                super::with_back_state(back_mut(), |host, s| s.set_topology(host, topology));
+                super::with_back_state(back, |host, s| s.set_topology(host, topology));
             }
             VIEWPORTS => {
                 let items = at_slice::<D3D12_VIEWPORT>(w, 1, n);
-                super::with_back_state(back_mut(), |host, s| s.set_viewports(host, items));
+                super::with_back_state(back, |host, s| s.set_viewports(host, items));
             }
             SCISSORS => {
                 let items = at_slice::<RECT>(w, 1, n);
-                super::with_back_state(back_mut(), |host, s| s.set_scissors(host, items));
+                super::with_back_state(back, |host, s| s.set_scissors(host, items));
             }
-            op if op == Plain::STENCIL_REF as u64 => {
+            plain_op::STENCIL_REF => {
                 let reference = word(w, 0) as u32;
-                super::with_back_state(back_mut(), |host, s| s.set_stencil_ref(host, reference));
+                super::with_back_state(back, |host, s| s.set_stencil_ref(host, reference));
             }
             BLEND_FACTOR => {
                 let factor = at_slice::<[f32; 4]>(w, 1, n).first();
-                super::with_back_state(back_mut(), |host, s| s.set_blend_factor(host, factor));
+                super::with_back_state(back, |host, s| s.set_blend_factor(host, factor));
             }
-            op if op == Plain::DEPTH_BOUNDS as u64 => {
+            plain_op::DEPTH_BOUNDS => {
                 let (min, max) = (f32::unword(word(w, 0)), f32::unword(word(w, 1)));
-                super::with_back_state(back_mut(), |host, s| s.set_depth_bounds(host, min, max));
+                super::with_back_state(back, |host, s| s.set_depth_bounds(host, min, max));
             }
-            op if op == Plain::QUAD_MASK as u64 => {
+            plain_op::QUAD_MASK => {
                 let mask = word(w, 0);
-                super::with_back_state(back_mut(), |_, s| s.set_quad_mask(mask));
+                super::with_back_state(back, |_, s| s.set_quad_mask(mask));
             }
             HEAPS => {
                 let items = at_slice::<This>(w, 1, n);
-                super::with_back_state(back_mut(), |_, s| s.set_heaps(items));
+                super::with_back_state(back, |_, s| s.set_heaps(items));
             }
             TARGETS => {
                 let _zone = larp_tracy::zone_fine!("list: targets");
@@ -3407,70 +3635,89 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     }
                 }
                 let depth = if w[2] != 0 { place(count) } else { 0 };
-                super::with_back_state(back_mut(), |host, s| s.set_targets(host, &handles[..count], depth));
+                super::with_back_state(back, |host, s| s.set_targets(host, &handles[..count], depth));
             }
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                if !carried {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                    continue;
-                }
-                let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
-                }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
-            }
-            CLEAR_RTV => {
-                super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {
-                let _ = run_plain(op, list, w);
-            }
+            _ => return Some((op, w)),
         }
     }
-    (calls, closed)
+    None
+}
+
+/// The rest of [`translate`]: a call made on the list itself, not on its
+/// borrowed recording. Whether it closed the list.
+#[inline(never)]
+fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool {
+    let n = w.first().map_or(0, |&n| n as usize);
+    match op {
+        RESET => {
+            // (Only whether there is an allocator is looked at.)
+            let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+            super::reset(list, allocator, w[0] as This);
+        }
+        CLOSE => {
+            super::close(list);
+            return true;
+        }
+        BARRIER => {
+            super::barrier(list, n as u32, at_or(w, 1));
+        }
+        BARRIER_GROUPS => {
+            let carried = w.get(1) == Some(&1);
+            if !carried {
+                super::barrier_groups(list, n as u32, std::ptr::null());
+                return false;
+            }
+            let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
+            let mut from = 2 + n;
+            for k in 0..n {
+                let head = w[2 + k];
+                let (kind, count) = (head as u32, (head >> 32) as u32);
+                let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                groups.push(Group { kind, count, records: at(w, from, bytes) });
+                from += bytes.div_ceil(8);
+            }
+            super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+        }
+        CLEAR_RTV => {
+            super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
+        }
+        CLEAR_DSV => {
+            super::clear_dsv(
+                list,
+                w[3..].as_ptr() as u64,
+                w[1] as u32,
+                Word::unword(w[2]),
+                (w[1] >> 32) as u8,
+                n as u32,
+                at(w, 3 + RECORD, n),
+            );
+        }
+        COPY_TEXTURE => {
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[1] >> 32) as usize;
+            super::copy_texture_region(
+                list,
+                at_or(w, 2),
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                at_or(w, 2 + step),
+                at(w, 2 + 2 * step, boxed),
+            );
+        }
+        plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64 => {
+            let _ = run_plain(op, list, w);
+            // A failed host allocation may have left no actual wait.
+            // SAFETY: the translator's own back, the call on it returned.
+            if prefix_flush() && !recording.cut.load(Relaxed) && super::waits_in(unsafe { super::recording(list) }) {
+                recording.publish_cut();
+            }
+        }
+        _ => {
+            let _ = run_plain(op, list, w);
+        }
+    }
+    false
 }
 
 /// The table of a list whose calls are written down: that of the others
@@ -3657,6 +3904,14 @@ mod scheduler_tests {
         r
     }
 
+    fn resolve_slots(slots: SubmissionSlots) -> SubmittedLists {
+        let mut out = SubmittedLists::with_capacity(slots.len());
+        let mut cursor = Prefix::default();
+        assert!(!cursor.advance(&slots, &mut out, false));
+        assert_eq!(cursor.next, slots.len());
+        out
+    }
+
     #[test]
     fn resolved_lists_stay_inline_through_eight_and_spill_without_truncating() {
         for count in [0, 1, 7, 8, 9, 64] {
@@ -3675,12 +3930,15 @@ mod scheduler_tests {
         let back = std::ptr::without_provenance::<u8>(2) as This;
         let ready = job(false);
         ready.back_ptr.store(back as usize, Release);
+        ready.done.store(true, Release);
         for repeats in [0, 1, 2, 20] {
             let mut slots = SubmissionSlots::new();
             let mut expected = Vec::new();
             for _ in 0..repeats {
                 slots.push(SubmissionSlot::Direct(direct));
-                slots.push(SubmissionSlot::Deferred(job(false)));
+                let elided = job(false);
+                elided.mark_empty_done();
+                slots.push(SubmissionSlot::Deferred(elided));
                 slots.push(SubmissionSlot::Deferred(ready.clone()));
                 slots.push(SubmissionSlot::Direct(std::ptr::null()));
                 expected.extend([direct, back, std::ptr::null()]);
@@ -3743,6 +4001,77 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn prefix_waits_for_the_first_gap_and_finishes_the_tail_once() {
+        let backs: Vec<_> = (0..4).map(|_| super::upload_tests::closed_list()).collect();
+        let ptr = |i: usize| (&raw const *backs[i]).cast::<crate::object::Object>();
+        let records: Vec<_> = (0..5).map(|_| job(false)).collect();
+        let fronts: Vec<_> = records.iter().map(|rec| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            list.thin.get_mut().unwrap().recording = Some(rec.clone());
+            list
+        }).collect();
+        let front = |i: usize| (&raw const *fronts[i]).cast::<crate::object::Object>();
+        // No back for slot 0 (elided) or 4 (missing). Slot 3 finishes
+        // before 1, while 2 publishes a cut but must not be inspected.
+        records[0].mark_empty_done();
+        records[1].back_ptr.store(ptr(1) as usize, Release);
+        records[2].back_ptr.store(ptr(2) as usize, Release);
+        records[3].back_ptr.store(ptr(3) as usize, Release);
+        let lists = [front(0), ptr(0), front(1), front(2), front(3), front(4), std::ptr::null()];
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        let mut executed = Vec::new();
+        let all = std::thread::scope(|scope| {
+            let jobs = &records;
+            let worker = scope.spawn(move || {
+                jobs[3].mark_empty_done();
+                jobs[2].publish_cut();
+                jobs[1].mark_empty_done();
+                let flushed = sent_rx.recv_timeout(std::time::Duration::from_secs(3));
+                jobs[4].mark_empty_done();
+                jobs[2].mark_empty_done();
+                flushed.unwrap();
+            });
+            let all = submitted_prefix(&lists, Some(|prefix: &[This]| {
+                assert_eq!(prefix, [ptr(0), ptr(1)]);
+                assert!(!records[2].done());
+                executed.extend_from_slice(prefix);
+                sent.send(()).unwrap();
+            }));
+            worker.join().unwrap();
+            all
+        });
+        assert_eq!(executed.len(), 2);
+        executed.extend_from_slice(&all[executed.len()..]);
+        assert_eq!(executed, [ptr(0), ptr(1), ptr(2), ptr(3), std::ptr::null()]);
+        assert_eq!(all.as_slice(), executed.as_slice());
+    }
+
+    #[test]
+    fn prefix_never_crosses_an_unknown_dependency_or_a_missing_back() {
+        let list = super::upload_tests::closed_list();
+        let ptr: This = (&raw const *list).cast();
+        let missing = job(false);
+        let gap = job(false);
+        let later = job(false);
+        later.publish_cut();
+        later.mark_empty_done();
+        use SubmissionSlot::{Deferred, Direct};
+        let slots = [Direct(ptr), Deferred(missing.clone()), Deferred(gap.clone()), Deferred(later), Direct(ptr)];
+        let mut out = SubmittedLists::new();
+        let mut cursor = Prefix::default();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!((cursor.next, out.len()), (1, 1));
+        missing.mark_empty_done();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!((cursor.next, out.len()), (2, 1));
+        gap.back_ptr.store(ptr as usize, Release);
+        gap.mark_empty_done();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!(out.as_slice(), &[ptr, ptr, ptr]);
+    }
+
+    #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
         for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
             (16, 8, 8), (24, 12, 8)]
@@ -3760,7 +4089,7 @@ mod scheduler_tests {
     fn pressure_ages_without_new_reads_and_steps_down_only_after_quiet_intervals() {
         use Pressure::*;
         let bus = StreamPressure::default();
-        let sample = |now| bus.sample(now, true, true);
+        let sample = |now| bus.sample(now, true, false);
         assert_eq!(sample(0), Calm);
         bus.publish(1, 10, false);
         assert_eq!(sample(21), Calm);
@@ -3782,7 +4111,7 @@ mod scheduler_tests {
         assert_eq!(sample(711), Calm);
         assert_eq!(sample(712), Active);
         assert_eq!(sample(715), Critical);
-        assert_eq!(bus.sample(716, false, true), Calm);
+        assert_eq!(bus.sample(716, false, false), Calm);
     }
 
     #[test]
@@ -3790,20 +4119,75 @@ mod scheduler_tests {
         use Pressure::*;
         let bus = StreamPressure::default();
         bus.publish(4, 0, false);
-        assert_eq!(bus.sample(0, true, true), Active);
+        assert_eq!(bus.sample(0, true, false), Active);
         bus.detiles.store(3, Release);
         for now in 1..=151 {
             bus.publish(1, now, true);
-            assert_eq!(bus.sample(now, true, true), if now < 151 { Active } else { Calm });
+            assert_eq!(bus.sample(now, true, false), if now < 151 { Active } else { Calm });
         }
         bus.publish(16, 0, true);
         bus.detiles.store(24, Release);
-        assert_eq!(bus.sample(200, false, true), Calm);
+        assert_eq!(bus.sample(200, false, false), Calm);
         assert_eq!(bus.state.load(Acquire), 0);
     }
 
     #[test]
-    fn read_publication_and_urgent_reader_boost_share_the_stream_switch() {
+    fn runtime_rollbacks_default_on_and_honor_the_process_environment() {
+        for (key, actual) in [
+            ("LARP_THIN_BOOST_CAP_STREAMING", streaming_boost_cap()),
+            ("LARP_THIN_STEAL_SMALLEST", steal_smallest()),
+            ("LARP_THIN_PREFIX_FLUSH", prefix_flush()),
+        ] {
+            let value = std::env::var(key).ok();
+            assert_eq!(actual, default_on_flag(value.as_deref()), "{key}");
+            assert!(default_on_flag(None));
+            assert!(!default_on_flag(Some("0")));
+        }
+    }
+
+    #[test]
+    fn streaming_cap_reserves_a_donor_without_shedding_or_parking() {
+        use Pressure::*;
+        for (waiting, age, detiles) in [(1, 15, 0), (8, 0, 0), (0, 0, 12), (16, 40, 24)] {
+            let bus = StreamPressure::default();
+            bus.publish(waiting, 0, true);
+            bus.detiles.store(detiles, Release);
+            assert_eq!(bus.sample(age, false, false), Calm);
+            let level = bus.sample(age, false, true);
+            assert_eq!(level, BoostOnly);
+            assert!(!translate_inline(true, false, || level));
+            assert_eq!(background_limit(6, level), 6);
+            assert_eq!(boost_cap(12, 6, level), 4);
+            assert_eq!(boost_cap(6, 2, level), 1);
+            assert_eq!(boost_cap(12, 1, level), 1);
+            let count = AtomicUsize::new(0);
+            for _ in 0..3 {
+                assert!(reserve_boost(&count, 3, || true));
+            }
+            assert!(!reserve_boost(&count, 3, || unreachable!()));
+            assert!(reserve_boost(&count, 4, || true));
+            assert!(!reserve_boost(&count, 4, || unreachable!()));
+            bus.publish(0, 0, false);
+            bus.detiles.store(0, Release);
+            assert_eq!(bus.sample(50, false, true), BoostOnly);
+            assert_eq!(bus.sample(99, false, true), BoostOnly);
+            assert_eq!(bus.sample(100, false, true), Calm);
+        }
+        let bus = StreamPressure::default();
+        bus.publish(7, 0, true);
+        bus.detiles.store(11, Release);
+        assert_eq!(bus.sample(14, false, true), Calm);
+        for cap in [false, true] {
+            let legacy = bus.sample(40, true, cap);
+            assert_eq!(legacy, Critical);
+            assert!(translate_inline(true, false, || legacy));
+            assert_eq!(background_limit(6, legacy), 3);
+            assert_eq!(boost_cap(12, 6, legacy), 5);
+        }
+    }
+
+    #[test]
+    fn read_publication_does_not_opt_in_the_legacy_reader_boost() {
         for asked in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!opt_in_flag(asked));
         }
@@ -3813,8 +4197,8 @@ mod scheduler_tests {
         let enabled = opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref());
         assert_eq!(update_dstorage_pressure(16, Some(std::time::Instant::now()), true), enabled);
         let bus = stream();
-        assert_eq!(bus.reads.load(Acquire) != 0, enabled);
-        if !enabled {
+        assert_eq!(bus.reads.load(Acquire) != 0, stream_enabled());
+        if !stream_enabled() {
             assert_eq!(stream_pressure(), Pressure::Calm);
         }
         update_dstorage_pressure(0, None, false);
@@ -3841,16 +4225,16 @@ mod scheduler_tests {
             let active = if shed { Active } else { Calm };
             let severe = if shed { Critical } else { Calm };
             bus.publish(4, 1, false);
-            assert_eq!(bus.sample(1, true, shed), active);
+            assert_eq!(bus.sample(1, shed, false), active);
             bus.publish(16, 1, false);
-            assert_eq!(bus.sample(1, true, shed), severe);
+            assert_eq!(bus.sample(1, shed, false), severe);
             let bus = StreamPressure::default();
             bus.detiles.store(8, Release);
-            assert_eq!(bus.sample(1, true, shed), active);
+            assert_eq!(bus.sample(1, shed, false), active);
             bus.detiles.store(24, Release);
-            assert_eq!(bus.sample(2, true, shed), severe);
+            assert_eq!(bus.sample(2, shed, false), severe);
             bus.publish(0, 0, false);
-            assert_eq!(bus.sample(500, true, shed), severe);
+            assert_eq!(bus.sample(500, shed, false), severe);
             assert!(!translate_inline(true, true, || unreachable!()));
             assert_eq!(translate_inline(true, false, || severe), shed);
             assert!(!translate_inline(true, false, || Calm));
@@ -3995,10 +4379,63 @@ mod scheduler_tests {
             front.submitted = submitted;
             front.begin(0, std::ptr::null());
             let next = front.recording.as_ref().unwrap();
-            assert_eq!(next.cost.load(Relaxed), if submitted { 320 } else { 0 });
+            assert_eq!(next.estimated_cost(), if submitted { 320 } else { 0 });
+            assert_eq!(next.cost.load(Relaxed), 0);
             assert!(!next.done());
             assert_eq!(next.translated_words.load(Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn inherited_cost_expires_without_a_valid_sample_but_seeds_the_next_measurement() {
+        use std::time::Duration;
+        for elapsed in [Duration::ZERO, Duration::from_millis(3), Duration::from_millis(2)] {
+            let mut first = Recording::new(0);
+            first.inherited_cost = 224;
+            let mut front = Front::default();
+            let first = Arc::new(first);
+            first.handed_words.store(256, Relaxed);
+            assert_eq!(first.remaining_work(), 224);
+            let saved = COST_REFERENCE.replace([1_600, 0]);
+            first.observe_cost(256, elapsed);
+            COST_REFERENCE.set(saved);
+            first.translated_words.store(256, Release);
+            first.done.store(true, Release);
+            front.recording = Some(first);
+            front.submitted = true;
+            front.begin(0, std::ptr::null());
+            let next = front.recording.as_ref().unwrap();
+            next.handed_words.store(256, Relaxed);
+            // The inclusive 2 ms limit admits a sample clipped at 2x.
+            let expected = if elapsed == Duration::from_millis(2) { 296 } else { 256 };
+            assert_eq!(next.remaining_work(), expected);
+            // Several small external flushes can add up to a long recording.
+            for _ in 0..8 {
+                next.observe_cost(32, Duration::from_micros(1));
+            }
+            next.translated_words.store(256, Release);
+            next.done.store(true, Release);
+            assert_eq!(next.next_cost(0), 0);
+        }
+    }
+
+    #[test]
+    fn cost_sampling_keeps_its_phase_across_pauses_and_owner_changes() {
+        let rec = Recording::new(0);
+        let mut sampled = Vec::new();
+        for index in 0..9 {
+            assert!(!rec.cost_due(COST_MIN_WORDS - 1));
+            if rec.cost_due(COST_MIN_WORDS) {
+                sampled.push(index);
+            }
+            // Each activation starts with zero locally completed chunks.
+            held(&rec.inner).advance(&rec.translated);
+        }
+        assert_eq!(sampled, [0, 4, 8]);
+        rec.translated.store(u64::MAX, Release);
+        assert!(!rec.cost_due(COST_MIN_WORDS));
+        held(&rec.inner).advance(&rec.translated);
+        assert!(rec.cost_due(COST_MIN_WORDS));
     }
 
     #[test]
@@ -4022,7 +4459,7 @@ mod scheduler_tests {
         assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &small));
         let mut pending = [big.clone(), small.clone()];
         let ready = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 1 });
-        let (first, wake) = promote_pending(&mut pending, &ready, true, None);
+        let (first, wake) = promote_pending(&mut pending, &ready, true, None, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &small));
         assert_eq!(wake, 1);
         assert!(Arc::ptr_eq(&held(&ready).queue[0], &big));
@@ -4047,7 +4484,7 @@ mod scheduler_tests {
                 let queue = Mutex::new(ReadyQueue { queue: pending.iter().cloned().collect(), idle });
                 let mut expected = pending.clone();
                 if count > 1 && swap { expected.swap(0, 1); }
-                let (inline, wake) = promote_pending(&mut pending, &queue, rank, Some(768));
+                let (inline, wake) = promote_pending(&mut pending, &queue, rank, Some(768), false);
                 assert!(Arc::ptr_eq(&inline.unwrap(), &expected[0]));
                 assert_eq!(wake, idle.min(count - 1));
                 let ready = held(&queue);
@@ -4076,7 +4513,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -4118,12 +4555,87 @@ mod scheduler_tests {
         let foreign = job(true);
         let mut q = VecDeque::from([a.clone(), foreign.clone(), b.clone()]);
         let batch = [a.clone(), b.clone(), b.clone()];
-        assert!(Arc::ptr_eq(&claim_pending(&mut q, &batch).unwrap(), &a));
-        assert!(Arc::ptr_eq(&claim_pending(&mut q, &batch).unwrap(), &b));
-        assert!(claim_pending(&mut q, &batch).is_none());
+        assert!(Arc::ptr_eq(&claim_pending(&mut q, &batch, false, 0, 0).unwrap(), &a));
+        assert!(Arc::ptr_eq(&claim_pending(&mut q, &batch, false, 0, 0).unwrap(), &b));
+        assert!(claim_pending(&mut q, &batch, false, 0, 0).is_none());
         assert_eq!(q.len(), 1);
         assert!(Arc::ptr_eq(&q[0], &foreign));
-        assert!(claim_pending(&mut q, &[]).is_none());
+        assert!(claim_pending(&mut q, &[], false, 0, 0).is_none());
+    }
+
+    #[test]
+    fn single_promoted_recording_stays_claimable_if_the_last_worker_exits() {
+        let wanted = job(true);
+        let other = job(false);
+        let mut pending = [wanted.clone()];
+        let queue = Mutex::new(ReadyQueue {
+            queue: VecDeque::from([other.clone(), wanted.clone()]),
+            idle: 1,
+        });
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None, true);
+        assert!(first.is_none());
+        assert_eq!(wake, 1);
+        let ready = &mut held(&queue).queue;
+        assert!(Arc::ptr_eq(&ready[0], &wanted));
+        assert!(claim_pending(ready, &pending, true, 0, 1).is_none());
+        assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 0, 0).unwrap(), &wanted));
+        assert!(claim_pending(ready, &pending, true, 0, 0).is_none());
+        assert_eq!(ready.len(), 1);
+        assert!(Arc::ptr_eq(&ready[0], &other));
+    }
+
+    #[test]
+    fn workers_get_first_pick_and_submit_takes_the_smallest_fifo_tie() {
+        for n in [3, 20] {
+            let jobs: Vec<_> = (0..n).map(|i| {
+                let r = job(true);
+                r.handed_words.store(if i < 2 { 1 } else { i as u64 * 100 }, Release);
+                r
+            }).collect();
+            let mut pending = jobs.clone();
+            pending.push(jobs[0].clone());
+            let other = job(false);
+            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
+            held(&queue).queue.push_front(other.clone());
+            let (first, wake) = promote_pending(&mut pending, &queue, true, None, true);
+            assert!(first.is_none());
+            assert_eq!(wake, n);
+            let ready = &mut held(&queue).queue;
+            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+            assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
+            for expected in &jobs[..2] {
+                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
+            }
+            // Even if every spawn failed, the submitter makes progress.
+            while claim_pending(ready, &pending, true, 0, 0).is_some() {}
+            assert_eq!(ready.len(), 1);
+            assert!(Arc::ptr_eq(&ready[0], &other));
+        }
+    }
+
+    #[test]
+    fn simultaneous_worker_and_smallest_steals_have_one_owner_each() {
+        let jobs: Vec<_> = (1..=64).map(|words| {
+            let r = job(true);
+            r.handed_words.store(words, Release);
+            r
+        }).collect();
+        let ready = Mutex::new(VecDeque::from(jobs.clone()));
+        let start = std::sync::Barrier::new(2);
+        let claims = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                std::iter::from_fn(|| take_required(&mut held(&ready), true)).collect::<Vec<_>>()
+            });
+            start.wait();
+            let mut claims: Vec<_> = std::iter::from_fn(|| {
+                claim_pending(&mut held(&ready), &jobs, true, 1, 1)
+            }).collect();
+            claims.extend(worker.join().unwrap());
+            claims
+        });
+        assert_eq!(claims.len(), jobs.len());
+        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
     }
 
     #[test]
@@ -4142,7 +4654,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None, false);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -4185,7 +4697,7 @@ mod scheduler_tests {
             queue: pending.iter().rev().cloned().collect(),
             idle: RANKED_PROMOTION,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true, None);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &expected[0]));
         assert_eq!(wake, expected.len() - 1);
         assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(expected[1..].iter().map(Arc::as_ptr)));
@@ -4219,7 +4731,7 @@ mod scheduler_tests {
                             hits.push_back(expected.remove(i).unwrap());
                         }
                     }
-                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
+                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, None, false);
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
@@ -4238,7 +4750,7 @@ mod scheduler_tests {
             let submit = || {
                 let mut pending = jobs.clone();
                 gate.wait();
-                promote_pending(&mut pending, &queue, true, None).0.unwrap()
+                promote_pending(&mut pending, &queue, true, None, false).0.unwrap()
             };
             let a = scope.spawn(submit);
             let b = scope.spawn(submit);
@@ -4267,7 +4779,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true, None);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
@@ -5417,6 +5929,40 @@ mod upload_tests {
         assert!(super::BACKS_MOST * 2 <= 96);
     }
 
+    #[test]
+    fn only_shells_that_hold_nothing_are_kept_past_the_limit() {
+        let pools = Default::default();
+        let retire = |back: Box<List>| {
+            let mut recording = super::Recording::new(0);
+            let inner = recording.inner.get_mut().unwrap();
+            inner.closed = true;
+            inner.back = Box::into_raw(back) as usize;
+            recording.retire_back(&pools);
+        };
+        let kept = || super::held(&pools[usize::from(compute_for(0))]).len();
+        for _ in 0..super::BACKS_MOST + 20 {
+            let mut back = back_list_boxed(0);
+            // Its state was used, or its tables given back.
+            back.recorded.get_mut().unwrap().tables_done();
+            retire(back);
+        }
+        assert_eq!(kept(), super::BACKS_MOST);
+        for _ in 0..super::BACKS_PRISTINE_MOST {
+            let mut back = back_list_boxed(0);
+            // A submission took the recording and left a cleared state.
+            let list = back.recorded.get_mut().unwrap();
+            list.pristine = false;
+            list.taken = true;
+            drop(list.take_payload());
+            retire(back);
+        }
+        assert_eq!(kept(), super::BACKS_PRISTINE_MOST);
+        for addr in super::held(&pools[usize::from(compute_for(0))]).drain(..) {
+            // SAFETY: the isolated pool owns each returned shell exactly once.
+            unsafe { drop(Box::from_raw(addr as *mut List)) };
+        }
+    }
+
     fn drop_and_reclaim_back(back: Box<List>) -> Box<List> {
         let mut recording = super::Recording::new(0);
         let addr = Box::into_raw(back) as usize;
@@ -5440,6 +5986,8 @@ mod upload_tests {
             let lease = lease_tests::stub();
             list.host = Some(lease.clone());
             list.closed = true;
+            // As the reset that gave it the host does.
+            assert!(std::mem::take(&mut list.pristine));
             let inner = recording.inner.get_mut().unwrap();
             inner.closed = true;
             inner.back = Box::into_raw(back) as usize;
@@ -5465,13 +6013,15 @@ mod upload_tests {
         use windows::core::Interface;
         let pools = Default::default();
         let host = crate::host::host().expect("D3D12 host");
-        let mut native = host.new_closed_list_for(false).unwrap();
+        let mut native = Box::new(host.new_closed_list_for(false).unwrap());
         let identity = native.list.as_raw();
         for _ in 0..200 {
             let mut recording = super::Recording::new(0);
             let mut back = back_list_boxed(0);
             native.open();
-            back.recorded.get_mut().unwrap().host = Some(HostLease::new(native));
+            let list = back.recorded.get_mut().unwrap();
+            list.host = Some(HostLease::new(native));
+            list.pristine = false;
             recording.inner.get_mut().unwrap().back = Box::into_raw(back) as usize;
             recording.abandoned.store(true, super::Relaxed);
             recording.retire_back(&pools);
@@ -5511,7 +6061,7 @@ mod upload_tests {
             let address = bytes.as_ptr() as u64;
             let shadow = crate::shadow::find(address, 4).unwrap();
             let mut back = closed_list();
-            let host = HostLease::new(device.new_list().unwrap());
+            let host = HostLease::new(Box::new(device.new_list().unwrap()));
             let slab = host.card_constants_at(&shadow, address, 4).unwrap();
             assert!(!host.released());
             back.recorded.get_mut().unwrap().host = Some(host);
@@ -5616,10 +6166,10 @@ mod upload_tests {
 
                     let mut back = closed_list();
                     let back_this: This = (&raw mut *back).cast_const().cast();
-                    let abandoned = std::sync::atomic::AtomicBool::new(false);
+                    let recording = super::Recording::new(0);
 
                     barrier.wait();
-                    let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+                    let (calls, closed) = super::translate(back_this, &stream, &recording);
                     assert_eq!(calls, 6); // RESET + 3 draws + 2 dispatches
                     assert!(!closed);
                 });
@@ -5667,8 +6217,8 @@ mod upload_tests {
             // Translate on a hostless back list (verifies SmallVec decode without panic/OOB).
             let mut back = closed_list();
             let back_this: This = (&raw mut *back).cast_const().cast();
-            let abandoned = std::sync::atomic::AtomicBool::new(false);
-            let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+            let recording = super::Recording::new(0);
+            let (calls, closed) = super::translate(back_this, &stream, &recording);
             assert_eq!(calls, 1);
             assert!(!closed);
         }

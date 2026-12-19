@@ -8,6 +8,7 @@ pub mod prompts;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
+pub mod tree_lod;
 
 /// A single machine-code patch within a known build image.
 #[derive(Debug, Clone, Copy)]

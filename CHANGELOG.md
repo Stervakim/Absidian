@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9 DX12
+
+- Integrated the Windows DX12 CPU, streaming, memory and renderer changes from Vodka 0.8.1 on Absidian 0.1.8.
+- Retained adaptive preparation, Thin, local shadows, texture cache v2, optional NTC and the Absidian updater.
+- Ported the in-game settings and performance overlays, including anisotropic filtering and a separate NTC collection card. Added the corresponding launcher settings and VRAM estimates.
+
 ## 0.1.8 CPU & Memory
 
 - Schedule Thin translation using sampled block costs within each priority class.

@@ -99,8 +99,10 @@
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
-// The byte atlas also needs visibility in [0, 1] before the square root. A sum of nine
-// samples can exceed 1 and saturate the stored byte. Average only the wide class-zero result.
+// Wide class-zero lanes average the center and eight exchanged samples in linear space
+// for both atlas widths. Other lanes keep their Poisson result. See the PengVIn contributors'
+// crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs, 92932246 (GPL-3.0-or-later),
+// following Hufflez's fix. Adapted for Absidian's HLSL and byte layout on 2026-12-19.
 
 static uint _167;
 
@@ -1676,9 +1678,7 @@ void comp_main()
         _5309 = xch[_5305];
     }
     float _5347 = asfloat(_5309) + asfloat(_5303);
-    // Only _4913 selects this sum. Keep the half-width atlas and _4852 unchanged.
-    if ((_175 & 1u) == 0u) _5347 = saturate(_5347 * (1.0f / 9.0f));
-    uint _5349 = _4913 ? asuint(_5347) : _4852;
+    uint _5349 = _4913 ? asuint(saturate(_5347 * (1.0f / 9.0f))) : _4852;
     // The record, map entry and spread are uniform over the 8x8 group.
     // All 64 lanes must reach the filter barriers, including masked lanes.
     if ((_175 & 1u) == 0u && _162 > 0u && _201 >= 256u && _201 != 0xffffffffu && _544 > 2.0f)

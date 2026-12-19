@@ -74,6 +74,43 @@ const absidianLabels = [
   "VODKA v{0} · Quick settings save automatically and apply when the game starts.",
   "{0} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
   "VODKA {0} is available",
+  "No matching bundled vodka.exe found.",
+  "Use bundled vodka.exe",
+  "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA core.",
+  "Incomplete bundled shader pack ({0} missing) in {1}. Restore the matching pack or select the new vodka.exe in Settings → Launcher → Folders → VODKA core. Missing files: {2}",
+  "How many shaders VODKA compiles before the game starts. Full prevents the most stutter. Fast starts sooner but stutters more.",
+  "Writes VODKA’s recommended shader settings to the NVIDIA driver. Windows asks for administrator approval.",
+  "Check the VODKA core in Settings → Launcher → Folders.",
+  "That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders.",
+  "Check the VODKA core in Settings → Launcher → Folders first.",
+  "Check the game folder and VODKA core in Settings → Launcher → Folders.",
+  "Choose the VODKA core in Settings → Launcher → Folders first.",
+  "Choose a folder outside the VODKA source tree",
+  "Downloaded release archive contained no VODKA files",
+  "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
+  "Stop the current VODKA operation before installing runtimes",
+  "The VODKA executable needs a parent directory",
+  "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
+  "{0}. VODKA is tuned and tested on NVIDIA only.",
+  "{0}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build.",
+  "{0} reports DXR tier {1} to VODKA. Its lighting needs tier 1.1.",
+  "{0} reports no DXR support to VODKA. Its lighting needs tier 1.1.",
+  "This puts back the exact pagefile settings VODKA saved before its change.",
+  "On (set by VODKA)",
+  "VODKA changes one NVIDIA driver setting, for {0} only. Other games and your global NVIDIA settings stay as they are.",
+  "The setting was changed outside VODKA, so nothing was changed. Check it by hand.",
+  "An earlier VODKA change is still in place. Restore it first.",
+  "Set up in a way VODKA does not change automatically. Check it in the Windows Virtual memory settings.",
+  "Turned off in VODKA's launch settings, so lighting is simplified.",
+  "There is no VODKA pagefile change to restore. Recheck to refresh.",
+  "There is no VODKA DXR change to restore. Recheck to refresh.",
+  "Select a VODKA core (vodka.exe) from a VODKA release first.",
+  "No drive has enough free space for VODKA to add a pagefile safely (about 30 GB). Free up space and press Recheck all, or set it by hand:",
+  "In Windows Settings, open System, Display, Graphics and set vodka.exe to High performance.",
+  "Restart VODKA and press Recheck all.",
+  "VODKA only changes this itself when vodka.exe has an NVIDIA profile of its own. To change it by hand:",
+  "Open NVIDIA Profile Inspector and select the profile that contains vodka.exe.",
+  "Close VODKA completely, start it again and press Recheck all.",
 ] as const
 
 const absidianEngineCopy = {
@@ -135,8 +172,15 @@ export async function setLanguage(value: string, system: string | null): Promise
   if (serial !== request) return null
   if (document.documentElement.dataset?.brand === 'absidian') {
     const branded = { ...table }
-    for (const key of absidianLabels) branded[key] = (table[key] ?? key).replaceAll('VODKA core', 'Absidian engine').replaceAll('VODKA', 'Absidian')
-    for (const [key, [en, ru]] of Object.entries(absidianEngineCopy)) branded[key] = next === 'ru' ? ru : en
+    // Substitute launcher's own strings before interpolating user paths and diagnostics.
+    for (const key of [...absidianLabels, ...Object.keys(absidianEngineCopy)]) {
+      branded[key] = (table[key] ?? key)
+        .replaceAll('VODKA core', 'Absidian engine').replaceAll('VODKA', 'Absidian')
+        .replaceAll('vodka.exe', 'Absidian.exe').replaceAll('vodka-win64.zip', 'absidian-win64.zip')
+    }
+    for (const [key, [en, ru]] of Object.entries(absidianEngineCopy)) {
+      if (next === 'ru' || next === 'en' || !table[key]) branded[key] = next === 'ru' ? ru : en
+    }
     messages = branded
   } else {
     messages = table
@@ -151,13 +195,19 @@ export function getLanguage(): Locale {
   return language
 }
 
+/** Joins short facts in one line, such as a date and a slot count. */
+export function listSeparator(): string {
+  const language = getLanguage()
+  return language === 'ar' ? '، ' : /^(zh|ja)/.test(language) ? '、' : ', '
+}
+
 export function t(source: string, ...args: (string | number)[]): string {
   const text = Object.hasOwn(messages, source) ? messages[source] : source
   if (!args.length) return text
   // Keep the two operands together in an RTL sentence. The inner isolates
   // still protect each operand (including Arabic digits and localized units).
   const template = language === 'ar'
-    ? text.replace(/\{\d+\}\s*\/\s*\{\d+\}/g, '\u2066$&\u2069')
+    ? text.replace(/\{\d+\}\s*[/-]\s*\{\d+\}/g, '\u2066$&\u2069')
     : text
   const formatted = template.replace(/\{(\d+)\}/g, (key, index) => {
     const value = args[Number(index)]
@@ -167,6 +217,6 @@ export function t(source: string, ...args: (string | number)[]): string {
   })
   // Runtime downloads also join two separately formatted sizes with a slash.
   // Keep each value with its unit and the separator between two LTR runs.
-  if (language === 'ar' && /^\{0\} (?:[KMG]i)?B$/.test(source)) return '\u200e\u2066' + formatted + '\u2069\u200e'
+  if (language === 'ar' && /^\{0\} (?:[KMG]i?)?B$/.test(source)) return '\u200e\u2066' + formatted + '\u2069\u200e'
   return formatted
 }
