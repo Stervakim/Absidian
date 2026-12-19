@@ -17,7 +17,7 @@ registerHooks({
     return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
   },
 })
-const { settingsSections, startOnly, parents } = await import('../src/pages/settings/sections.ts')
+const { settingsSections, startOnly, parents, groups } = await import('../src/pages/settings/sections.ts')
 const { renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -729,4 +729,22 @@ test('index.html avoids inline <style> tags and Tauri CSP explicitly allows styl
   assert.doesNotMatch(html, /<style[\s>]/i)
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/boot-splash\.css"/)
   assert.match(tauriConf.app.security.csp, /style-src-attr\s+'unsafe-inline'/)
+})
+
+test('normal settings pages expose the new detail, camera and pad controls without hiding older ones', () => {
+  const view = {
+    groups,
+    fields: keys => keys.map(k => '[' + k + ']').join(''),
+    group: (_, contents) => contents,
+    renderKeybindsTab: () => '',
+  }
+  runHandlers(view, 'renderSection')
+  for (const [id, keys] of Object.entries({
+    graphics: ['console', 'detailPreset', 'treeLod', 'lightRtLocalShadows', 'lightLightingQuality'],
+    controls: ['dsInput', 'dsTriggers', 'dsHaptics', 'dsTriggerPercent', 'dsRumblePercent', 'dsHapticsPercent', 'dsLightPercent'],
+    game: ['first_person_fov', 'fovFirstPersonFoot', 'fovThirdPersonVehicle', 'minimapZoom'],
+  })) {
+    const page = view.renderSection({ id }, false)
+    for (const key of keys) assert.equal(page.split('[' + key + ']').length, 2, key)
+  }
 })

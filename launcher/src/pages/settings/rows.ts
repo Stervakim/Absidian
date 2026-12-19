@@ -131,7 +131,9 @@ function group(label: string, contents: string): string {
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
     case 'controls':
-      return renderKeybindsTab(false) + group('Controller', fields(groups.controls![2][1]))
+      return renderKeybindsTab(false) + groups.controls!
+        .filter(([, keys]) => !keys.includes('keybinds') && !keys.includes('nativeAim'))
+        .map(([label, keys]) => group(label, fields(keys))).join('')
     case 'keybinds':
       return renderKeybindsTab()
     case 'launcher':
@@ -161,7 +163,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     }
     case 'graphics':
       // Presets sit above the list. Search still finds them as a row.
-      if (!filtering) return fields(['console']) +
+      if (!filtering) return fields(groups.graphics![0][1].filter(key => key !== 'preset')) +
         groups.graphics!.slice(1).map(([label, keys]) => group(label, fields(keys))).join('')
     // falls through
     default:
