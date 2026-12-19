@@ -13,7 +13,7 @@ use layout::Layout;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfView {
-    /// The version of the `vodka.exe` that runs.
+    /// The running Absidian core release.
     pub version: String,
     /// The title's own frames a second, over the last second.
     pub fps: Option<f32>,
@@ -60,6 +60,15 @@ pub struct Full {
     pub shared: Option<(u64, u64)>,
     pub frame_warp: Option<FrameWarp>,
     pub pipelines: Pipelines,
+    /// Absent when the optional BCn cache has not been enabled.
+    pub texture_cache: Option<TextureCache>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureCache {
+    Restoring,
+    Unavailable,
+    Active { hits: u64, requests: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

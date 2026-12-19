@@ -8,6 +8,9 @@ use std::sync::{
 };
 
 const BUDGET: usize = 32 << 20;
+// Leave room for mirrors of actually reused textures and in-session
+// publications. Both share the original hard cap through reserve().
+const RESTORE_LIMIT: usize = BUDGET * 3 / 4;
 const EMPTY: usize = 256;
 struct Entry {
     key: Digest,
@@ -241,41 +244,80 @@ impl Mirror {
     }
 }
 
+struct Candidate {
+    key: Digest,
+    len: usize,
+    index: Vec<u8>,
+    digest: Digest,
+}
+
 impl Store {
-    fn restore_slot(&self, slot: usize) -> Result<(), Stop> {
-        let Some(idx) = self.disk.read(&format!("{slot:02x}.idx"), record::INDEX)? else {
-            return Ok(());
+    fn candidate(&self, slot: usize) -> Result<Option<Candidate>, Stop> {
+        let Some(index) = self.disk.read(&format!("{slot:02x}.idx"), record::INDEX)? else {
+            return Ok(None);
         };
-        let key: Digest = idx
-            .get(16..48)
-            .ok_or(Stop::Corrupt)?
-            .try_into()
-            .map_err(|_| Stop::Corrupt)?;
+        let key: Digest = index[16..48].try_into().map_err(|_| Stop::Corrupt)?;
         if key[0] as usize != slot {
             return Err(Stop::Corrupt);
         }
-        let len = usize::try_from(u64::from_le_bytes(idx[56..64].try_into().unwrap()))
+        let len = usize::try_from(u64::from_le_bytes(index[56..64].try_into().unwrap()))
             .map_err(|_| Stop::Corrupt)?;
-        let digest = record::checked_index(&idx, &key, len)?;
-        if self.ram.used.load(Ordering::Relaxed) + len > BUDGET {
+        let digest = record::checked_index(&index, &key, len)?;
+        Ok(Some(Candidate { key, len, index, digest }))
+    }
+
+    fn restore_slot(&self, item: Candidate, limit: usize) -> Result<(), Stop> {
+        let Candidate { key, len, index, digest } = item;
+        if len > limit.saturating_sub(self.ram.used.load(Ordering::Relaxed)) {
             return Err(Stop::Pressure);
         }
         let bytes = self
             .disk
-            .read(&format!("{slot:02x}.seg"), len)?
+            .read(&format!("{:02x}.seg", key[0]), len)?
             .ok_or(Stop::Corrupt)?;
-        record::checked_payload(&idx, &bytes, digest)?;
+        record::checked_payload(&index, &bytes, digest)?;
         self.ram.install(key, bytes, true);
         Ok(())
     }
+
     pub(super) fn restore(&self) {
-        for slot in 0..256 {
-            if let Err(e) = self.restore_slot(slot) {
-                let _ = self.ram.slots[slot].set(Err(e));
+        self.restore_bounded(RESTORE_LIMIT);
+    }
+
+    fn restore_bounded(&self, limit: usize) {
+        // This runs only on the writer. Read each index once, validate it
+        // before sorting and never load a payload that cannot fit.
+        let mut candidates = Vec::with_capacity(self.ram.slots.len());
+        for (slot, cell) in self.ram.slots.iter().enumerate() {
+            match self.candidate(slot) {
+                Ok(Some(item)) => candidates.push(item),
+                Ok(None) => {}
+                Err(why) => {
+                    let _ = cell.set(Err(why));
+                }
+            }
+        }
+        candidates.sort_unstable_by_key(|item| (item.len, item.key[0]));
+        let mut loaded = 0usize;
+        let mut deferred = 0usize;
+        for item in candidates {
+            let slot = item.key[0] as usize;
+            match self.restore_slot(item, limit) {
+                Ok(()) => loaded += 1,
+                Err(why) => {
+                    deferred += usize::from(why == Stop::Pressure);
+                    let _ = self.ram.slots[slot].set(Err(why));
+                }
             }
         }
         self.ram.ready.store(true, Ordering::Release);
+        tracing::info!(
+            target: "abcent::texture_cache_v2", loaded, deferred,
+            resident_bytes = self.ram.used.load(Ordering::Relaxed),
+            "Texture cache v2: restored BCn rows"
+        );
     }
+
     pub(super) fn publish(&self, plan: &TexturePlan, bytes: Vec<u8>) -> Result<(), Stop> {
         self.put(plan, &bytes)?;
         self.ram.install(plan.key, bytes, false);

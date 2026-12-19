@@ -1,7 +1,7 @@
 //! What shows at the top of the picture: a warning, the limiter bar and the
 //! shaders' progress.
 
-use crate::canvas::{Canvas, Picture, SLANT};
+use crate::canvas::{Canvas, Picture};
 use crate::geometry::{Point, Rect, Size};
 use crate::text::{self, Face, TextStyle};
 use crate::theme::Theme;
@@ -34,13 +34,23 @@ impl Notice {
         let layout = self.layout(most);
         let Size { width, height } = layout.size;
         let mut canvas = Canvas::panel(layout.size, scale, theme.bg, opacity);
-        canvas.outline(Rect::new(0.0, 0.0, width, height), 10.0, 1.0, theme.line);
-        if matches!(self, Self::Warning { .. }) {
-            warning_icon(&mut canvas, theme, height);
+        let edge = match self {
+            Self::Warning { .. } | Self::Limiter(Limiter { urgent: true, .. }) => theme.warn,
+            Self::TextureCoverage { .. } => theme.ok,
+            _ => theme.accent,
+        };
+        canvas.outline(Rect::new(0.0, 0.0, width, height), 10.0, 1.0, theme.divider());
+        match self {
+            Self::Warning { .. } => warning_icon(&mut canvas, theme, height),
+            Self::Limiter(_) => {
+                canvas.rounded(Rect::new(4.0, 8.0, 3.0, height - 16.0), 1.5, edge);
+            }
+            _ => widgets::logo(&mut canvas, theme, Point::new(16.0, 14.0), 22.0),
         }
         for line in layout.lines {
             let colour = match line.tone {
                 Tone::Normal => theme.fg,
+                Tone::Accent => edge.readable_on(theme.bg),
                 Tone::Muted => theme.muted,
                 Tone::Warning => theme.warn,
             };
@@ -50,7 +60,7 @@ impl Notice {
             widgets::key_hint(&mut canvas, theme, at, hint);
         }
         if let Some((rect, fraction)) = layout.meter {
-            widgets::meter(&mut canvas, theme, rect, fraction, true);
+            widgets::meter(&mut canvas, &Theme { accent: edge, ..*theme }, rect, fraction, true);
         }
         canvas.finish(10.0)
     }
@@ -73,6 +83,7 @@ impl Notice {
 #[derive(Clone, Copy)]
 enum Tone {
     Normal,
+    Accent,
     Muted,
     Warning,
 }
@@ -104,15 +115,10 @@ const BODY: TextStyle = TextStyle::new(Face::Regular, 14.5);
 
 fn warning_icon(canvas: &mut Canvas, theme: &Theme, height: f32) {
     let middle = height / 2.0;
-    // On taller, wrapped notices keep the tip clear of the headline.
-    let lean = (middle * SLANT).min(10.0);
-    canvas.polygon(&[
-        Point::new(0.0, 0.0), Point::new(ICON_WIDTH + lean, 0.0),
-        Point::new(ICON_WIDTH - lean, height), Point::new(0.0, height),
-    ], theme.warn);
-
+    let x = ICON_WIDTH / 2.0 + 5.0;
+    canvas.rounded(Rect::new(x - 19.0, middle - 19.0, 38.0, 38.0), 9.0, theme.warn);
     let unit = 28.0 / 24.0;
-    let point = |x: f32, y: f32| Point::new(ICON_WIDTH / 2.0 + (x - 12.0) * unit, middle + (y - 12.0) * unit);
+    let point = |x: f32, y: f32| Point::new(ICON_WIDTH / 2.0 + 5.0 + (x - 12.0) * unit, middle + (y - 12.0) * unit);
     let top = point(12.0, 4.0);
     canvas.line(&[top, point(2.8, 20.0), point(21.2, 20.0), top], 2.6 * unit, theme.on_warn);
     canvas.line(&[point(12.0, 10.5), point(12.0, 14.5)], 2.6 * unit, theme.on_warn);
@@ -160,7 +166,7 @@ fn warning<'a>(headline: &str, detail: &str, keys: &'a [KeyHint], most: f32) -> 
 fn limiter(limit: &Limiter, most: f32) -> Layout<'_> {
     let mut layout = Layout::default();
     let mut x = 16.0;
-    let title = if limit.urgent { Tone::Warning } else { Tone::Normal };
+    let title = if limit.urgent { Tone::Warning } else { Tone::Accent };
     for (part, style, tone) in [
         (Some(limit.headline.as_str()), TextStyle::new(Face::Bold, 14.5), title),
         (limit.figure.as_deref(), BODY, Tone::Muted),
@@ -184,12 +190,13 @@ fn limiter(limit: &Limiter, most: f32) -> Layout<'_> {
 }
 
 fn progress(headline: &str, detail: Option<&str>, done: Option<(u64, u64)>, warning: Option<&str>, textures: bool) -> Layout<'static> {
-    const TITLE: TextStyle = TextStyle::new(Face::Heading, 17.0);
+    const TITLE: TextStyle = TextStyle::new(Face::Bold, 16.5);
     const SMALL: TextStyle = TextStyle::new(Face::Regular, 14.0);
     const PAD: f32 = 18.0;
     const WIDTH: f32 = 400.0 - 2.0 * PAD;
     let mut layout = Layout::default();
-    let mut title_width = WIDTH;
+    const TITLE_X: f32 = 46.0;
+    let mut title_width = WIDTH - (TITLE_X - PAD);
     let mut y = 38.0;
     fn paragraph(layout: &mut Layout<'_>, content: &str, tone: Tone, y: &mut f32) {
         for line in text::wrap(content, SMALL, WIDTH, 2) {
@@ -209,8 +216,8 @@ fn progress(headline: &str, detail: Option<&str>, done: Option<(u64, u64)>, warn
             format!("{}%", u128::from(ready) * 100 / u128::from(total))
         };
         let x = PAD + WIDTH - text::measure(&percent, TITLE);
-        title_width = x - PAD - 10.0;
-        layout.line(x, 25.0, percent, TITLE, Tone::Normal);
+        title_width = x - TITLE_X - 10.0;
+        layout.line(x, 25.0, percent, TITLE, Tone::Accent);
         let counts = if textures {
             format!("{} / {}  ·  {} left", count(ready), count(total), count(total - ready))
         } else {
@@ -220,7 +227,7 @@ fn progress(headline: &str, detail: Option<&str>, done: Option<(u64, u64)>, warn
         layout.meter = Some((Rect::new(PAD, y + 10.0, WIDTH, 6.0), ready as f32 / total as f32));
         y += 16.0;
     }
-    layout.line(PAD, 25.0, text::fit(headline, TITLE, title_width), TITLE, Tone::Normal);
+    layout.line(TITLE_X, 25.0, text::fit(headline, TITLE, title_width), TITLE, Tone::Normal);
     if let Some(warning) = warning {
         y += 6.0;
         paragraph(&mut layout, warning, Tone::Warning, &mut y);
@@ -332,6 +339,19 @@ mod tests {
             assert!(layout.lines.iter().all(|l| l.at.x + text::measure(&l.text, l.style) <= 400.0));
             check_picture(&view, 1280.0);
         }
+    }
+
+    #[test]
+    fn shader_title_fits_between_the_mark_and_percentage() {
+        let headline = "Loading shaders from the cache";
+        let notice = Notice::Progress {
+            headline: headline.into(), detail: None, done: Some((100, 100)), warning: None,
+        };
+        let layout = notice.layout(1280.0);
+        let title = layout.lines.iter().find(|line| line.text == headline).unwrap();
+        let pct = layout.lines.iter().find(|line| line.text == "100%").unwrap();
+        assert!(title.at.x > 38.0);
+        assert!(title.at.x + text::measure(headline, title.style) < pct.at.x);
     }
 
     #[test]

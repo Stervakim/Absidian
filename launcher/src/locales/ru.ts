@@ -1588,7 +1588,7 @@ export default {
   "Choose an existing parent folder for Texture Cache v2": "Выберите существующую родительскую папку для кэша текстур v2",
   "Texture Cache v2": "Кэш текстур v2",
   "Texture Cache v2 Location": "Расположение кэша текстур v2",
-  "Choose a local parent folder. A separate Absidian-TextureCache-v2 folder will be used inside it. Leave blank for %LOCALAPPDATA%\\Absidian-TextureCache-v2.": "Выберите локальную родительскую папку. Внутри будет отдельная папка Absidian-TextureCache-v2. Пустое поле оставляет путь по умолчанию: %LOCALAPPDATA%\\Absidian-TextureCache-v2.",
+  "Choose a local parent folder or leave blank for %LOCALAPPDATA%. Absidian keeps a separate cache for each game and compatible texture format. The full F9 panel shows hits and requests.": "Выберите локальную папку или оставьте поле пустым для %LOCALAPPDATA%. У каждой игры и версии формата свой кэш. В расширенном режиме F9 видны попадания и число запросов.",
   "Shader Cache Directory": "Папка кэша шейдеров",
   "Shader Replacements Folder": "Папка замен шейдеров",
   "Fast": "Быстрая",

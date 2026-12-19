@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-const VERSION: &str = "0.7.8-beta.4";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TABS: [&str; 5] = ["Graphics", "Display", "Controls", "Key bindings", "Advanced"];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -43,6 +43,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         warning: None,
     };
     save("progress", progress.draw(&theme, scale, 1280.0))?;
+    let coverage = Notice::TextureCoverage { covered: 38_716, total: 357_115 };
+    save("ntc", coverage.draw(&theme, scale, 1280.0))?;
     let checking = Notice::Progress {
         headline: "Checking the shader cache".into(),
         detail: None,
@@ -59,7 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     save("progress-warning", compiling.draw(&theme, scale, 1280.0))?;
 
     let mut perf = PerfView {
-        version: "0.7.8".into(),
+        version: VERSION.into(),
         fps: Some(62.0),
         frames_ms: frames(480, &[
             (68, &[41.7]), (222, &[32.4, 35.1, 38.5, 39.2, 38.0, 35.2, 32.0]), (368, &[36.6]),
@@ -70,6 +72,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let mut full = full();
+    let capped = PerfView {
+        fps: Some(30.0), frame_ms: Some(33.3),
+        frames_ms: vec![33.3; 240],
+        frame_generation: Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 60.0 }),
+        render: Some(([1968, 1104], [2560, 1440])),
+        lows: Some(Lows { one_percent_ms: 34.0, tenth_percent_ms: 36.0, longest_ms: 83.0 }),
+        ..perf.clone()
+    };
+    save("f9-dx12", capped.draw(&theme, scale))?;
     let cluster = PerfView {
         frames_ms: frames(480, &[
             (0, &[37.2]), (138, &[33.2, 35.1, 38.0, 41.7, 41.7, 39.5, 36.5, 36.5, 34.2, 32.0]),
@@ -215,6 +226,7 @@ fn full() -> Full {
         ram_total: mb(32768),
         vram: Some(Vram { used: pools.iter().map(|p| p.bytes).sum(), target: None, budget: mb(7373), pools }),
         pipelines: Pipelines { ready: 18_204, ..Default::default() },
+        texture_cache: Some(larp_overlay::perf::TextureCache::Active { hits: 233, requests: 1804 }),
         ..Default::default()
     }
 }

@@ -11,9 +11,9 @@ impl Layout<'_> {
             match block {
                 Block::Header(version) => {
                     widgets::logo(&mut canvas, t, Point::new(r.x, r.y), ROW);
-                    let brand = TextStyle::new(Face::ItalicBlack, 15.0);
-                    let end = left(&mut canvas, r.x + ROW + 7.0, y, "VODKA", brand, t.fg);
-                    let version = fit(version, VALUE, r.right() - end - 10.0);
+                    let brand = TextStyle::new(Face::Bold, 16.0);
+                    let end = left(&mut canvas, r.x + ROW + 7.0, y, "Absidian", brand, t.fg);
+                    let version = fit(&format!("DX12  /  {version}"), VALUE, r.right() - end - 10.0);
                     right(&mut canvas, r.right(), y, &version, VALUE, t.muted);
                 }
                 Block::Rate { displayed, real } => rate(&mut canvas, t, r, displayed, real),
@@ -22,6 +22,8 @@ impl Layout<'_> {
                 Block::Lows(lows) => trio(&mut canvas, t, r, lows),
                 Block::Limiter { heading, tip, urgent } => {
                     canvas.surface(r, 0.0, t.surface);
+                    let edge = if urgent { t.warn } else { t.accent };
+                    canvas.fill(Rect::new(r.x, r.y, 3.0, r.height), edge);
                     let mut middle = r.y + 9.0 + ROW / 2.0;
                     for line in heading {
                         left(&mut canvas, PAD, middle, &line, TITLE, if urgent { t.warn } else { t.fg });
@@ -35,7 +37,7 @@ impl Layout<'_> {
                 Block::Meter { label, value, fraction, warn } => {
                     let bar = Rect::new(r.x + 106.0, y - 2.5, r.width - 106.0 - 72.0, 5.0);
                     if let Some(f) = fraction.filter(|f| f.is_finite()) {
-                        widgets::meter(&mut canvas, t, bar, f.clamp(0.0, 1.0), false);
+                        widgets::meter(&mut canvas, t, bar, f.clamp(0.0, 1.0), !warn);
                     }
                     left(&mut canvas, r.x, y, label, LABEL, t.muted);
                     let colour = if warn { t.warn } else { t.fg };
@@ -48,10 +50,10 @@ impl Layout<'_> {
                     right(&mut canvas, r.right(), y, &fit(&value, VALUE, width), VALUE, colour);
                 }
                 Block::Memory(vram) => memory(&mut canvas, t, r, vram),
-                Block::Divider => canvas.fill(r, t.line),
+                Block::Divider => canvas.fill(r, t.divider()),
             }
         }
-        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.line);
+        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.divider());
         canvas.finish(10.0)
     }
 }
@@ -67,28 +69,28 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
 }
 
 fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
-    let units = TextStyle::new(Face::ItalicBold, 16.0);
-    let number = TextStyle::new(Face::Bold, 22.0);
-    let label = TextStyle::new(Face::Bold, 13.5);
+    let units = TextStyle::new(Face::SemiBold, 15.0);
+    let number = TextStyle::new(Face::Bold, 23.0);
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
-    let real = real.map(digits);
-    let side = real.as_ref().map_or(0.0, |value| {
-        measure(value, number) + 5.0 + measure("real FPS", label)
-    });
-    let available = r.width - 8.0 - side.max(measure("FPS", units));
-    let displayed = digits(displayed);
-    let mut style = TextStyle::new(Face::ItalicBlack, 50.0);
-    style.size *= (available / measure(&displayed, style)).min(1.0);
-    let x = left(c, r.x, r.center().y - 0.5, &displayed, style, t.fg) + 8.0;
-    if let Some(value) = real {
-        left(c, x, r.y + 8.5, "FPS", units, t.muted);
-        // Both runs share the baseline of the lower line in the mock.
-        let base = r.bottom() - 6.0;
-        let advance = c.text(Point::new(x, base), &value, number, t.fg);
-        c.text(Point::new(x + advance + 5.0, base), "real FPS", label, t.muted);
-    } else {
-        left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
+    // Keep the generated and base rates in separate, stable columns.
+    // The base label sits on its own line even with four-digit rates.
+    let mut end = r.right();
+    if let Some(real) = real {
+        let label = "Base FPS";
+        let base = digits(real);
+        let width = measure(label, VALUE).max(measure(&base, number));
+        let x = r.right() - width - 14.0;
+        c.fill(Rect::new(x, r.y + 3.0, 1.0, r.height - 6.0), t.divider());
+        right(c, r.right(), r.y + 7.0, label, VALUE, t.muted);
+        right(c, r.right(), r.bottom() - 11.0, &base, number, t.accent.readable_on(t.bg));
+        end = x - 10.0;
     }
+    let displayed = digits(displayed);
+    let mut style = TextStyle::new(Face::Bold, 49.0);
+    let available = end - r.x - measure("FPS", units) - 7.0;
+    style.size *= (available / measure(&displayed, style)).min(1.0);
+    let x = left(c, r.x, r.center().y, &displayed, style, t.fg) + 7.0;
+    left(c, x, r.center().y + style.size * 0.23, "FPS", units, t.muted);
 }
 
 pub(super) fn low(ms: f32) -> String {
@@ -120,7 +122,7 @@ fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32
     if let Some(([w, h], [ow, oh])) = render {
         let from = fit(&format!("{w}×{h}"), VALUE, (end - r.x) * 0.5);
         let x = left(c, r.x, y, &from, VALUE, t.fg);
-        left(c, x, y, &fit(&format!(" to {ow}×{oh}"), LABEL, end - x), LABEL, t.muted);
+        left(c, x, y, &fit(&format!("  /  {ow}×{oh}"), LABEL, end - x), LABEL, t.muted);
     }
 }
 
@@ -183,8 +185,9 @@ mod tests {
         for row in rows {
             assert!(row[264..].iter().all(|pixel| *pixel == theme.bg.0));
         }
-        // The real rate and its label both occupy the bottom line.
+        // The last digit of the base rate stays right-aligned.
         let ink = |x| picture.pixels.chunks_exact(280).skip(18).any(|row| row[x] != theme.bg.0);
+        assert!(picture.pixels.chunks_exact(280).take(16).any(|row| row[205..264].iter().any(|&v| v != theme.bg.0)));
         assert!((250..264).any(ink));
     }
 

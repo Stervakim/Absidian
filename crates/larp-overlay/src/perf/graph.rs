@@ -88,7 +88,7 @@ fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
 
 fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     let y = r.y + CAPTION - ROW / 2.0;
-    let label = if view.frame_generation.is_some() { "Real frame time" } else { "Frame time" };
+    let label = if view.frame_generation.is_some() { "Base frame time" } else { "Frame time" };
     let start = left(c, r.x + PAD, y, label, LABEL, t.muted);
     let mut end = r.right() - PAD;
     if view.full.is_none() {
@@ -123,7 +123,7 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
                 right(c, plot.x - 6.0, y, label, STYLE, t.muted);
                 previous = y;
             }
-            c.fill(Rect::new(plot.x, y - 0.5, plot.width, 1.0), t.line);
+            c.fill(Rect::new(plot.x, y - 0.5, plot.width, 1.0), t.divider());
         }
 
         if !samples.is_empty() && previous == plot.bottom() - 11.0 {

@@ -30,7 +30,10 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut cfg = shader_config(root);
-        fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
+        // A release only migrates to a sibling carrying its exact build stamp.
+        let replacement = cfg.paths.larp_exe.clone();
+        let stamp = format!("MZ\0VODKA-BUILD-ID:{};", env!("VODKA_BUILD_ID"));
+        fs::write(&replacement, stamp).unwrap();
         cfg.paths.larp_exe = root.join("larp.exe");
         cfg.launch.rt = "off".into();
         cfg.launch.subrender_workers = workers;
@@ -39,6 +42,7 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         fs::write(&path, &original).unwrap();
         let saved = Config::read_saved(root).unwrap().unwrap();
         let dry = playtest_command(saved, Kind::Play, 0x10de).unwrap();
+        assert_eq!(dry.get_program(), replacement.as_os_str());
         assert_eq!(fs::read(&path).unwrap(), original);
         let mut gui = Config::load(root).unwrap();
         configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();

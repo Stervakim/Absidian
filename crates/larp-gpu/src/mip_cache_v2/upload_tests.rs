@@ -305,3 +305,84 @@ fn warm_cpu_probe() {
         std::fs::remove_dir(root).unwrap();
     }
 }
+
+/// Isolate the per-process worker, once cells and F9 counters exactly as
+/// they would be across a restart. No game data or global settings needed.
+#[test]
+fn cold_and_warm_processes_use_the_same_private_rows_and_show_hits() {
+    use larp_overlay::perf::TextureCache;
+    use std::{fs, process::Command, sync::atomic::Ordering::Acquire, time::Instant};
+
+    const PASS: &str = "ABSIDIAN_CAV2_RESTART_TEST";
+    const PARENT: &str = "ABSIDIAN_TEXTURE_CACHE_V2_DIR";
+    const TITLE: [u8; 32] = [41; 32];
+    let (layout, input, parts, extent) = fixture();
+    let recipe = super::super::recipe(TITLE);
+    let plan = qualify(&layout, &input, FORMAT, recipe).unwrap();
+    let name = os::namespace_for(recipe);
+    if let Ok(pass) = std::env::var(PASS) {
+        let dir = std::path::PathBuf::from(std::env::var_os(PARENT).unwrap());
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with("Absidian-CAV2-test-restart-"));
+        assert!(matches!(pass.as_str(), "cold" | "warm"));
+        assert_eq!(overlay_stats(), None);
+        assert_eq!(prepare(TITLE), "ready");
+        let store = &LIVE.get().unwrap().as_ref().unwrap().store;
+        let wait = |condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !condition() {
+                assert!(Instant::now() < deadline, "CAV2 worker timed out on {pass} start");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| store.ram.ready.load(Acquire));
+        assert_eq!(store.ram.lookup(&plan).unwrap().is_some(), pass == "warm");
+        let mut reference = vec![0xc7; extent];
+        assert!(crate::texture::detile_into(&layout, &input, reference.as_mut_ptr(), &parts));
+        for requests in 1..=3 {
+            let mut output = vec![0xc7; extent];
+            // SAFETY: fixture constructs disjoint in-bounds footprints and a
+            // fresh exclusive output allocation for every attempted upload.
+            assert!(unsafe {
+                fill(&layout, &input, FORMAT, &parts, output.as_mut_ptr(), extent, || false)
+            });
+            assert!(output == reference, "changed BCn rows or padding");
+            if pass == "cold" && requests == 1 {
+                wait(&|| WRITES.load(Acquire) == 1 || WRITE_FAILURES.load(Acquire) > 0);
+                assert_eq!(WRITE_FAILURES.load(Acquire), 0);
+            }
+            let hits = requests - u64::from(pass == "cold");
+            assert_eq!(overlay_stats(), Some(TextureCache::Active { hits, requests }));
+        }
+        assert_eq!(DIRECT.load(Acquire), if pass == "cold" { 1 } else { 2 });
+        assert_eq!(WRITES.load(Acquire), u64::from(pass == "cold"));
+        println!("CAV2 {pass}: {:?}, direct={}, writes={}", overlay_stats(), DIRECT.load(Acquire), WRITES.load(Acquire));
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "Absidian-CAV2-test-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let test = std::thread::current().name().unwrap().to_owned();
+    for pass in ["cold", "warm"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(PASS, pass)
+            .env(PARENT, &dir)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains(&format!("CAV2 {pass}:")), "{log} {}", String::from_utf8_lossy(&output.stderr));
+        println!("{}", log.lines().find(|line| line.contains("CAV2 ")).unwrap());
+    }
+    let root = dir.join(name);
+    let id = format!("{:02x}", plan.key[0]);
+    for file in [format!("{id}.idx"), format!("{id}.seg"), ".owner".into()] {
+        fs::remove_file(root.join(file)).unwrap();
+    }
+    fs::remove_dir(root).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

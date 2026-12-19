@@ -128,3 +128,57 @@ fn memory_and_backlog_remain_bounded() {
     assert_eq!(ram.submit(&w, p, vec![1; 4]), Err(Stop::Busy));
     assert_eq!(ram.lookup(&p), Ok(None));
 }
+
+#[test]
+fn restore_favours_small_valid_entries_and_leaves_room_for_direct_hits() {
+    use super::super::{os, start};
+    let root = std::env::temp_dir().join(format!(
+        "Absidian-CAV2-test-budget-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let open = || start(true, || os::open_scoped(&root, "bounded")).unwrap();
+    let layout = Layout::new(&Desc {
+        width: 16, height: 16, depth: 1, mips: 1, element_bytes: 8, block: 4,
+        samples: 1, swizzle: Swizzle::LINEAR, dimension: Dimension::Tex2d,
+    }).unwrap();
+    let source = vec![9; layout.size as usize];
+    let (mut plan, pixels) = prepare_rows(&layout, &source, 71, [1; 32]).unwrap();
+    // Fix bucket order so the largest item would otherwise consume the budget first.
+    plan.key[0] = 4;
+    let large = TexturePlan { key: [1; 32], len: plan.len * 2 };
+    let other = TexturePlan { key: [2; 32], len: plan.len };
+    let bad = TexturePlan { key: [3; 32], len: 8 };
+    let dir = root.join("bounded");
+    {
+        let store = open();
+        for p in [large, other, bad] {
+            store.put(&p, &vec![7; p.len]).unwrap();
+        }
+        store.put(&plan, &pixels).unwrap();
+    }
+    std::fs::write(dir.join("03.seg"), [4; 8]).unwrap();
+    {
+        let store = open();
+        store.restore_bounded(large.len);
+        let ram = &store.ram;
+        assert!(ram.ready.load(Ordering::Acquire));
+        assert_eq!(ram.lookup(&large), Err(Stop::Pressure));
+        assert_eq!(ram.lookup(&bad), Err(Stop::Corrupt));
+        assert_eq!(ram.lookup(&other).unwrap().unwrap().len(), plan.len);
+        assert_eq!(ram.lookup(&plan), Ok(Some(pixels.as_slice())));
+        assert_eq!(ram.used.load(Ordering::Relaxed), large.len);
+        ram.remember(&plan, &layout, &source, 71);
+        assert_eq!(ram.fast(&layout, &source, 71), Some(pixels.as_slice()));
+        assert!(ram.used.load(Ordering::Relaxed) <= BUDGET);
+    }
+    for id in 1..=4 {
+        for ext in ["idx", "seg"] {
+            std::fs::remove_file(dir.join(format!("{id:02x}.{ext}"))).unwrap();
+        }
+    }
+    std::fs::remove_file(dir.join(".owner")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}

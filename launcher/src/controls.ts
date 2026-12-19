@@ -51,7 +51,7 @@ export const pathFields: PathFieldMeta[] = [
     label: 'Texture Cache v2 Location',
     shortLabel: 'Texture Cache v2',
     optional: true,
-    help: 'Choose a local parent folder. A separate Absidian-TextureCache-v2 folder will be used inside it. Leave blank for %LOCALAPPDATA%\\Absidian-TextureCache-v2.',
+    help: 'Choose a local parent folder or leave blank for %LOCALAPPDATA%. Absidian keeps a separate cache for each game and compatible texture format. The full F9 panel shows hits and requests.',
   },
   {
     key: 'bindings',

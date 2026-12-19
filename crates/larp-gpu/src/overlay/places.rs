@@ -93,10 +93,19 @@ impl Place {
         drop(previous);
     }
 
+    // Every top notice, including the NTC counter, has to respect
+    // earlier panels. F9 and F10 are anchored independently.
+    fn available(self, room: Room) -> Room {
+        match self {
+            Self::Top | Self::Alert | Self::Coverage => room,
+            Self::Middle | Self::Corner => Room::default(),
+        }
+    }
+
     pub(super) fn panel(self, host: &Host, output: Output, room: Room) -> Option<(Arc<Prepared>, Arc<Job>)> {
         let mut guard = self.slot();
         let slot = guard.as_mut()?;
-        let room = if matches!(self, Self::Top | Self::Alert) { room } else { Room::default() };
+        let room = self.available(room);
         if let Some(job) = slot.request(output, room) {
             if matches!(self, Self::Middle | Self::Corner) && let Some(worker) = worker() {
                 // A full channel already guarantees a scan of both slots.
@@ -343,6 +352,18 @@ pub(crate) fn shown() -> bool {
 mod tests {
     use super::*;
     use crate::overlay::PanelPosition;
+
+    #[test]
+    fn coverage_clears_the_previous_notice_and_the_corner() {
+        let room = Room { top_bottom: 185, corner_right: 525, corner_bottom: 500, ..Room::default() };
+        let notice = Notice::TextureCoverage { covered: 3, total: 10 };
+        let available = Place::Coverage.available(room);
+        assert_eq!(available, room);
+        assert_eq!(Place::Corner.available(room), Room::default());
+        let fit = fit::notice((1280, 720), available, &notice).unwrap();
+        assert!(fit.y > room.top_bottom);
+        assert!(fit.x > room.corner_right || fit.y > room.corner_bottom);
+    }
 
     #[test]
     fn points_follow_the_last_recorded_picture_and_notice_replaced_controls() {

@@ -36,6 +36,23 @@ pub(crate) fn enabled() -> bool {
     matches!(LIVE.get(), Some(Ok(_)))
 }
 
+/// Only sampled when the expanded F9 panel is requested. No file I/O or
+/// lock on the render thread, and no new counters in the upload path.
+pub(crate) fn overlay_stats() -> Option<larp_overlay::perf::TextureCache> {
+    use larp_overlay::perf::TextureCache;
+    Some(match LIVE.get()? {
+        Err(_) => TextureCache::Unavailable,
+        Ok(live) if !live.store.ram.ready.load(std::sync::atomic::Ordering::Acquire) => {
+            TextureCache::Restoring
+        }
+        Ok(_) => {
+            let hits = HITS.load(Relaxed);
+            let requests = REQUESTS.load(Relaxed).max(hits);
+            TextureCache::Active { hits, requests }
+        }
+    })
+}
+
 pub(crate) fn report() {
     if !enabled() {
         return;
@@ -92,7 +109,8 @@ pub(crate) fn prepare(title: [u8; 32]) -> &'static str {
         return "unsupported-title";
     }
     match LIVE.get_or_init(|| {
-        let store = Arc::new(super::local_cache()?);
+        let recipe = super::recipe(title);
+        let store = Arc::new(super::local_cache(recipe)?);
         let (writer, worker) = spawn_writer(Arc::clone(&store), |r| match r {
             Ok(()) => report_first(&WRITES, "written"),
             Err(why) => refuse(true, why),
@@ -102,7 +120,7 @@ pub(crate) fn prepare(title: [u8; 32]) -> &'static str {
         Ok(Live {
             store,
             writer,
-            recipe: super::recipe(title),
+            recipe,
         })
     }) {
         Ok(_) => "ready",

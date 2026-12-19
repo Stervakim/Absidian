@@ -32,7 +32,7 @@ impl Rgb {
     }
 
     /// Keep the chosen ink when legible. Either black or white always reaches 4.5:1.
-    fn readable_on(self, fill: Self) -> Self {
+    pub(crate) fn readable_on(self, fill: Self) -> Self {
         let black = Self::hex(0);
         if self.contrast(fill) >= 4.5 {
             self
@@ -89,23 +89,34 @@ impl Theme {
         }
     }
 
+    // The launcher keeps the "ember" preference for its Absidian default.
     pub const EMBER: Self = Self {
-        bg: Rgb::hex(0x0c0b0a),
-        panel: Rgb::hex(0x141210),
-        surface: Rgb::hex(0x1c1917),
-        hover: Rgb::hex(0x26221f),
-        line: Rgb::hex(0x2a2522),
-        line_strong: Rgb::hex(0x433b35),
-        fg: Rgb::hex(0xf5f2ee),
-        muted: Rgb::hex(0xa89f96),
-        subtle: Rgb::hex(0x736a62),
-        accent: Rgb::hex(0xf97316),
-        on_accent: Rgb::hex(0x140900),
-        ok: Rgb::hex(0x4ade80),
-        warn: Rgb::hex(0xfbbf24),
+        bg: Rgb::hex(0x100e15),
+        panel: Rgb::hex(0x17141f),
+        surface: Rgb::hex(0x201d2a),
+        hover: Rgb::hex(0x30283e),
+        line: Rgb::hex(0x9384a4),
+        line_strong: Rgb::hex(0xd4b8ff),
+        fg: Rgb::hex(0xf2eff8),
+        muted: Rgb::hex(0xd6cbe3),
+        subtle: Rgb::hex(0xbdb6ca),
+        accent: Rgb::hex(0xbea7f2),
+        on_accent: Rgb::hex(0x171220),
+        ok: Rgb::hex(0x8fe1b5),
+        warn: Rgb::hex(0xffd289),
         on_warn: Rgb::hex(0x1a1200),
-        danger: Rgb::hex(0xf87171),
+        danger: Rgb::hex(0xffaaa9),
     };
+
+    // A track is a recess, not the high-contrast focus outline. In the
+    // launcher these have different roles even with the same theme tokens.
+    pub(crate) fn track(self) -> Rgb {
+        self.surface.mix(self.line_strong, 0.32)
+    }
+
+    pub(crate) fn divider(self) -> Rgb {
+        self.bg.mix(self.line, 0.45)
+    }
 
     const OBSIDIAN: Self = Self {
         bg: Rgb::hex(0x0c0c0c),
@@ -366,7 +377,8 @@ mod tests {
     fn presets_match_launcher_css() {
         let css = include_str!("../../../launcher/src/theme.css");
         for name in PRESETS {
-            let selector = format!(r#":root[data-theme="{name}"]"#);
+            let brand = if name == "ember" { r#"[data-brand="absidian"]"# } else { "" };
+            let selector = format!(r#":root{brand}[data-theme="{name}"]"#);
             let (_, rule) = css.split_once(&selector).unwrap_or_else(|| panic!("missing {name}"));
             let (_, rule) = rule.split_once('{').unwrap();
             let (body, _) = rule.split_once('}').unwrap();

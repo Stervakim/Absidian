@@ -719,6 +719,10 @@ mod sampler {
                 shared: groups.and_then(|[_, [budget, used, ..]]| (used >= 1 << 29).then_some((used, budget))),
                 frame_warp: crate::framewarp::overlay_stats().map(frame_warp),
                 pipelines: pipelines(crate::pipeline::host_counts()),
+                #[cfg(all(windows, feature = "v8-texture-cache-v2-bcn"))]
+                texture_cache: crate::mip_cache_v2::host_fill::overlay_stats(),
+                #[cfg(not(all(windows, feature = "v8-texture-cache-v2-bcn")))]
+                texture_cache: None,
             }
         }
     }

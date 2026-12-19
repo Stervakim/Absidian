@@ -18,57 +18,32 @@ fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colo
     canvas.text(Point::new(x, y), &label, style, colour);
 }
 
-/// The VODKA mark, a rounded square `size` wide.
+/// Facets of launcher/src/absidian.svg, in its 64-unit view box.
+/// Draw the letter and counter separately so the mark stays sharp at HUD scale.
 pub fn logo(canvas: &mut Canvas, theme: &Theme, at: Point, size: f32) {
-    // Keep the two closed paths in the original SVG's coordinates.
-    enum Edge {
-        Line(i16, i16),
-        Quad(i16, i16, i16, i16),
-    }
-    use Edge::{Line, Quad};
-    const SQUARE: &[Edge] = &[
-        Line(588, 630), Quad(588, 545, 673, 545), Line(863, 545), Quad(948, 545, 948, 630),
-        Line(948, 823), Quad(948, 908, 863, 908), Line(673, 908), Quad(588, 908, 588, 823),
-    ];
-    const GLYPH: &[Edge] = &[
-        Line(622, 644), Quad(615, 621, 636, 621), Line(690, 621), Quad(708, 621, 715, 640),
-        Line(766, 780), Line(825, 655), Quad(852, 585, 916, 612), Quad(929, 619, 922, 632),
-        Quad(858, 618, 835, 671), Quad(882, 637, 907, 666), Quad(868, 655, 814, 716),
-        Quad(865, 681, 893, 696), Quad(853, 696, 798, 766), Quad(830, 734, 875, 732),
-        Line(818, 841), Quad(807, 861, 790, 861), Line(749, 861), Quad(721, 861, 708, 831),
-    ];
-    const STEPS: usize = 8;
     if !size.is_finite() || size <= 0.0 {
         return;
     }
-    // viewBox="588 545 360 363", centred in a square viewport.
-    let scale = size / 363.0;
-    let point = |x, y| Point::new(at.x + (f32::from(x) - 586.5) * scale, at.y + (f32::from(y) - 545.0) * scale);
-    let mut points = Vec::with_capacity(GLYPH.len() * STEPS);
-    for (path, colour) in [(SQUARE, theme.accent), (GLYPH, theme.on_accent)] {
-        points.clear();
-        let mut start = at;
-        for edge in path {
-            match *edge {
-                Line(x, y) => {
-                    start = point(x, y);
-                    points.push(start);
-                }
-                Quad(cx, cy, x, y) => {
-                    let control = point(cx, cy);
-                    let end = point(x, y);
-                    for i in 1..=STEPS {
-                        let t = i as f32 / STEPS as f32;
-                        let u = 1.0 - t;
-                        let quad = |a, b, c| u * u * a + 2.0 * u * t * b + t * t * c;
-                        points.push(Point::new(quad(start.x, control.x, end.x), quad(start.y, control.y, end.y)));
-                    }
-                    start = end;
-                }
-            }
-        }
-        canvas.polygon(&points, colour);
-    }
+    let s = size / 64.0;
+    let point = |x: f32, y: f32| Point::new(at.x + x * s, at.y + y * s);
+    let bounds = Rect::new(at.x + s, at.y + s, 62.0 * s, 62.0 * s);
+    canvas.rounded(bounds, 14.0 * s, theme.panel);
+    canvas.outline(bounds, 14.0 * s, (2.0 * s).max(0.7), theme.line);
+    let facet = theme.surface;
+    canvas.polygon(&[
+        point(6.0, 22.0), point(22.0, 6.0), point(43.0, 6.0), point(58.0, 24.0),
+        point(50.0, 50.0), point(29.0, 58.0), point(12.0, 46.0),
+    ], facet);
+    canvas.polygon(&[
+        point(43.0, 6.0), point(58.0, 24.0), point(50.0, 50.0),
+        point(40.0, 55.0), point(49.0, 28.0),
+    ], theme.accent);
+    canvas.polygon(&[point(22.0, 6.0), point(43.0, 6.0), point(49.0, 28.0), point(31.0, 18.0)], theme.hover);
+    canvas.polygon(&[
+        point(24.5, 16.0), point(34.5, 16.0), point(47.5, 49.0), point(38.0, 49.0),
+        point(35.3, 41.5), point(22.8, 41.5), point(20.0, 49.0), point(10.5, 49.0),
+    ], theme.fg);
+    canvas.polygon(&[point(25.5, 34.5), point(32.7, 34.5), point(29.1, 24.5)], facet);
 }
 
 const CAP_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 12.0);
@@ -139,12 +114,17 @@ pub fn key_hint_width(hint: &KeyHint) -> f32 {
     caps + text::measure(&text::fit(&hint.action, HINT_STYLE, ACTION_MAX), HINT_STYLE)
 }
 
-const SLAB_RADIUS: f32 = 5.0;
 const SLAB_HIGHLIGHT: f32 = 0.24;
 
-/// A leaning accent slab, the mark of what is chosen.
-pub fn accent_slab(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    canvas.slab(rect, SLAB_RADIUS, theme.accent.mix(WHITE, SLAB_HIGHLIGHT), theme.accent);
+/// Raised, square-on tab with a small cut on its upper right edge.
+pub fn active_tab(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
+    let cut = 8.0_f32.min(rect.width / 2.0);
+    canvas.polygon(&[
+        Point::new(rect.x + 3.0, rect.y), Point::new(rect.right() - cut, rect.y),
+        Point::new(rect.right(), rect.y + cut), Point::new(rect.right(), rect.bottom() - 3.0),
+        Point::new(rect.right() - 3.0, rect.bottom()), Point::new(rect.x, rect.bottom()),
+        Point::new(rect.x, rect.y + 3.0),
+    ], theme.accent);
 }
 
 const STEP_ARROW: f32 = 34.0;
@@ -226,7 +206,7 @@ pub fn stepper(canvas: &mut Canvas, theme: &Theme, rect: Rect, stepper: &Stepper
         canvas.clipped(parts.value, |canvas| {
             for i in 0..count {
                 let pip = Rect::new(start + i as f32 * pitch, y, PIP_WIDTH, PIP_HEIGHT);
-                let colour = if i == index { theme.accent } else { theme.line_strong };
+                let colour = if i == index { theme.accent } else { theme.track() };
                 canvas.rounded(pip, PIP_HEIGHT / 2.0, colour);
             }
         });
@@ -238,7 +218,7 @@ const SWITCH_INSET: f32 = 3.0;
 pub fn switch(canvas: &mut Canvas, theme: &Theme, rect: Rect, on: bool) {
     let end = rect.height.min(rect.width).max(0.0) / 2.0;
     let x = if on { rect.right() - end } else { rect.x + end };
-    canvas.rounded(rect, end, if on { theme.accent } else { theme.line_strong });
+    canvas.rounded(rect, end, if on { theme.accent } else { theme.track() });
     let knob = Point::new(x, rect.center().y);
     canvas.circle(knob, (end - SWITCH_INSET).max(0.0), if on { theme.on_accent } else { WHITE });
 }
@@ -263,7 +243,7 @@ pub fn slider(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32) {
     let x = start + travel * unit(fraction);
     let height = TRACK_HEIGHT.min(rect.height.max(0.0));
     let track = Rect::new(rect.x, middle - height / 2.0, rect.width, height);
-    canvas.rounded(track, height / 2.0, theme.line_strong);
+    canvas.rounded(track, height / 2.0, theme.track());
     let filled = Rect { width: x - rect.x, ..track };
     canvas.rounded(filled, height / 2.0, theme.accent);
     canvas.circle(Point::new(x, middle), THUMB_RADIUS.min(rect.width.min(rect.height).max(0.0) / 2.0), theme.fg);
@@ -291,7 +271,7 @@ const KEY_PADDING: f32 = 12.0;
 const SLAB_STOP: f32 = 0.6;
 
 fn listening(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    // The listening key has the same highlight as a tab, without the lean.
+    // Highlight capture mode independently of the selected row.
     let scale = canvas.scale();
     let top = theme.accent.mix(WHITE, SLAB_HIGHLIGHT);
     let first = (rect.y * scale).floor() as i32;
@@ -327,7 +307,7 @@ const METER_RADIUS: f32 = 2.5;
 
 /// A thin bar filled to `fraction`.
 pub fn meter(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32, accent: bool) {
-    canvas.rounded(rect, METER_RADIUS, theme.line_strong);
+    canvas.rounded(rect, METER_RADIUS, theme.track());
     let filled = Rect { width: rect.width * unit(fraction), ..rect };
     canvas.rounded(filled, METER_RADIUS, if accent { theme.accent } else { theme.fg });
 }
@@ -383,7 +363,7 @@ pub fn vram_bar(canvas: &mut Canvas, theme: &Theme, rect: Rect, vram: &Vram) {
     // The driver may report usage even when no pool breakdown is available.
     let used = position(u128::from(vram.used));
     span(canvas, x, used, if warning { theme.warn } else { theme.fg });
-    span(canvas, x.max(used), rect.right(), theme.line_strong);
+    span(canvas, x.max(used), rect.right(), theme.track());
     if limit > 0 {
         let marker = Rect::new(mark, rect.y - MARK_EXTRA, MARK_WIDTH, rect.height + 2.0 * MARK_EXTRA);
         canvas.rounded(marker, MARK_RADIUS, theme.accent);
@@ -394,7 +374,13 @@ pub fn vram_bar(canvas: &mut Canvas, theme: &Theme, rect: Rect, vram: &Vram) {
 pub fn segment_colour(theme: &Theme, index: usize, count: usize) -> Rgb {
     const SHADES: [f32; 6] = [1.0, 0.78, 0.60, 0.46, 0.35, 0.26];
     let i = index.min(count.saturating_sub(1)).min(SHADES.len() - 1);
-    theme.bg.mix(theme.fg, SHADES[i])
+    let ink = match i {
+        0 => theme.fg,
+        1 => theme.accent,
+        2 => theme.ok,
+        _ => theme.fg,
+    };
+    theme.bg.mix(ink, SHADES[i])
 }
 
 #[cfg(test)]
@@ -465,6 +451,6 @@ mod tests {
         assert_eq!(row[51], theme.accent.0);
         assert_eq!(row[54], theme.bg.0);
         assert_eq!(row[79], theme.warn.0);
-        assert_eq!(row[80], theme.line_strong.0);
+        assert_eq!(row[80], theme.track().0);
     }
 }

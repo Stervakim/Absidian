@@ -1,4 +1,4 @@
-use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, Vram};
+use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, TextureCache, Vram};
 use crate::text::{self, Face, TextStyle};
 use crate::{Pool, Rect, Size, count};
 
@@ -84,6 +84,17 @@ impl<'a> Layout<'a> {
                 layout.warp(warp);
             }
             layout.pipelines(full.pipelines);
+            if let Some(cache) = full.texture_cache {
+                let (value, warn) = match cache {
+                    TextureCache::Restoring => ("Restoring".to_owned(), false),
+                    TextureCache::Unavailable => ("Unavailable".to_owned(), true),
+                    TextureCache::Active { requests: 0, .. } => ("Ready".to_owned(), false),
+                    TextureCache::Active { hits, requests } => {
+                        (format!("{} / {} hits", count(hits), count(requests)), false)
+                    }
+                };
+                layout.line(2.0, "Texture Cache v2", value, warn);
+            }
             layout.size.height += 14.0;
         } else if view.frames_ms.is_empty() {
             layout.size.height += 12.0;
@@ -215,6 +226,26 @@ fn percent(value: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_panel_only_shows_live_cache_statistics_when_configured() {
+        let mut view = PerfView { full: Some(Box::default()), ..Default::default() };
+        let initial = view.size();
+        for (cache, expected, warning) in [
+            (TextureCache::Restoring, "Restoring", false),
+            (TextureCache::Unavailable, "Unavailable", true),
+            (TextureCache::Active { hits: 0, requests: 0 }, "Ready", false),
+            (TextureCache::Active { hits: 0, requests: 1804 }, "0 / 1,804 hits", false),
+            (TextureCache::Active { hits: 233, requests: 1804 }, "233 / 1,804 hits", false),
+        ] {
+            view.full.as_mut().unwrap().texture_cache = Some(cache);
+            let layout = Layout::new(&view);
+            assert!(matches!(layout.blocks.last(), Some((_, Block::Line {
+                label: "Texture Cache v2", value, warn,
+            })) if value == expected && *warn == warning));
+            assert_eq!(layout.size.height, initial.height + ROW + 2.0);
+        }
+    }
 
     #[test]
     fn memory_legend_keeps_long_names_and_bar_order() {

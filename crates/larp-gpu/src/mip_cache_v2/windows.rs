@@ -477,19 +477,30 @@ fn checked_override(root: &Path) -> Check<&Path> {
     Ok(root)
 }
 
-pub(crate) fn open_configured() -> Check<Disk> {
-    match std::env::var_os(ROOT_OVERRIDE) {
-        None => open_scoped(&local_base().ok_or(Stop::Unsafe)?, NAMESPACE),
-        Some(value) => {
-            let path = PathBuf::from(value);
-            open_scoped(checked_override(&path)?, NAMESPACE)
-        }
-    }
+// Only a derived, fixed-width hexadecimal suffix is used as a path
+// component. The full digest remains part of every verified texture key.
+pub(super) fn namespace_for(recipe: super::Digest) -> String {
+    let digest = blake3::Hash::from(recipe).to_hex();
+    format!("{NAMESPACE}-{}", &digest[..32])
 }
 
-const RECOVERED: &str = "Absidian-TextureCache-v2-recovered";
+pub(crate) fn open_configured(recipe: super::Digest) -> Check<Disk> {
+    let base = match std::env::var_os(ROOT_OVERRIDE) {
+        None => local_base().ok_or(Stop::Unsafe)?,
+        Some(value) => {
+            let path = PathBuf::from(value);
+            checked_override(&path)?;
+            path
+        }
+    };
+    open_scoped(&base, &namespace_for(recipe))
+}
 
-fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
+pub(super) fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
+    open_private(parent, namespace, true)
+}
+
+fn open_private(parent: &Path, namespace: &str, recover: bool) -> Check<Disk> {
     let (_token, user) = token()?;
     let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
@@ -616,7 +627,7 @@ fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
     // A copied directory can inherit the parent's ACL and lose its ownership
     // marker. Never claim it, import its contents or change its permissions.
     // Only a confirmed missing name permits a single, fully checked sibling.
-    if !fresh && namespace == NAMESPACE {
+    if !fresh && recover {
         identity(&root, true, volume, None)?;
         exact(&root, &format!("{path}\\{namespace}"))?;
         owned(&root, sid)?;
@@ -625,7 +636,7 @@ fn open_scoped(parent: &Path, namespace: &str) -> Check<Disk> {
             // Another process may still be creating its marker.
             std::thread::sleep(std::time::Duration::from_millis(50));
             if missing() {
-                return open_scoped(Path::new(&path), RECOVERED);
+                return open_private(Path::new(&path), &format!("{namespace}-recovered"), false);
             }
         }
     }
@@ -795,7 +806,7 @@ impl Disk {
 #[cfg(test)]
 pub(super) fn scratch(name: &str) -> Check<Disk> {
     assert!(name.starts_with("Absidian-CAV2-test-"));
-    open_scoped(&local_base().ok_or(Stop::Unsafe)?, name)
+    open_private(&local_base().ok_or(Stop::Unsafe)?, name, false)
 }
 
 #[cfg(test)]
@@ -814,11 +825,12 @@ mod override_tests {
                 .as_nanos()
         ));
         fs::create_dir(&base).unwrap();
-        let original = base.join(NAMESPACE);
-        let recovered = base.join(RECOVERED);
+        let namespace = namespace_for([3; 32]);
+        let original = base.join(&namespace);
+        let recovered = base.join(format!("{namespace}-recovered"));
         let marker = original.join(".owner");
         let backup_marker = recovered.join(".owner");
-        let open = || open_scoped(&base, NAMESPACE);
+        let open = || open_scoped(&base, &namespace);
         let first = open().unwrap();
         assert!(matches!(open(), Err(Stop::Busy)));
         drop(first);

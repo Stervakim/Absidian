@@ -72,7 +72,7 @@ impl Seed {
             return Ok(None);
         }
         if self.store.is_none() {
-            self.store = Some(local_cache().map_err(|why| anyhow::anyhow!("CAV2 store: {}", why.code()))?);
+            self.store = Some(local_cache(self.recipe).map_err(|why| anyhow::anyhow!("CAV2 store: {}", why.code()))?);
         }
         let store = self.store.as_ref().unwrap();
         match store.lookup(&plan) {

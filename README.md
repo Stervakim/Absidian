@@ -33,7 +33,7 @@ Varied routes, interiors and times of day help us find textures that other sessi
 
 **Share only `ntc/reference-v1.ntci` with the team.** It contains hashes and processing parameters. Collection alone does not generate it. Keep raw samples, compressed textures, configuration and saves on your PC. The launcher does not upload the index.
 
-**Texture Cache v2 on Windows:** choose its parent folder in **Settings → Folders**. Absidian stores the cache in `Absidian-TextureCache-v2` under that folder. Leaving it blank keeps the default under `%LOCALAPPDATA%`. This does not move your shader or NTC caches. If your own copied folder lacks `.owner`, Absidian leaves it untouched and builds a separate cache in `Absidian-TextureCache-v2-recovered` beside it.
+On Windows, choose the **Texture Cache v2** parent in **Settings → Folders**. The default is `%LOCALAPPDATA%`. Absidian uses a separate `Absidian-TextureCache-v2-<id>` directory per game and BCn format revision. The original directory remains available for rollback. If your copied directory lacks `.owner`, the engine leaves it untouched and tries a sibling with the `-recovered` suffix. Shader and NTC caches stay separate. The expanded F9 panel shows hits and requests.
 
 Collection works without the SDK. **NTC → On** requires a compatible NVIDIA RTX GPU, a matching index and [RTXNTC 0.10.1-beta](https://github.com/NVIDIA-RTX/RTXNTC/releases/tag/v0.10.1-beta). Place the official `ntc-cli.exe`, `libntc.dll`, `dstorage.dll` and `dstoragecore.dll` in `ntc/sdk`. The engine uses the original BCn texture if a prepared texture is unavailable.
 

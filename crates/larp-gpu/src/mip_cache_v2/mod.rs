@@ -291,14 +291,13 @@ pub(super) fn spawn_writer(
 }
 
 #[cfg(windows)]
-pub(super) fn local_cache() -> Result<Store, Stop> {
-    start(true, os::open_configured)
+pub(super) fn local_cache(recipe: Digest) -> Result<Store, Stop> {
+    start(true, || os::open_configured(recipe))
 }
 
 fn recipe(title: Digest) -> Digest {
-    let mut h = blake3::Hasher::new_derive_key("Absidian CAV2 original BCn detile recipe 1");
-    h.update(&title);
-    h.update(blake3::hash(include_bytes!("../../../larp-formats/src/texture.rs")).as_bytes());
-    h.update(blake3::hash(include_bytes!("../texture.rs")).as_bytes());
-    *h.finalize().as_bytes()
+    // Version the canonical, tightly packed 2D BCn row contract, not the
+    // renderer sources. Bump this domain for an incompatible layout or
+    // detiler change. prepare_rows also keys every active byte and mip.
+    blake3::derive_key("Absidian CAV2 original BCn detile recipe 2", &title)
 }

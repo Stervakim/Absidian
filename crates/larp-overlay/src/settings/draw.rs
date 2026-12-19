@@ -16,7 +16,7 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
         info(&mut canvas, theme, view);
     }
     footer(&mut canvas, theme, view);
-    canvas.outline(PANEL, 10.0, 1.0, theme.line);
+    canvas.outline(PANEL, 10.0, 1.0, theme.divider());
     canvas.finish(10.0)
 }
 
@@ -30,12 +30,14 @@ fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
 }
 
 fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+    c.surface(Rect::new(0.0, 0.0, SIZE.width, LEAD.y), 0.0, t.panel);
     widgets::logo(c, t, Point::new(LOGO.x, LOGO.y), LOGO.width);
     for (i, rect) in tabs(view) {
         let colour = if i == view.tab {
-            widgets::accent_slab(c, t, slab(rect));
+            widgets::active_tab(c, t, tab_fill(rect));
             t.on_accent
         } else if view.hover == Some(Target::Tab(i)) {
+            c.surface(tab_fill(rect), 5.0, t.hover);
             t.fg
         } else {
             t.muted
@@ -55,13 +57,13 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
 
 fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     for y in [LEAD.y, LEAD.bottom() - 1.0] {
-        c.fill(rule(LEAD.x, y, LEAD.right()), t.line);
+        c.fill(rule(LEAD.x, y, LEAD.right()), t.divider());
     }
     let middle = LEAD.center().y;
     let mut width = LEAD.width;
     if let Some(fps) = view.fps.filter(|v| v.is_finite() && *v >= 0.0) {
-        let unit = TextStyle::new(Face::ItalicBold, 14.0);
-        let number = TextStyle::new(Face::ItalicBlack, 32.0);
+        let unit = TextStyle::new(Face::SemiBold, 14.0);
+        let number = TextStyle::new(Face::Bold, 32.0);
         let y = baseline(middle, number);
         let unit_x = LEAD.right() - measure("FPS", unit);
         let digits = format!("{fps:.0}");
@@ -102,9 +104,9 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
                     }
                     let right = rect.right() - (LABEL_X - rect.x);
                     if *major {
-                        c.fill(rule(LABEL_X, rect.y, right), t.line);
+                        c.fill(rule(LABEL_X, rect.y, right), t.divider());
                     }
-                    text(c, LABEL_X, y, &fit(title, style, right - LABEL_X), style, t.fg);
+                    text(c, LABEL_X, y, &fit(title, style, right - LABEL_X), style, t.accent.readable_on(t.bg));
                     let mut y = rect.y + line.note_top;
                     for note in &line.notes {
                         text(c, LABEL_X, y + NOTE_HEIGHT / 2.0, note, NOTE, t.muted);
@@ -117,14 +119,15 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     });
     if let Some(thumb) = list.thumb() {
         let hover = matches!(view.hover, Some(Target::Scrollbar(_)));
-        c.rounded(thumb, 2.0, if hover { t.muted } else { t.line_strong });
+        c.rounded(thumb, 2.0, if hover { t.muted } else { t.track() });
     }
 }
 
 fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, setting: &Setting) {
     let selected = view.selected == i;
     if selected {
-        c.surface(rect, 8.0, t.surface);
+        c.surface(rect, 7.0, t.surface);
+        c.rounded(Rect::new(rect.x + 2.0, rect.y + 7.0, 3.0, rect.height - 14.0), 1.5, t.accent);
     }
     let y = rect.center().y;
     let control = control_rect(&setting.control, y);
@@ -180,7 +183,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
 
 fn card(c: &mut Canvas, t: &Theme, rect: Rect) {
     c.surface(rect, 10.0, t.panel);
-    c.outline(rect, 10.0, 1.0, t.line);
+    c.outline(rect, 10.0, 1.0, t.divider());
 }
 
 fn vram(c: &mut Canvas, t: &Theme, memory: &Vram) {
@@ -233,11 +236,11 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
 
 fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     c.surface(FOOT, 0.0, t.panel);
-    c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
+    c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.divider());
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;
-    let version = fit(&format!("VODKA {}", view.version), style, 240.0);
-    let left = EDGE + text(c, EDGE, y, &version, style, t.muted) + 22.0;
+    let version = fit(&format!("Absidian {}  /  DX12", view.version), style, 240.0);
+    let left = EDGE + text(c, EDGE, y, &version, style, t.fg) + 22.0;
     let mut x = FOOT.right() - EDGE;
     for hint in view.hints.iter().rev() {
         let start = x - widgets::key_hint_width(hint);

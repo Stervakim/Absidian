@@ -132,3 +132,49 @@ fn saturated_or_closed_writer_never_waits() {
     drop(rx);
     assert_eq!(send(), Err(Stop::Io));
 }
+
+#[test]
+fn old_occupied_bucket_cannot_block_a_different_recipe_or_title() {
+    let root = std::env::temp_dir().join(format!(
+        "Absidian-CAV2-test-scope-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let a = os::namespace_for(recipe([1; 32]));
+    let b = os::namespace_for(recipe([2; 32]));
+    assert_ne!(a, b);
+    assert_ne!(a, NAMESPACE);
+    let open = |name| start(true, || os::open_scoped(&root, name)).unwrap();
+    let old = TexturePlan { key: [7; 32], len: 8 };
+    let mut new = old;
+    new.key[1] = 9;
+    open(NAMESPACE).put(&old, &[1; 8]).unwrap();
+    assert_eq!(open(NAMESPACE).lookup(&new), Err(Stop::Occupied));
+    {
+        let store = open(&a);
+        store.restore();
+        assert_eq!(store.ram.lookup(&new), Ok(None));
+        store.publish(&new, vec![2; 8]).unwrap();
+        assert_eq!(store.ram.lookup(&new), Ok(Some([2; 8].as_slice())));
+        assert!(matches!(os::open_scoped(&root, &a), Err(Stop::Busy)));
+    }
+    {
+        let restored = open(&a);
+        restored.restore();
+        assert_eq!(restored.ram.lookup(&new), Ok(Some([2; 8].as_slice())));
+        assert!(restored.ram.take_restored_hit(&new));
+        assert_eq!(open(&b).lookup(&new), Ok(None));
+    }
+    assert_eq!(open(NAMESPACE).lookup(&old).unwrap(), Some(vec![1; 8]));
+    for dir in [NAMESPACE, &a, &b] {
+        let path = root.join(dir);
+        if dir != b {
+            std::fs::remove_file(path.join("07.idx")).unwrap();
+            std::fs::remove_file(path.join("07.seg")).unwrap();
+        }
+        std::fs::remove_file(path.join(".owner")).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}
