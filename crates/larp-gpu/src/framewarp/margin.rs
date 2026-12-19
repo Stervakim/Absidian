@@ -511,6 +511,7 @@ impl Margin {
         inputs: &WarpFrameInputs,
         target: &View,
         pad: u32,
+        optional: bool,
     ) -> Option<(bool, Hold)> {
         if pad == 0 || self.failed {
             return None;
@@ -562,22 +563,32 @@ impl Margin {
             _targets: targets.clone(),
             _resources: [color.clone(), inputs.depth.clone(), output.clone()],
         };
+        // A busy padded pass must not fall through to a blocking unpadded
+        // evaluation or permanently disable the margin. The caller restores
+        // the outer barriers and presents the original picture this frame.
+        let Some(mut state) = crate::dlss::late_lock(&targets.ngx, optional) else {
+            return Some((false, hold));
+        };
+        let reserved = if optional {
+            let Some(guard) = crate::dlss::try_late_ngx() else { return Some((false, hold)) };
+            Some(guard)
+        } else {
+            None
+        };
         pass.dispatch(&host.device, list, slot, color, &inputs.depth, targets);
-        let ok = targets
-            .ngx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .evaluate(
-                list,
-                &targets.color,
-                &targets.depth,
-                &targets.out,
-                layout.wide(),
-                layout.wide_depth(),
-                inputs.depth_inverted,
-                &layout.camera(target),
-                &layout.camera(&inputs.view),
-            );
+        let ok = state.evaluate(
+            reserved,
+            list,
+            &targets.color,
+            &targets.depth,
+            &targets.out,
+            layout.wide(),
+            layout.wide_depth(),
+            inputs.depth_inverted,
+            &layout.camera(target),
+            &layout.camera(&inputs.view),
+        );
+        drop(state);
         if ok {
             targets.crop(list, output);
         } else {

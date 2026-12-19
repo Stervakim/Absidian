@@ -28,6 +28,7 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod hitch_detail;
+mod local_shadow;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -3928,6 +3929,7 @@ mod recording_tests {
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
+    pub(crate) local_shadow: local_shadow::OnList,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
@@ -10802,6 +10804,7 @@ impl Host {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             let cached = crate::pipeline::hot_flags_cache();
             Ok(HostList {
+                local_shadow: Default::default(),
                 list,
                 list7,
                 compute: is_compute,
@@ -15593,6 +15596,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        self.local_shadow.reset();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
@@ -17293,6 +17297,7 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
         }
+        self.local_shadow.submitted();
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]

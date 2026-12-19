@@ -689,6 +689,33 @@ pub fn rr_at_start() -> bool {
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Only optional late work may yield to another NGX user. Poison recovery
+/// follows the blocking path, so a busy device never disables NGX globally.
+pub(crate) fn late_lock<T>(mutex: &Mutex<T>, optional: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    if !optional {
+        return Some(mutex.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+pub(crate) fn try_late_ngx() -> Option<std::sync::MutexGuard<'static, ()>> {
+    late_lock(&LOCK, true)
+}
+
+#[test]
+fn optional_warp_yields_and_retries_without_losing_the_lock() {
+    let m = Mutex::new(0);
+    let guard = late_lock(&m, false).unwrap();
+    assert!(late_lock(&m, true).is_none());
+    drop(guard);
+    *late_lock(&m, true).unwrap() = 1;
+    assert_eq!(*late_lock(&m, false).unwrap(), 1);
+}
+
 pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

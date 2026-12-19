@@ -15,6 +15,7 @@ pub(crate) enum MipPolicy {
     Legacy,
     LinearFallback,
     PointSupported,
+    BlendSurfaces,
 }
 
 impl MipPolicy {
@@ -34,7 +35,15 @@ impl MipPolicy {
         };
         let supported = query.is_ok() && options.AnisoFilterWithPointMipSupported.as_bool();
         tracing::info!(supported, queried = query.is_ok(), "Graphics 0.1.7: anisotropic point mip");
-        if supported { Self::PointSupported } else { Self::LinearFallback }
+        if !supported {
+            return Self::LinearFallback;
+        }
+        static BLEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if crate::perf_flags::env_bool(&BLEND, "ABSIDIAN_SURFACE_MIP_BLEND", "blend repeating surface mips") {
+            Self::BlendSurfaces
+        } else {
+            Self::PointSupported
+        }
     }
 }
 
@@ -60,6 +69,22 @@ struct Fields {
 }
 
 impl Fields {
+    /// CreateSamplerX has no texture identity. Use the same repeating-UV heuristic
+    /// as pipeline::samplers::raises (#1578), restricted to bilinear AF axes.
+    /// Static anisotropic samplers already blend adjacent mip levels (0x55).
+    fn blend_surface_mips(&self) -> bool {
+        self.mip == 1
+            && self.min == 3
+            && self.mag == 3
+            && self.mode == 0
+            && matches!(self.compare, 0 | 1 | 8)
+            && self.address[..2] == [1, 1]
+            && (2..=16).contains(&self.anisotropy)
+            && self.min_lod.is_finite()
+            && self.max_lod.is_finite()
+            && self.max_lod - self.min_lod >= 1.0
+    }
+
     fn host(&self, policy: MipPolicy) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         // Two anisotropic-point axes at one tap reduce to point min/mag.
@@ -81,7 +106,16 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x54 | u32::from(self.mip == 2 || policy != MipPolicy::PointSupported)
+            let blend = match policy {
+                MipPolicy::Legacy | MipPolicy::LinearFallback => true,
+                MipPolicy::BlendSurfaces if self.blend_surface_mips() => {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!("Absidian: blended first repeating AF point-mip sampler"));
+                    true
+                }
+                MipPolicy::PointSupported | MipPolicy::BlendSurfaces => self.mip == 2,
+            };
+            0x54 | u32::from(blend)
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -168,6 +202,50 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repeating_surface() -> [u32; 27] {
+        let mut words = [0; 27];
+        words[1..=3].copy_from_slice(&[3, 3, 1]);
+        words[6..=8].copy_from_slice(&[1, 1, 3]);
+        words[9] = 1.0f32.to_bits();
+        words[10] = 2.0f32.to_bits();
+        words[11] = (-0.5f32).to_bits();
+        words[13] = 8;
+        words
+    }
+
+    #[test]
+    fn surface_blend_changes_only_the_mip_filter_bit() {
+        let mut words = repeating_surface();
+        for comparison in [0, 1, 8] {
+            words[16] = comparison;
+            let mut expected = console_with_policy(&words, MipPolicy::PointSupported);
+            assert_eq!(expected.Filter.0, 0x54);
+            expected.Filter = D3D12_FILTER_ANISOTROPIC;
+            assert_eq!(console_with_policy(&words, MipPolicy::BlendSurfaces), expected);
+        }
+    }
+
+    #[test]
+    fn surface_blend_preserves_special_samplers_and_short_lod_ranges() {
+        for (index, value) in [
+            (1, 0), (1, 2), (2, 1), (2, 2), // point or mixed axes
+            (3, 0), (3, 2), (3, 3), // no mip, linear or unknown
+            (5, 1), (5, 2), (5, 3), // reduction
+            (6, 2), (7, 3), (6, 4), // mirror, clamp or border
+            (9, f32::NAN.to_bits()), (10, f32::INFINITY.to_bits()),
+            (10, 1.75f32.to_bits()), (10, 1.0f32.to_bits()), (10, 0),
+            (13, 0), (13, 1), (13, 32), (16, 2), (16, 4), (16, 7),
+        ] {
+            let mut words = repeating_surface();
+            words[index] = value;
+            assert_eq!(
+                console_with_policy(&words, MipPolicy::BlendSurfaces),
+                console_with_policy(&words, MipPolicy::PointSupported),
+                "word {index} = {value}"
+            );
+        }
+    }
 
     #[test]
     fn point_mip_requires_device_support_and_preserves_reduction() {

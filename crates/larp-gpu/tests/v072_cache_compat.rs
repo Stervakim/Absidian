@@ -115,7 +115,8 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "8e98aed8558714b998a6822a17caee07dae1efb67df0bac9e7bf077544a043a6",
+        // TemporalResolve1_Alpha sparse glass and reconstruction weights (#3449).
+        "91aa26ef24ad8e283d928c98274d1cb1121601f4fe902fb0b6c7601e0b16e858",
     );
 }
 
@@ -235,6 +236,18 @@ fn pipeline_keys() {
     );
 }
 
+// The cascade, class count and tile writer share packed R32_UINT words.
+#[test]
+fn shadow_tile_words_use_an_unsigned_view() {
+    let count = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
+    let write = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
+    assert!(count.contains("RWBuffer<uint> classBuf ="));
+    assert!(count.contains("uint val = classBuf[bufIdx];"));
+    assert!(write.contains("RWBuffer<uint> words ="));
+    assert!(write.contains("word = words[min((count << 1u) + gid, MAX_ELEMENT)];"));
+    assert!(write.contains("words[min(at, MAX_ELEMENT)] = value;"));
+}
+
 #[test]
 fn replacement_inputs() {
     // A stale build tree must not hide a source edit, addition or removal.
@@ -260,8 +273,8 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        // Includes the local shadow sampling and filter changes pinned below.
-        "50539cd07903cc9fadc9f96410d862128d6668b3f1d8f168f336760b39e6c7fa",
+        // Includes local shadow sampling, filtering and the two R32_UINT tile passes.
+        "bc5a93952f14f177ea1ef0c8041a38f039f254eadb59bb251b936f8aeced209c",
     );
 }
 
@@ -323,8 +336,8 @@ fn shipped_replacements() {
             (name, digest)
         })
         .collect();
-    // Keep the release list intact. Pin the five local ray programs and the
-    // byte-atlas filter explicitly. Every other shipped file must still match.
+    // Keep the release list intact. Pin local changes including the two
+    // unsigned tile passes (#4386). Every other shipped file must still match.
     for (file, digest) in [
         (
             "002e93a6cc2aa355.compute.dxil",
@@ -345,6 +358,15 @@ fn shipped_replacements() {
         (
             "b1eb5db361c10621.compute.dxil",
             "7a7f2c80a09a1e40ad084f79bfed567978abfe5b31f9c11a5e39165bc078f963",
+        ),
+        // Absidian release DXC 1.8.2502.11, cs_6_6 -O3 -Qstrip_reflect.
+        (
+            "b8f3f7979d6bbc50.compute.dxil",
+            "5f367dac6212627374214dfc7a35aa82877fa3d6ef0809424c136728da2d42f4",
+        ),
+        (
+            "eae3498e6553afa8.compute.dxil",
+            "c43642aa6deee11846e95ca6417e169866bece181d5ceca5e1f652d7da0d986b",
         ),
         (
             "c07823591d4c66c0.compute.dxil",

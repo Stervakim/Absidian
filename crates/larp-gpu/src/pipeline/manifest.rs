@@ -167,6 +167,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DEFER_CLOSE",
     "VODKA_BATCH_DETILE",
     "LARP_SYNC_LOG",
+    "LARP_LOCAL_SHADOW_ISOLATION",
     "LARP_NV_COMPILER_PRIO",
     "LARP_LAZY_PIPELINES",
     "LARP_LAZY_DRAWN_REPLAY",
@@ -190,6 +191,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
+    "LARP_KEPT_MIPS_2Q",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
@@ -257,6 +259,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRESENT_MAX_INFLIGHT",
     "LARP_MEM_LOG",
     "LARP_INSTANCE_LIST_GUARD",
+    "LARP_WINDOW_FENCE",
     "LARP_RECORD_POOL",
     "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
@@ -1290,7 +1293,8 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
+            "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
+            "LARP_KEPT_MIPS_2Q",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP",
         ] {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {

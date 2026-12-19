@@ -1640,7 +1640,24 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        // Streamline reads the game's picture and inputs produced on either
+        // queue. Order the GPU work without draining the host under SL_SIDE.
+        let sent = if self.owner == Generator::Dlss {
+            static ORDERED: OnceLock<bool> = OnceLock::new();
+            let ordered = crate::perf_flags::env_bool(
+                &ORDERED, "ABSIDIAN_DLSSG_ORDERED_INPUTS", "order Streamline inputs after compute",
+            );
+            fg_step("submit", || {
+                if ordered {
+                    host.run_own_over_picture(&own.list, &self.fence, next)
+                } else {
+                    host.run_own(&own.list, &self.fence, next)
+                }
+            })
+        } else {
+            host.run_own(&own.list, &self.fence, next)
+        };
+        if let Err(error) = sent {
             crate::host::fail_hr(error.code(), format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -2342,6 +2359,54 @@ pub(crate) fn present(
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<CameraHistory> = Mutex::new(CameraHistory { earlier: None, prev_step: None });
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
+static SL_OFF_LEFT: AtomicU32 = AtomicU32::new(0);
+const SL_OFF_HOLD: u32 = 3;
+
+// Count base presents (including missing inputs), not calls to SetOptions.
+fn take_off_hold(remaining: &AtomicU32) -> bool {
+    remaining.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Resume {
+    Rearm,
+    BaseOnly,
+    WarpOnly,
+    Generate,
+}
+
+fn resume_action(focus_regained: bool, held_off: bool, warp: bool) -> Resume {
+    match (focus_regained, held_off, warp) {
+        (true, _, _) => Resume::Rearm,
+        (_, false, _) => Resume::Generate,
+        (_, true, true) => Resume::WarpOnly,
+        (_, true, false) => Resume::BaseOnly,
+    }
+}
+
+fn pause_generation() {
+    static HOLD: OnceLock<bool> = OnceLock::new();
+    if crate::perf_flags::env_bool(&HOLD, "ABSIDIAN_DLSSG_OFF_HOLD", "delay DLSS-G re-enable") {
+        SL_OFF_LEFT.store(SL_OFF_HOLD, Relaxed);
+    }
+}
+
+// CPU wall time only. Never poll a GPU fence or the SDK for diagnostics.
+fn fg_step<T>(stage: &'static str, call: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = call();
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_millis(16) {
+        static SLOW: AtomicU64 = AtomicU64::new(0);
+        let count = SLOW.fetch_add(1, Relaxed);
+        if count < 12 || count % 64 == 0 {
+            tracing::warn!(stage, cpu_us = elapsed.as_micros() as u64, slow_count = count + 1,
+                "DLSS-G: slow input stage");
+        }
+    }
+    result
+}
 
 // The presentation thread keeps the last eight valid Streamline counts, one
 // per byte. F10 can read a single snapshot without another SDK call or lock.
@@ -2401,6 +2466,8 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
+    SL_OFF_LEFT.store(0, Relaxed);
+    SL_WAS_ON.store(false, Relaxed);
     forget_streamline();
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
@@ -2488,22 +2555,24 @@ fn streamline_frame(
         );
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let inputs = take_submitted();
+    let inputs = fg_step("inputs", take_submitted);
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
     let mut side = held(&SL_SIDE);
     if let Some(p) = side.as_mut() {
-        p.reap();
+        fg_step("retire", || p.reap());
     }
-    static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
+    let held_off = take_off_hold(&SL_OFF_LEFT);
     let off = |earlier: &mut CameraHistory, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         forget_streamline();
         earlier.clear();
-        if SL_WAS_ON.swap(false, Relaxed) {
+        if fg_step("off", || crate::streamline::dlssg(false, count)).is_some()
+            && SL_WAS_ON.swap(false, Relaxed)
+        {
+            pause_generation();
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
-        crate::streamline::dlssg(false, count);
         false
     };
     if plain {
@@ -2530,8 +2599,13 @@ fn streamline_frame(
     if !focused {
         WAS_FOCUSED.store(false, Relaxed);
     }
-    if focus_regained {
+    let resume = resume_action(focus_regained, held_off, crate::framewarp::active());
+    if resume == Resume::Rearm {
         earlier.clear();
+    } else if resume == Resume::BaseOnly {
+        forget_streamline();
+        earlier.clear();
+        return false;
     }
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
@@ -2560,7 +2634,7 @@ fn streamline_frame(
     constants.camera_motion_included = 1;
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
-    if !crate::streamline::set_constants(frame, &constants) {
+    if !fg_step("constants", || crate::streamline::set_constants(frame, &constants)) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
     }
     if side.is_none() {
@@ -2616,7 +2690,7 @@ fn streamline_frame(
                             view,
                             consumed: inputs.consumed,
                         };
-                        crate::framewarp::record_warp(
+                        fg_step("warp", || crate::framewarp::record_warp(
                             host,
                             list,
                             shown,
@@ -2625,7 +2699,7 @@ fn streamline_frame(
                             &fw_in,
                             path,
                             &mut work,
-                        )
+                        ))
                     });
                     // After the first warp explicitly write a zero field on
                     // still frames. Never recycle the preceding rotation.
@@ -2669,7 +2743,7 @@ fn streamline_frame(
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
-        tagged = crate::streamline::tag(
+        tagged = fg_step("tag", || crate::streamline::tag(
             frame,
             list,
             crate::streamline::Tag {
@@ -2692,7 +2766,7 @@ fn streamline_frame(
                 state: crate::framewarp::field::REST.0 as u32,
                 extent: extent(f.size[0], f.size[1]),
             }),
-        );
+        ));
     });
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
@@ -2724,8 +2798,10 @@ fn streamline_frame(
     let rearm = |requested, grace| {
         forget_streamline();
         SKIP_PREVIOUS.store(true, Relaxed);
-        let result = crate::streamline::dlssg_rearm(requested);
+        let result = fg_step("rearm", || crate::streamline::dlssg_rearm(requested));
         if let Some(actual) = result {
+            SL_WAS_ON.store(false, Relaxed);
+            pause_generation();
             SL_EACH.store(actual, Relaxed);
             GENERATED_EACH.store(actual, Relaxed);
         }
@@ -2733,7 +2809,13 @@ fn streamline_frame(
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
         result
     };
-    let active_count = if focus_regained {
+    static STUCK: AtomicU32 = AtomicU32::new(0);
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+    let active_count = if resume == Resume::Rearm {
+        STUCK.store(0, Relaxed);
+        TRIES.store(0, Relaxed);
+        *held(&LAST_RETRY) = None;
         let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
             // Focus recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
@@ -2749,9 +2831,15 @@ fn streamline_frame(
             generated_each = rearmed,
             "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
         );
-        rearmed
+        // Off was sent. Do not count this base present as generated.
+        return false;
+    } else if resume == Resume::WarpOnly {
+        // Keep the warped base image, but discard stale camera history.
+        forget_streamline();
+        earlier.clear();
+        return false;
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count) else {
+        let Some(active) = fg_step("on", || crate::streamline::dlssg(true, count)) else {
             return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
         active
@@ -2768,9 +2856,9 @@ fn streamline_frame(
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
-    // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
-    // next frame), at most SL_STUCK_TRIES times until it shows more again.
-    let state = crate::streamline::dlssg_state();
+    // SL_STUCK_AFTER presents in a row, it is switched off and re-enabled
+    // after the hold, at most SL_STUCK_TRIES times until it shows more again.
+    let state = fg_step("state", crate::streamline::dlssg_state);
     // This reading covers the preceding interval. Exclude transitions and
     // record it before F9 applies its post-rearm grace estimate.
     note_streamline(active_count, continuous, state);
@@ -2821,13 +2909,10 @@ fn streamline_frame(
         // rather than silently bypassing it.
         (u32::MAX, 1)
     };
-    static STUCK: AtomicU32 = AtomicU32::new(0);
-    static TRIES: AtomicU32 = AtomicU32::new(0);
-    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    if presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
@@ -3009,6 +3094,29 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn focus_recovery_takes_priority_over_a_pending_hold() {
+        use super::{Resume, resume_action};
+        for warp in [false, true] {
+            assert_eq!(resume_action(true, true, warp), Resume::Rearm);
+            assert_eq!(resume_action(true, false, warp), Resume::Rearm);
+            assert_eq!(resume_action(false, false, warp), Resume::Generate);
+        }
+        assert_eq!(resume_action(false, true, true), Resume::WarpOnly);
+        assert_eq!(resume_action(false, true, false), Resume::BaseOnly);
+    }
+
+    #[test]
+    fn off_hold_counts_base_presents_without_underflow() {
+        let left = super::AtomicU32::new(super::SL_OFF_HOLD);
+        for expected in [2, 1, 0] {
+            assert!(super::take_off_hold(&left));
+            assert_eq!(left.load(super::Relaxed), expected);
+        }
+        assert!(!super::take_off_hold(&left));
+        assert_eq!(left.load(super::Relaxed), 0);
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {

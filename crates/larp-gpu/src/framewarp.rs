@@ -1524,6 +1524,7 @@ impl NgxLatewarpState {
     #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &mut self,
+        reserved: Option<std::sync::MutexGuard<'static, ()>>,
         list: &ID3D12GraphicsCommandList,
         hudless: &ID3D12Resource,
         depth: &ID3D12Resource,
@@ -1541,7 +1542,7 @@ impl NgxLatewarpState {
             self.failed = true;
             return false;
         };
-        let _guard = crate::dlss::lock();
+        let _guard = reserved.unwrap_or_else(crate::dlss::lock);
         let map = crate::dlss::Map {
             params: self.params,
             layout: ngx.layout,
@@ -2166,7 +2167,16 @@ pub(crate) fn record_warp(
         return None;
     }
 
-    let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
+    static YIELD_WARP: OnceLock<bool> = OnceLock::new();
+    let optional = path != WarpPath::Direct && crate::perf_flags::env_bool(
+        &YIELD_WARP, "ABSIDIAN_DLSSG_YIELD_WARP", "yield optional Frame Warp on contention",
+    );
+    let engine = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new()));
+    let busy = || {
+        SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    let Some(mut eng) = crate::dlss::late_lock(engine, optional) else { return busy() };
     // Off may have trimmed the engine while this frame was predicting motion.
     if !active() {
         return None;
@@ -2181,6 +2191,16 @@ pub(crate) fn record_warp(
     let output = eng.output.as_ref()?.clone();
 
     let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
+    // Reserve before recording any barriers or timestamps. A busy NGX mutex
+    // means an ordinary unwarped FG input, just like a stationary camera.
+    // Creation and the padded pass acquire NGX themselves.
+    let pad = edge_pad();
+    let reserved = if optional && pad == 0 && eng.ngx.is_some() {
+        let Some(guard) = crate::dlss::try_late_ngx() else { return busy() };
+        Some(guard)
+    } else {
+        None
+    };
     work.output = Some(output.clone());
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
@@ -2209,11 +2229,10 @@ pub(crate) fn record_warp(
         }
     }
 
-    let pad = edge_pad();
     let padded = if pad == 0 {
         None
     } else {
-        eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
+        eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad, optional)
     };
     let padded = padded.map(|(ok, hold)| {
         work.margin = Some(hold);
@@ -2225,6 +2244,7 @@ pub(crate) fn record_warp(
         &NGX_FAILED,
         NgxLatewarpState::new,
         |ngx| ngx.evaluate(
+            reserved,
             list,
             hudless_tex,
             &inputs.depth,

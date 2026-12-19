@@ -1259,13 +1259,13 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     }
 }
 
-/// Schedules a clean two-frame off -> on `slDLSSGSetOptions` cycle regardless
+/// Schedules a clean off -> on `slDLSSGSetOptions` cycle regardless
 /// of `GIVEN`, recovering DLSS-G after window focus loss (Alt-Tab) or stuck
 /// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
 /// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
-/// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
+/// state. The next `dlssg(true, count)` after the caller's hold sees
+/// `GIVEN != on` and re-enables DLSS-G. Returns the count for that next
 /// request, or `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // A failed off call must also invalidate the cached on state so the

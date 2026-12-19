@@ -158,7 +158,9 @@
 //! (`crate::cardmem`): they may hold what the target leaves. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! growing. Unless `LARP_KEPT_MIPS_2Q=0`, reused textures up to a quarter of the
+//! byte limit go last for up to one budget of cold admissions.
+//! Either way, kept textures are dropped until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -2823,20 +2825,194 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// Lacia's two-queue policy for the existing kept budget (Vodka #4391).
+/// Only a hit while kept earns protection on the next release.
+fn protect_reused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_KEPT_MIPS_2Q", "protect recently reused streamed textures")
+}
+
+#[derive(Default)]
+struct Kept {
+    cold: BTreeMap<u64, Name>,
+    // Release tick -> (texture, size, cold bytes seen at admission).
+    hot: BTreeMap<u64, (Name, u64, u64)>,
+    cold_admitted: u64,
+    hot_bytes: u64,
+}
+
+impl Kept {
+    fn len(&self) -> usize {
+        self.cold.len() + self.hot.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Name)> {
+        self.cold.iter().chain(self.hot.iter().map(|(tick, (name, _, _))| (tick, name)))
+    }
+
+    fn insert(&mut self, tick: u64, name: Name, bytes: u64, protect: bool) {
+        if protect {
+            self.hot.insert(tick, (name, bytes, self.cold_admitted));
+            self.hot_bytes += bytes;
+        } else {
+            self.cold_admitted = self.cold_admitted.wrapping_add(bytes);
+            self.cold.insert(tick, name);
+        }
+    }
+
+    fn remove(&mut self, tick: &u64) -> Option<Name> {
+        self.cold.remove(tick).or_else(|| {
+            let (name, bytes, _) = self.hot.remove(tick)?;
+            self.hot_bytes -= bytes;
+            Some(name)
+        })
+    }
+
+    // Retain the original release order on demotion. No bytes are reserved.
+    fn rebalance(&mut self, limit: u64) {
+        let cap = limit / 4;
+        if self.hot.is_empty() {
+            return;
+        }
+        // An individual hit too large for the protected budget must not
+        // evict every smaller hot entry before it too becomes cold.
+        if self.hot_bytes > cap
+            && let Some((&tick, &(name, bytes, _))) = self.hot.last_key_value()
+            && bytes > cap
+        {
+            self.hot.remove(&tick);
+            self.hot_bytes -= bytes;
+            self.cold.insert(tick, name);
+        }
+        // A scan can span the entire store. Beyond that, make room for
+        // a new working set even if none of it has had a second hit yet.
+        while let Some((&tick, &(name, bytes, admitted))) = self.hot.first_key_value() {
+            if self.hot_bytes <= cap && self.cold_admitted.wrapping_sub(admitted) <= limit {
+                break;
+            }
+            self.hot.pop_first();
+            self.hot_bytes -= bytes;
+            self.cold.insert(tick, name);
+        }
+    }
+
+    fn victim(&mut self) -> Option<Name> {
+        if let Some((_, name)) = self.cold.pop_first() {
+            return Some(name);
+        }
+        // Pressure and heap reclamation can still empty the entire store.
+        let (_, (name, bytes, _)) = self.hot.pop_first()?;
+        self.hot_bytes -= bytes;
+        Some(name)
+    }
+}
+
+#[cfg(test)]
+mod kept_queue_tests {
+    use super::{Kept, Name};
+
+    fn name(index: u32) -> Name {
+        Name { path: 1, index, first: 0 }
+    }
+
+    #[test]
+    fn stale_hits_age_out_after_one_budget_of_cold_admissions() {
+        let mut q = Kept::default();
+        q.insert(1, name(1), 10, true);
+        q.insert(2, name(2), 60, false);
+        q.insert(3, name(3), 40, false);
+        q.rebalance(100);
+        assert_eq!(q.victim(), Some(name(2)));
+        q.insert(4, name(4), 1, false);
+        q.rebalance(100);
+        assert_eq!(q.victim(), Some(name(1)));
+        assert_eq!(q.hot_bytes, 0);
+    }
+
+    #[test]
+    fn one_oversized_hit_does_not_displace_smaller_reused_entries() {
+        let mut q = Kept::default();
+        q.insert(1, name(1), 10, true);
+        q.insert(2, name(2), 10, true);
+        q.insert(3, name(3), 26, true);
+        q.rebalance(100);
+        assert_eq!(q.hot_bytes, 20);
+        assert_eq!(q.victim(), Some(name(3)));
+    }
+
+    #[test]
+    fn a_scan_can_fill_the_store_but_need_not_displace_a_reused_texture() {
+        for enabled in [false, true] {
+            let mut q = Kept::default();
+            q.insert(1, name(1), 1, false);
+            assert_eq!(q.remove(&1), Some(name(1)));
+            q.insert(2, name(1), 1, enabled);
+            for i in 3..=6 {
+                q.insert(i, name(i as u32), 1, false);
+                q.rebalance(4);
+            }
+            assert_eq!(q.victim(), Some(name(if enabled { 3 } else { 1 })));
+            assert_eq!(q.len(), 4);
+            assert_eq!(q.remove(&2), enabled.then_some(name(1)));
+            assert_eq!(q.hot_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn shrinking_demotes_by_bytes_and_pressure_can_empty_both_queues() {
+        let mut q = Kept::default();
+        q.insert(1, name(1), 30, true);
+        q.insert(2, name(2), 20, true);
+        q.insert(3, name(3), 10, false);
+        q.rebalance(200);
+        assert_eq!(q.hot_bytes, 50);
+        q.rebalance(199);
+        assert_eq!(q.hot_bytes, 20);
+        assert_eq!(q.victim(), Some(name(1)));
+        assert_eq!(q.victim(), Some(name(3)));
+        assert_eq!(q.victim(), Some(name(2)));
+        assert_eq!(q.hot_bytes, 0);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn compaction_sees_both_queues_and_replacement_starts_cold() {
+        let mut q = Kept::default();
+        q.insert(1, name(1), 5, true);
+        q.insert(2, name(2), 5, false);
+        let ticks: Vec<_> = q.iter().map(|(&t, _)| t).collect();
+        assert_eq!(ticks.len(), 2);
+        for t in ticks {
+            assert_eq!(q.remove(&t), Some(name(t as u32)));
+        }
+        assert_eq!(q.hot_bytes, 0);
+        q.insert(3, name(1), 5, false);
+        q.insert(4, name(3), 5, true);
+        q.rebalance(0);
+        assert_eq!(q.hot_bytes, 0);
+        assert_eq!(q.victim(), Some(name(1)));
+        assert_eq!(q.victim(), Some(name(3)));
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// Released textures, indexed by release tick.
+    kept: Kept,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    /// A long frame can contain several shared DXGI budget samples (#4381).
+    looked: Option<(u64, u64)>,
     /// Last observed `>300m` camera-cut epoch (`crate::cutscene::camera_cut_epoch`).
     last_camera_cut_epoch: u64,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2937,32 +3113,38 @@ impl Store {
             return;
         };
         self.tick += 1;
+        // A shown-only hit never set since. Superseding an entry resets it.
+        let protect = s.since != 0 && protect_reused();
         (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
+        self.kept.insert(self.tick, name, bytes, protect);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
+    /// Drops kept textures in eviction order until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
+    /// is kept. Recheck on a new frame or shared sample. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
-        if self.looked == Some(frame) {
+        self.trim_at(crate::frame::current(), crate::cardmem::sample_id(), crate::cardmem::sampled_figures);
+    }
+
+    fn trim_at(&mut self, frame: u64, sample: u64, read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>)) {
+        if self.looked == Some((frame, sample)) {
             self.trim_to_limit(frame);
             return;
         }
-        self.looked = Some(frame);
+        let (sample, figures) = read();
+        self.looked = Some((frame, sample));
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = crate::cardmem::pressure_figures(figures) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
@@ -3001,6 +3183,7 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        self.kept.rebalance(self.limit);
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
                 break;
@@ -3008,8 +3191,6 @@ impl Store {
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
     /// The kept textures `which` picks leave the store (counted, as
     /// [`Store::drop_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
@@ -3031,7 +3212,7 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let name = self.kept.victim()?;
         self.drop_named(frame, name)
     }
 
@@ -5598,6 +5779,22 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
+    #[test]
+    fn long_frame_rechecks_budget_and_zero_drops_kept_limit() {
+        let mut store = super::Store::default();
+        let card = |budget| crate::cardmem::Figures { budget, system: budget, used: 0 };
+        store.trim_at(10, 1, || (2, Some(card(16 << 30))));
+        assert_eq!(store.looked, Some((10, 2)));
+        store.trim_at(10, 2, || panic!("existing sample should be reused"));
+        store.limit = 512 << 20;
+        store.trim_at(10, 3, || (3, Some(card(0))));
+        assert_eq!(store.limit, 0);
+        assert_eq!(store.looked, Some((10, 3)));
+        store.trim_at(11, 3, || (4, None));
+        assert_eq!(store.looked, Some((11, 4)));
+        assert_eq!(store.limit, 0);
+    }
+
     use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
 
