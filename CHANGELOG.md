@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- Blend mip transitions for repeating anisotropic surfaces in the Graphics profile. Prioritize recently reused textures within the existing memory budget.
+- Order distant window mask reads after compute writes, improve sparse glass reflections and use unsigned tile words in both shadow classification passes.
+- Let optional Frame Warp yield to busy NGX work. Order DLSS-G inputs after compute and delay reactivation by three base frames after a pause.
+- Refresh the checked translation tables for 25,904 programs across five GPU profiles. The first run may warm the cache again.
+
 ## 0.1.8 Hotfix
 
 - Tune streaming and background pipeline work for six-core Windows CPUs in Balanced mode. Distinguish six and twelve logical threads and honor manual overrides.

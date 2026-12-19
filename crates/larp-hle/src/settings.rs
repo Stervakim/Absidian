@@ -87,7 +87,7 @@ impl Opt {
         if graphics017_active(self.def.target).is_some() {
             Some("Graphics 0.1.7")
         } else {
-            self.def.env.or(Some("Absidian 0.1.8"))
+            self.def.env.or(Some("Absidian 0.1.9"))
         }
     }
 
