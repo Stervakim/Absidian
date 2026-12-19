@@ -1,24 +1,26 @@
-# Absidian 0.1.2
+# Absidian 0.1.6
 
-**[Скачать для Windows x64](https://github.com/Stervakim/Absidian/releases/download/v0.1.2/absidian-win64.zip)** · [English](README.md) · [Описание релиза](https://github.com/Stervakim/Absidian/releases/tag/v0.1.2) · [SHA-256](https://github.com/Stervakim/Absidian/releases/download/v0.1.2/SHA256SUMS.txt)
+**[Скачать для Windows x64](https://github.com/Stervakim/Absidian/releases/download/v0.1.6/absidian-win64.zip)** · [English](README.md) · [Описание релиза](https://github.com/Stervakim/Absidian/releases/tag/v0.1.6) · [SHA-256](https://github.com/Stervakim/Absidian/releases/download/v0.1.6/SHA256SUMS.txt)
 
 Absidian объединяет неофициальный лаунчер для Windows и ядро совместимости с GTA VI на базе [VODKA](https://github.com/skuza-oss/vodka). Проект не связан с Rockstar Games. Файлы игры в архив не входят.
 
-**Та же картинка. Плавнее езда. Проверь Absidian на своём ПК.** В Absidian 0.1.2 мы разгрузили CPU при подготовке графических команд, объединили отправку готовых команд на GPU и сохранили собственный Texture Cache v2. Ядро продолжаем дорабатывать, и нам нужны тестеры.
+**Помоги сделать езду по городу плавнее.** Тестируем оптимизации процессорной части, сохраняя Texture Cache v2, NTC и три режима экономии видеопамяти.
 
-**[Скачать 0.1.2](https://github.com/Stervakim/Absidian/releases/tag/v0.1.2) · [Прислать отчёт](https://github.com/Stervakim/Absidian/issues/new?template=playtest_report.yml).** Проедь один и тот же маршрут в Absidian и VODKA на одинаковых настройках. Напиши, на каком железе тестировал, где стало плавнее и где ещё фризит.
+## Что нового в 0.1.6
+
+- **Адаптивные пакеты команд:** ядро подбирает размер порции команд по числу рабочих потоков.
+- **Распределение нагрузки:** если есть свободный поток, ему можно отдать крупный список графических команд, а на вызывающем потоке обработать меньший. Порядок отправки на GPU не меняется.
+- **Copy Memo:** результаты поиска буферов переиспользуются при копировании дескрипторов внутри одного списка команд.
 
 ## Как установить или обновить
 
-- **С версии 0.1.1, 0.1.0 или 0.0.9A** — закройте игру, нажмите «Обновления» в лаунчере и подтвердите перезапуск.
-- **При первой установке или если кнопки нет** — распакуйте `absidian-win64.zip` в новую папку с правом записи и откройте `AbsidianLauncher.exe`. Сохраните прежнюю папку, пока не проверите настройки и сохранения.
+- **С 0.1.5:** закройте игру и откройте «Обновления» в лаунчере.
+- **При первой установке, со старой версии или если кнопки нет:** распакуйте `absidian-win64.zip` в отдельную папку с правом записи и запустите `AbsidianLauncher.exe`. Не удаляйте старую установку, пока не проверите настройки и сохранения.
 
-## Что нового
+## Помоги протестировать Absidian
 
-В 0.1.2 исправили недогрузку текстур, сократили число обращений к таблице текстур и объединили отправку готовых команд на GPU. В лаунчере и меню F10 появилась анизотропная фильтрация 16×. Она применяется после перезапуска. Режим «Авто» сохраняет прежний ключ кэша конвейеров. Доступны все три режима экономии VRAM, Texture Cache v2 и NTC.
+Проедь один и тот же маршрут на одинаковых настройках в Absidian и VODKA или сравни 0.1.6 с 0.1.5. В **[отчёте о тесте](https://github.com/Stervakim/Absidian/issues/new?template=playtest_report.yml)** укажи железо и настройки, отметь, где игра подтормаживала, и по возможности приложи журнал лаунчера и FPS без генерации кадров.
 
 ## Исходники и разработка
 
-Для сборки опубликованной версии используйте [исходники v0.1.2](https://github.com/Stervakim/Absidian/tree/v0.1.2) и [инструкцию по сборке](https://github.com/Stervakim/Absidian/blob/v0.1.2/SOURCE.md). В ветке по умолчанию находятся описание проекта и материалы разработки.
-
-[Руководство](https://github.com/Stervakim/Absidian/blob/v0.1.2/ABSIDIAN.ru.md) · [Предыдущие релизы](https://github.com/Stervakim/Absidian/releases) · [Разработка NTC и Texture Cache v2](engineering/) · [Как помочь](CONTRIBUTING.md) · [GPL-3.0](LICENSE)
+[Исходники v0.1.6](https://github.com/Stervakim/Absidian/tree/v0.1.6) · [Инструкция по сборке](https://github.com/Stervakim/Absidian/blob/v0.1.6/SOURCE.md#windows-x64-build) · [Руководство](https://github.com/Stervakim/Absidian/blob/v0.1.6/ABSIDIAN.ru.md) · [Предыдущие релизы](https://github.com/Stervakim/Absidian/releases) · [Разработка NTC и Texture Cache v2](engineering/) · [Как помочь](CONTRIBUTING.md) · [GPL-3.0](LICENSE)
