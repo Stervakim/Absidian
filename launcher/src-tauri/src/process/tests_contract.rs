@@ -38,6 +38,19 @@ type Env = BTreeMap<&'static str, &'static str>;
 
 fn basic() -> Env {
     Env::from([
+        ("ABSIDIAN_DETAIL_PRESET", "stock"),
+        ("LARP_TREE_LOD", "2"),
+        ("ABSIDIAN_GFX_AMBIENT_LIGHTING_QUALITY", "default"),
+        ("ABSIDIAN_GFX_LIGHTING_QUALITY", "default"),
+        ("ABSIDIAN_GFX_GLOBAL_ILLUMINATION_QUALITY", "default"),
+        ("ABSIDIAN_GFX_PARTICLE_LIGHTING_QUALITY", "default"),
+        ("ABSIDIAN_GFX_VOLUMETRICS_LIGHTING_QUALITY", "default"),
+        ("ABSIDIAN_GFX_WATER_LIGHTING_QUALITY", "default"),
+        ("ABSIDIAN_GFX_DIRECTIONAL_SHADOW_QUALITY", "default"),
+        ("ABSIDIAN_GFX_LOCAL_SHADOW_QUALITY", "default"),
+        ("ABSIDIAN_GFX_RT_DIRECTIONAL_SHADOWS", "default"),
+        ("ABSIDIAN_GFX_RT_LOCAL_SHADOWS", "default"),
+        ("ABSIDIAN_GFX_REFLECTION_QUALITY", "default"),
         ("LARP_LOG", "info"),
         ("NO_COLOR", "1"),
         ("LARP_CACHE_DIR", "@/warm cache"),
@@ -63,6 +76,15 @@ fn play() -> Env {
     let mut env = shared();
     env.extend([
         ("LARP_COMMITTED_RT_PLACED_TEST", "1"),
+        ("LARP_FOV_FIRST_PERSON_FOOT", "0"),
+        ("LARP_FOV_FIRST_PERSON_VEHICLE", "0"),
+        ("LARP_FOV_THIRD_PERSON_FOOT", "0"),
+        ("LARP_FOV_THIRD_PERSON_VEHICLE", "0"),
+        ("LARP_MINIMAP_ZOOM", "5"),
+        ("ABSIDIAN_DS_TRIGGER_PERCENT", "100"),
+        ("ABSIDIAN_DS_RUMBLE_PERCENT", "100"),
+        ("ABSIDIAN_DS_HAPTICS_PERCENT", "100"),
+        ("ABSIDIAN_DS_LIGHT_PERCENT", "100"),
         ("LARP_ALIAS_SHARE", "1"),
         ("LARP_COPY_SLAB_SMALL", "1"),
         ("LARP_MEM_LOG", "1"),
@@ -346,6 +368,15 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_COMMITTED_RT_PLACED_TEST", "1"),
+        ("LARP_FOV_FIRST_PERSON_FOOT", "0"),
+        ("LARP_FOV_FIRST_PERSON_VEHICLE", "0"),
+        ("LARP_FOV_THIRD_PERSON_FOOT", "0"),
+        ("LARP_FOV_THIRD_PERSON_VEHICLE", "0"),
+        ("LARP_MINIMAP_ZOOM", "5"),
+        ("ABSIDIAN_DS_TRIGGER_PERCENT", "100"),
+        ("ABSIDIAN_DS_RUMBLE_PERCENT", "100"),
+        ("ABSIDIAN_DS_HAPTICS_PERCENT", "100"),
+        ("ABSIDIAN_DS_LIGHT_PERCENT", "100"),
         ("LARP_ALIAS_SHARE", "1"),
         ("LARP_COPY_SLAB_SMALL", "1"),
         ("LARP_MEM_LOG", "1"),
@@ -627,6 +658,7 @@ const MANAGED: &str = "
     FORECAST_PIPELINES TEXTURE_PAGE_DECOMMIT LAZY_DRAWN_REPLAY PRELOAD_NO_DEPTH CUT_PSO_PRELOAD WARM_SIBLINGS
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS GRAPHICS_017
+    TREE_LOD FOV_FIRST_PERSON_FOOT FOV_FIRST_PERSON_VEHICLE FOV_THIRD_PERSON_FOOT FOV_THIRD_PERSON_VEHICLE MINIMAP_ZOOM
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
@@ -686,6 +718,26 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                for key in [
+                    "ABSIDIAN_DETAIL_PRESET",
+                    "ABSIDIAN_GFX_AMBIENT_LIGHTING_QUALITY",
+                    "ABSIDIAN_GFX_LIGHTING_QUALITY",
+                    "ABSIDIAN_GFX_GLOBAL_ILLUMINATION_QUALITY",
+                    "ABSIDIAN_GFX_PARTICLE_LIGHTING_QUALITY",
+                    "ABSIDIAN_GFX_VOLUMETRICS_LIGHTING_QUALITY",
+                    "ABSIDIAN_GFX_WATER_LIGHTING_QUALITY",
+                    "ABSIDIAN_GFX_DIRECTIONAL_SHADOW_QUALITY",
+                    "ABSIDIAN_GFX_LOCAL_SHADOW_QUALITY",
+                    "ABSIDIAN_GFX_RT_DIRECTIONAL_SHADOWS",
+                    "ABSIDIAN_GFX_RT_LOCAL_SHADOWS",
+                    "ABSIDIAN_GFX_REFLECTION_QUALITY",
+                    "ABSIDIAN_DS_TRIGGER_PERCENT",
+                    "ABSIDIAN_DS_RUMBLE_PERCENT",
+                    "ABSIDIAN_DS_HAPTICS_PERCENT",
+                    "ABSIDIAN_DS_LIGHT_PERCENT",
+                ] {
+                    expected.insert(key.into(), None);
+                }
                 expected.insert("ABSIDIAN_PERF_PROFILE".into(), None);
                 expected.insert("ABSIDIAN_DS_EFFECTS".into(), None);
                 expected.insert("ABSIDIAN_NTC".into(), None);
